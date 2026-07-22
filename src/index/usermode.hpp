@@ -55,6 +55,36 @@ void ipc_park_locked(int idx, Esper::IpcWaitKind kind, int id, uint64_t *frame,
 // an Esper.
 void release_esper_pipes(Esper *e);
 
+// Release an Esper's address space (reality_unref -> pr2_destroy if last sharer)
+// and its retained Linux ELF image buffer. Idempotent (no-ops once mm/image are
+// cleared) and refcounted, so it is safe for Fortis931 to call on a cross-process
+// signal-killed target -- otherwise the victim's PersonalReality + ELF image leak.
+void release_linux_image(Esper *e);
+
+// [SkillOut] The address space + retained ELF images stripped from a signal-
+// killed Esper -- named for スキルアウト, an Esper stripped of its powers.
+// Fortis931's fatal branch captures them UNDER g_esper_lock (the victim never
+// runs again, but the parent notification may auto-reap the slot to free in the
+// SAME critical section, and a concurrent esper_create can recycle it the
+// moment the lock drops -- so the pointers must be taken while the slot is
+// still exclusively ours, nulling the Esper fields in the same breath).
+// skill_out_release() then frees the captured references OUTSIDE the lock:
+// reality_unref_mm's SMP barrier may spin up to one tick waiting for a core
+// still ghost-executing the victim (bounded by the esper_preempt_and_pick
+// dead-cur cure), and holding g_esper_lock across that spin would deadlock
+// against that core's tick path. All-null capture (e.g. an Index legacy-pool
+// Esper, or a skipped self-kill) makes release a no-op.
+struct SkillOut {
+    PersonalReality *mm = nullptr;
+    uint8_t *elf = nullptr;
+    uint8_t *interp = nullptr;
+};
+void skill_out_capture_locked(Esper *t, SkillOut *out); // under g_esper_lock
+void skill_out_release(const SkillOut &s);              // outside the lock
+// Reclaim one unreferenced dead slot whose strip was deferred at kill time.
+// Cheap no-op scan when nothing is pending; called from cpu 0's 100 Hz tick.
+void skill_out_sweep_one();
+
 // File helpers shared with the Linux ABI (linux_abi.cpp). They reuse the same
 // per-Esper fd table and Lateran/Bookshelf/GrimoireFS lookup the Index open()
 // path uses, so Linux openat/read/close/lseek/fstat behave like Index open.
@@ -75,6 +105,9 @@ int64_t linux_fd_size(Esper *e, uint32_t fd); // size of the file behind an open
 const char *linux_fd_path(Esper *e, uint32_t fd); // stored path of an open file fd, or ""
 int linux_dir_open(Esper *e, const char *path);   // fd for an existing directory (getdents)
 void linux_fd_close(Esper *e, uint32_t fd);
+// native-v6 TCP loopback endpoint teardown (defined in linux_abi.cpp): signals
+// the peer EOF and frees the stream slot. Idempotent (guards on a used flag).
+void v6stream_close(int i);
 
 // Terminate the running Esper `idx` with `code` and schedule the next one,
 // from within a syscall trap (shares the exit path Index/Linux exit use). Used
@@ -122,6 +155,17 @@ int linux_install_fd(Esper *e, const Fd &f);
 // svc with frame[0] = 0. If no other Esper is runnable, busy-yields here
 // (still safe: IRQs are masked in the svc, but the timer keeps advancing).
 void linux_nanosleep_park(int idx, uint64_t deadline_cntpct, uint64_t *frame);
+
+// Transition an Esper that is ALREADY parked (its EL0 context saved by an
+// interruptible sleep -- nanosleep/read/wait4/...) into a POSIX job-control
+// stop *in place*: set the JobStop wait state and notify the parent (a
+// WUNTRACED wait4 -> WIFSTOPPED, else SIGCHLD). Unlike job_control_stop it
+// neither saves context nor switches away, because the target is not the
+// running Esper. Caller MUST hold g_esper_lock. Used by Fortis931's
+// kill_one_locked to stop a sleeper it just woke, without that sleeper first
+// escaping to userspace with -EINTR (which would bypass job_control_check_stop
+// and lose the stop).
+void job_control_park_fields_locked(Esper *t, int sig);
 
 // execve(path, argv, envp): replace the running Esper's image with the ELF
 // at `path`, then resume it at the new entry with the SysV initial stack

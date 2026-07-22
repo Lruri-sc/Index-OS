@@ -64,6 +64,9 @@ struct OooSeg {
 
 struct Antenna {
     AntennaProto proto = AntennaProto::Free;
+    int net_ns = 0;    // network namespace (CLONE_NEWNET). External traffic (SLIRP)
+                       // is net_ns 0 only; a net_ns != 0 socket is isolated (cannot
+                       // send externally, and external packets never reach it).
     uint16_t refs = 0; // fork/dup3 inc, close dec; freed when this hits 0
     uint16_t local_port = 0;
     uint8_t remote_ip[4] = {};
@@ -92,6 +95,9 @@ struct Antenna {
     uint32_t rcv_irs = 0;   // peer's initial receive sequence number
     uint32_t rcv_nxt = 0;   // next sequence number we expect to receive
     bool peer_fin = false;  // peer has sent FIN; reads see EOF after rx ring drains
+    uint64_t last_rx_tick = 0; // last_order_ticks() when payload last arrived. A
+    // poller (ppoll/pselect) on this socket actively pumps the NIC while this is
+    // recent (mid-download), so RX doesn't trickle in at the 100 Hz tick rate.
     // Retransmit buffer (held while waiting for ack). tx_seq is the seq of the
     // first byte in tx_buf; tx_len bytes are pending; tx_deadline is when we
     // resend if still unacked.
@@ -130,6 +136,7 @@ bool antenna_bind(int idx, uint16_t port);
 // connect(): remember a default remote for sendto(NULL, 0). Doesn't talk to
 // the network for UDP (no handshake). Returns false on bad idx.
 bool antenna_connect(int idx, const uint8_t ip[4], uint16_t port);
+void antenna_set_net_ns(int idx, int ns); // tag a socket with its creator's netns (CLONE_NEWNET)
 
 // sendto: encode a UDP datagram and hand it to MisakaMail. dst_ip/dst_port
 // nullptr means "use the connect()ed remote". Returns bytes sent or -errno.
@@ -144,6 +151,14 @@ int64_t antenna_recvfrom(int idx, uint8_t *buf, uint32_t cap, uint8_t *src_ip,
                          uint16_t *src_port, uint32_t timeout_ticks,
                          bool nonblock = false);
 
+// Non-blocking datagram pop: pure RX-ring consumer (NO NIC drain, NO pump) with
+// the same header/payload hardening as antenna_recvfrom. Returns bytes popped
+// (0..cap) or -11 (-EAGAIN) when no complete datagram is queued. The userspace
+// recvfrom syscall uses this to keep the (CPU0-only) virtio RX drain gated on
+// CPU0 and park off-CPU0 instead of racing network_tick's lock-free consumer.
+int64_t antenna_udp_try_recv(int idx, uint8_t *buf, uint32_t cap,
+                             uint8_t *src_ip, uint16_t *src_port);
+
 // Local address for getsockname(). Always returns our NIC IP + the bound port.
 bool antenna_get_local(int idx, uint8_t local_ip[4], uint16_t *local_port);
 // Peer address for getpeername() (the connected/accepted remote endpoint).
@@ -151,6 +166,10 @@ bool antenna_get_remote(int idx, uint8_t remote_ip[4], uint16_t *remote_port);
 
 // poll/epoll readiness mask (POLLIN/OUT/HUP bits), non-consuming.
 uint32_t antenna_poll(int idx);
+// True if this socket received TCP payload within the last `window_ticks` ticks
+// (i.e. a download is actively flowing). A poller uses it to decide whether to
+// actively pump the NIC (worth it mid-transfer) vs just park (idle connection).
+bool antenna_recently_active(int idx, uint64_t window_ticks);
 bool antenna_is_udp(int idx); // recvmsg() picks the UDP datagram recv path for these
 
 // Tear down an Antenna reference (close()). Drops the refcount and frees the
@@ -166,8 +185,12 @@ void antenna_inc_ref(int idx);
 // MisakaMail calls this from handle_inbound when a UDP datagram arrives.
 // Looks up the Antenna bound to dst_port (and matching the connect()ed peer
 // if any) and appends the payload to its RX ring. Returns true if delivered.
+// `deliver_ns` selects which network namespace the destination socket must be in:
+// external RX (handle_inbound) uses 0 (the default), so host traffic is unchanged;
+// a loopback send passes the sender's net_ns so each netns has its own lo.
 bool antenna_deliver_udp(const uint8_t src_ip[4], uint16_t src_port,
-                         uint16_t dst_port, const uint8_t *payload, uint32_t len);
+                         uint16_t dst_port, const uint8_t *payload, uint32_t len,
+                         int deliver_ns = 0);
 
 // --- TCP API (client-side: active connect; passive listen/accept TBD) ---
 
@@ -219,7 +242,8 @@ int antenna_tcp_try_accept(int idx, uint8_t peer_ip[4], uint16_t *peer_port);
 // after the TCP header; `flags`, `seq`, `ack`, `window` come from the header.
 bool antenna_deliver_tcp(const uint8_t src_ip[4], uint16_t src_port,
                          uint16_t dst_port, uint8_t flags, uint32_t seq,
-                         uint32_t ack, const uint8_t *payload, uint32_t plen);
+                         uint32_t ack, const uint8_t *payload, uint32_t plen,
+                         int deliver_ns = 0); // see antenna_deliver_udp
 
 // TCP flag bits we encode/decode.
 constexpr uint8_t kTcpFin = 0x01;
@@ -227,6 +251,14 @@ constexpr uint8_t kTcpSyn = 0x02;
 constexpr uint8_t kTcpRst = 0x04;
 constexpr uint8_t kTcpPsh = 0x08;
 constexpr uint8_t kTcpAck = 0x10;
+
+// veth: create a cross-namespace point-to-point link. One end is in net_ns 0 with
+// host_ip, the other in child_ns with child_ip. A datagram to either endpoint's IP
+// (from its peer's ns) is delivered into that endpoint's ns. Forwarding core for
+// container networking; a netlink RTM_NEWLINK front-end can drive it later.
+bool antenna_veth_connect(const uint8_t host_ip[4], int child_ns, const uint8_t child_ip[4]);
+int antenna_veth_route(const uint8_t dst_ip[4], int sender_ns, uint8_t out_src_ip[4]);
+bool antenna_veth_disconnect(const uint8_t ip[4]); // free the veth pair owning `ip`
 
 // Debug helper: print the Antenna table.
 void antenna_report();

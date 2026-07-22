@@ -3,8 +3,10 @@
 #include "arch/aarch64/cpu.hpp"
 #include "index/anti_skill.hpp"
 #include "index/artificial_heaven.hpp"
+#include "index/fortis931.hpp" // fortis931_itimer_tick_locked (setitimer -> SIGALRM)
 #include "index/imaginary_number_district.hpp"
 #include "index/linux_abi.hpp" // linux_deliver_signal_locked (SIGCHLD on child exit)
+#include "index/last_order.hpp" // last_order_ticks (cgroup cpu.max period accounting)
 
 namespace index {
 
@@ -93,11 +95,303 @@ static bool slot_in_use_locked(uint32_t i) {
     return false;
 }
 
+// [SkillOut] Exported form for fortis931's fatal-kill capture gate: the
+// victim's mm may be stripped ONLY while no CPU references it (no scheduler
+// claim, no hardware-execution truth) -- a referenced victim may be mid-EL1-
+// syscall dereferencing its own e->mm, ghost-executing at EL0 until its
+// core's next tick, or sitting in a claim-to-resume window; pulling the mm
+// in any of those states is a UAF/null-deref. Deferred victims are reclaimed
+// by the skill_out sweep once their references drain. Caller holds
+// g_esper_lock.
+bool esper_slot_in_use_locked(int idx) {
+    return idx >= 0 && static_cast<uint32_t>(idx) < kMaxEspers &&
+           slot_in_use_locked(static_cast<uint32_t>(idx));
+}
+
+// Count live (ready/running/waiting) processes owned by `uid` -- for RLIMIT_NPROC
+// enforcement on fork/clone (fork-bomb containment + multi-user fairness so one
+// uid can't grab the whole Esper pool).
+uint32_t esper_count_uid(uint32_t uid) {
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < kMaxEspers; ++i) {
+        const EsperState s = g_espers[i].state;
+        if ((s == EsperState::ready || s == EsperState::running ||
+             s == EsperState::waiting) && g_espers[i].uid == uid) {
+            ++n;
+        }
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return n;
+}
+
+// ---- cgroup v2 (pids controller) ------------------------------------------
+namespace {
+struct Cgroup {
+    char path[128];
+    int pids_max;
+    int64_t memory_max;
+    uint64_t memory_pages;
+    // cpu controller (cpu.max): quota_ticks of CPU per period_ticks (100 Hz ticks,
+    // 10 ms each). quota < 0 == "max" (unlimited). used_ticks accumulates within the
+    // current period, which resets when last_order_ticks advances >= period_ticks
+    // past period_start. See cgroup_cpu_throttled_locked.
+    int64_t cpu_quota_ticks;
+    int64_t cpu_period_ticks;
+    uint64_t cpu_used_ticks;
+    uint64_t cpu_period_start;
+    // io controller (io.max): rbps/wbps in bytes per second (<0 == "max"). Bytes
+    // read/written through a FILE fd are charged per 100 ms period (10 ticks); once
+    // over budget the pick scans skip the task (same throttle as cpu.max), so an
+    // over-io-budget task is descheduled and cannot issue more io -- io.max enforced
+    // under contention. Distinct from cpu.max: a low-CPU / high-io task trips this
+    // but not the cpu quota.
+    int64_t io_rbps;
+    int64_t io_wbps;
+    uint64_t io_rbytes_used;
+    uint64_t io_wbytes_used;
+    uint64_t io_period_start;
+    bool used;
+};
+Cgroup g_cgroups[32] = {};
+constexpr uint64_t kCgPageSize = 4096;
+bool cg_path_eq(const char *a, const char *b) {
+    for (uint32_t i = 0; i < 128; ++i) { if (a[i] != b[i]) return false; if (a[i] == 0) return true; }
+    return true;
+}
+} // namespace
+
+int cgroup_find_or_create(const char *path) {
+    if (path == nullptr) return -1;
+    int freeslot = -1;
+    for (int i = 0; i < 32; ++i) {
+        if (g_cgroups[i].used) { if (cg_path_eq(g_cgroups[i].path, path)) return i; }
+        else if (freeslot < 0) freeslot = i;
+    }
+    if (freeslot < 0) return -1;
+    Cgroup &c = g_cgroups[freeslot];
+    c.used = true;
+    c.pids_max = -1; // "max" until set
+    c.memory_max = -1;
+    c.memory_pages = 0;
+    c.cpu_quota_ticks = -1;   // no cpu.max -> unlimited (never throttled)
+    c.cpu_period_ticks = 10;  // default 100 ms period at 100 Hz
+    c.cpu_used_ticks = 0;
+    c.cpu_period_start = 0;
+    c.io_rbps = -1;           // no io.max -> unlimited
+    c.io_wbps = -1;
+    c.io_rbytes_used = 0;
+    c.io_wbytes_used = 0;
+    c.io_period_start = 0;
+    uint32_t i = 0; for (; path[i] && i < 127; ++i) c.path[i] = path[i]; c.path[i] = 0;
+    return freeslot;
+}
+void cgroup_set_memory_max(int idx, int64_t max) {
+    if (idx >= 0 && idx < 32 && g_cgroups[idx].used) g_cgroups[idx].memory_max = max;
+}
+// cpu controller (cpu.max = "$QUOTA $PERIOD" in microseconds). quota < 0 == "max".
+// Converts to 100 Hz ticks (10 ms each, min 1). All later reads/writes of the
+// used/period fields happen under g_esper_lock (charge from the preempt path,
+// throttle-check from the pick scans), so this rare config write needs no lock --
+// same as cgroup_set_pids_max / _memory_max.
+void cgroup_set_cpu_max(int idx, int64_t quota_us, int64_t period_us) {
+    if (idx < 0 || idx >= 32 || !g_cgroups[idx].used) return;
+    Cgroup &c = g_cgroups[idx];
+    if (quota_us < 0) { c.cpu_quota_ticks = -1; return; } // "max" -> unlimited
+    int64_t qt = quota_us / 10000; if (qt < 1) qt = 1;
+    int64_t pt = period_us / 10000; if (pt < 1) pt = 1;
+    c.cpu_quota_ticks = qt;
+    c.cpu_period_ticks = pt;
+    c.cpu_used_ticks = 0;
+    c.cpu_period_start = last_order_ticks();
+}
+// Reset the period window if it has fully elapsed (lazy; caller holds g_esper_lock).
+static void cg_cpu_reset_if_elapsed(Cgroup &c, uint64_t now) {
+    if (now - c.cpu_period_start >= static_cast<uint64_t>(c.cpu_period_ticks)) {
+        c.cpu_period_start = now;
+        c.cpu_used_ticks = 0;
+    }
+}
+// Charge one 100 Hz tick of CPU to e's cgroup (called for the running Esper from
+// the preempt path). No-op for a process outside a cpu.max-limited cgroup, so the
+// existing all-unlimited workload is byte-identical. Caller holds g_esper_lock.
+void cgroup_charge_cpu_tick_locked(Esper *e) {
+    if (e == nullptr || e->cgroup_id < 0 || e->cgroup_id >= 32) return;
+    Cgroup &c = g_cgroups[e->cgroup_id];
+    if (!c.used || c.cpu_quota_ticks < 0) return; // unlimited -> no accounting
+    cg_cpu_reset_if_elapsed(c, last_order_ticks());
+    c.cpu_used_ticks++;
+}
+// Has e's cgroup used up its cpu.max quota for the current period? The pick scans
+// skip a throttled Esper, so a competing (unlimited) task gets the CPU it can't --
+// i.e. cpu.max is enforced UNDER CONTENTION. Against an otherwise-idle core a sole
+// throttled task still runs (no park-and-rewake yet). Returns false for any process
+// outside a cpu.max cgroup, keeping the pick byte-identical for them. Caller holds
+// g_esper_lock.
+bool cgroup_cpu_throttled_locked(Esper *e) {
+    if (e == nullptr || e->cgroup_id < 0 || e->cgroup_id >= 32) return false;
+    Cgroup &c = g_cgroups[e->cgroup_id];
+    if (!c.used || c.cpu_quota_ticks < 0) return false; // unlimited -> never
+    cg_cpu_reset_if_elapsed(c, last_order_ticks());
+    return c.cpu_used_ticks >= static_cast<uint64_t>(c.cpu_quota_ticks);
+}
+// io controller (io.max = rbps/wbps bytes per second; <0 == "max"). Enforced by the
+// same scheduler skip as cpu.max: bytes moved through a FILE fd are charged per
+// 100 ms period, and once a cgroup is over its read OR write budget the pick scans
+// skip its tasks -- so an over-budget task is descheduled and cannot issue more io.
+constexpr uint64_t kIoPeriodTicks = 10; // 100 ms at 100 Hz
+void cgroup_set_io_max(int idx, int64_t rbps, int64_t wbps) {
+    if (idx < 0 || idx >= 32 || !g_cgroups[idx].used) return;
+    Cgroup &c = g_cgroups[idx];
+    c.io_rbps = rbps; // <0 keeps that direction unlimited
+    c.io_wbps = wbps;
+    c.io_rbytes_used = 0;
+    c.io_wbytes_used = 0;
+    c.io_period_start = last_order_ticks();
+}
+static void cg_io_reset_if_elapsed(Cgroup &c, uint64_t now) {
+    if (now - c.io_period_start >= kIoPeriodTicks) {
+        c.io_period_start = now;
+        c.io_rbytes_used = 0;
+        c.io_wbytes_used = 0;
+    }
+}
+// Charge `bytes` of file io to e's cgroup. Unconstrained cgroups take NO lock and
+// return immediately (the apt / normal-file-io path is byte-identical); only an
+// io.max-limited cgroup acquires g_esper_lock to update its per-period counter.
+void cgroup_io_charge(Esper *e, uint64_t bytes, bool is_write) {
+    if (e == nullptr || e->cgroup_id < 0 || e->cgroup_id >= 32 || bytes == 0) return;
+    Cgroup &c = g_cgroups[e->cgroup_id];
+    if (!c.used || (is_write ? c.io_wbps : c.io_rbps) < 0) return; // this direction unlimited
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    cg_io_reset_if_elapsed(c, last_order_ticks());
+    if (is_write) c.io_wbytes_used += bytes; else c.io_rbytes_used += bytes;
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+}
+// Is e's cgroup over its io.max read OR write budget this period? Budget = bytes/sec
+// scaled to the 100 ms period. Returns false for any process outside an io.max
+// cgroup (pick stays byte-identical for them). Caller holds g_esper_lock.
+bool cgroup_io_throttled_locked(Esper *e) {
+    if (e == nullptr || e->cgroup_id < 0 || e->cgroup_id >= 32) return false;
+    Cgroup &c = g_cgroups[e->cgroup_id];
+    if (!c.used || (c.io_rbps < 0 && c.io_wbps < 0)) return false; // both unlimited
+    cg_io_reset_if_elapsed(c, last_order_ticks());
+    // Per-period budget = bytes/sec / (periods per second). 100 Hz / kIoPeriodTicks
+    // ticks-per-period = 10 periods/sec, so budget = bytes/sec / 10.
+    const uint64_t periods_per_sec = 100 / kIoPeriodTicks;
+    if (c.io_rbps >= 0 && c.io_rbytes_used >= static_cast<uint64_t>(c.io_rbps) / periods_per_sec)
+        return true;
+    if (c.io_wbps >= 0 && c.io_wbytes_used >= static_cast<uint64_t>(c.io_wbps) / periods_per_sec)
+        return true;
+    return false;
+}
+// HARD cap (against an idle core): if e is over its cpu.max OR io.max budget this
+// period, return the cntpct at which it should be re-admitted (now + one full
+// controller period, so the period is guaranteed reset by then); else 0. The IRQ
+// tick uses this to PARK an over-budget task -- like a nanosleep -- so the core
+// idles even with no competitor, turning the contention-only throttle into a real
+// ceiling. Takes g_esper_lock itself (only ever reached for a task in a cpu.max/
+// io.max cgroup; every other task returns 0 before the lock, staying byte-identical).
+uint64_t cgroup_hardcap_park_deadline(Esper *e, uint64_t now_cntpct, uint64_t cntfrq) {
+    if (e == nullptr || e->cgroup_id < 0 || e->cgroup_id >= 32 || cntfrq == 0) return 0;
+    {
+        // Cheap unlocked pre-check: skip the lock entirely for the common case of a
+        // task with neither controller limited (the whole normal workload).
+        Cgroup &c = g_cgroups[e->cgroup_id];
+        if (!c.used || (c.cpu_quota_ticks < 0 && c.io_rbps < 0 && c.io_wbps < 0)) return 0;
+    }
+    uint64_t period_ticks = 0;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    Cgroup &c = g_cgroups[e->cgroup_id];
+    if (c.used) {
+        if (cgroup_cpu_throttled_locked(e)) period_ticks = static_cast<uint64_t>(c.cpu_period_ticks);
+        if (cgroup_io_throttled_locked(e)) {
+            if (period_ticks == 0 || kIoPeriodTicks < period_ticks) period_ticks = kIoPeriodTicks;
+        }
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    if (period_ticks == 0) return 0; // within budget -> no park
+    const uint64_t deadline = now_cntpct + period_ticks * (cntfrq / 100);
+    return deadline == 0 ? 1 : deadline; // 0 is the "no park" sentinel; never collide
+}
+// The sysfs path of a cgroup by index ("/sys/fs/cgroup/..."); "/" for none.
+// Backs /proc/<pid>/cgroup.
+const char *cgroup_path_for(int idx) {
+    if (idx < 0 || idx >= 32 || !g_cgroups[idx].used) return "/";
+    return g_cgroups[idx].path;
+}
+// Charge one page to e's cgroup. Returns false (deny the fault) if it would exceed
+// memory.max. No-op + allow for processes outside a memory-limited cgroup.
+bool cgroup_charge_page(Esper *e) {
+    if (e == nullptr || e->cgroup_id < 0 || e->cgroup_id >= 32) return true;
+    Cgroup &c = g_cgroups[e->cgroup_id];
+    if (!c.used || c.memory_max < 0) return true; // unlimited
+    if ((c.memory_pages + 1) * kCgPageSize > static_cast<uint64_t>(c.memory_max)) return false;
+    c.memory_pages++;
+    e->cg_charged_pages++;
+    return true;
+}
+// True if e's cgroup is at/over memory.max (the next page charge would be denied).
+// The fault handler uses this to distinguish a memory.max OOM from a real fault.
+bool cgroup_at_limit(Esper *e) {
+    if (e == nullptr || e->cgroup_id < 0 || e->cgroup_id >= 32) return false;
+    Cgroup &c = g_cgroups[e->cgroup_id];
+    if (!c.used || c.memory_max < 0) return false;
+    return (c.memory_pages + 1) * kCgPageSize > static_cast<uint64_t>(c.memory_max);
+}
+// Release e's memory charge (on exit). Subtracts only what e actually charged.
+void cgroup_uncharge(Esper *e) {
+    if (e == nullptr || e->cgroup_id < 0 || e->cgroup_id >= 32 || e->cg_charged_pages == 0) return;
+    Cgroup &c = g_cgroups[e->cgroup_id];
+    if (c.used) c.memory_pages = (c.memory_pages >= e->cg_charged_pages) ? c.memory_pages - e->cg_charged_pages : 0;
+    e->cg_charged_pages = 0;
+}
+void cgroup_set_pids_max(int idx, int max) {
+    if (idx >= 0 && idx < 32 && g_cgroups[idx].used) g_cgroups[idx].pids_max = max;
+}
+void cgroup_assign_pid(uint32_t pid, int idx) {
+    if (idx < 0 || idx >= 32) return;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    for (uint32_t i = 0; i < kMaxEspers; ++i) {
+        if (g_espers[i].pid == pid && g_espers[i].state != EsperState::free) {
+            g_espers[i].cgroup_id = idx; break;
+        }
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+}
+uint32_t cgroup_count(int idx) {
+    if (idx < 0 || idx >= 32) return 0;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < kMaxEspers; ++i) {
+        const EsperState s = g_espers[i].state;
+        if (g_espers[i].cgroup_id == idx &&
+            (s == EsperState::ready || s == EsperState::running || s == EsperState::waiting)) ++n;
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return n;
+}
+bool cgroup_can_fork(const Esper *p) {
+    if (p == nullptr || p->cgroup_id < 0 || p->cgroup_id >= 32) return true;
+    const int max = g_cgroups[p->cgroup_id].pids_max;
+    if (max < 0) return true; // unlimited
+    return static_cast<int>(cgroup_count(p->cgroup_id)) < max;
+}
+
 int esper_create(const char *name) {
     const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    // [SkillOut] Both scans also skip a dead slot that still OWNS its address
+    // space (mm != nullptr): that is a signal-killed corpse whose strip was
+    // deferred (it was still referenced by a core at kill time) and which the
+    // sweep has not yet reclaimed. Recycling it here would `e = Esper{}` the
+    // mm pointer away before the sweep captures it -- leaking the whole
+    // PersonalReality forever. The sweep nulls mm within a few ticks, after
+    // which the slot is allocatable as before. (Voluntary exits null mm in
+    // their own exit path, so ordinary zombies/free slots are unaffected.)
     int slot = -1;
     for (uint32_t i = 0; i < kMaxEspers; ++i) {
-        if (g_espers[i].state == EsperState::free && !slot_in_use_locked(i)) {
+        if (g_espers[i].state == EsperState::free && !slot_in_use_locked(i) &&
+            g_espers[i].mm == nullptr) {
             slot = static_cast<int>(i);
             break;
         }
@@ -107,7 +401,7 @@ int esper_create(const char *name) {
         for (uint32_t i = 0; i < kMaxEspers; ++i) {
             if (g_espers[i].state == EsperState::exited ||
                 g_espers[i].state == EsperState::faulted) {
-                if (slot_in_use_locked(i)) continue;
+                if (slot_in_use_locked(i) || g_espers[i].mm != nullptr) continue;
                 if (slot < 0 || g_espers[i].pid < g_espers[slot].pid) {
                     slot = static_cast<int>(i);
                 }
@@ -252,6 +546,8 @@ void wake_sleepers_locked() {
             e.state = EsperState::ready;
         }
     }
+    // Same cpu-0 100 Hz cadence: fire any expired setitimer(ITIMER_REAL) -> SIGALRM.
+    fortis931_itimer_tick_locked();
 }
 
 // Atomically pick + claim a ready Esper for THIS CPU. Caller holds
@@ -289,18 +585,29 @@ int pick_and_claim_locked(int after) {
     // download "zeroed-context" crash -- then restores it. Active cores drain
     // here on their next pick (preempt/park/exit all route through this); the -1
     // return is the well-worn "nothing runnable -> idle" path.
+    (void)after; // CFS picks by least vruntime, not by round-robin position.
     if (arch::this_cpu_id() >= g_online_cpus) return -1;
     if (arch::this_cpu_id() == 0) wake_sleepers_locked();
-    for (uint32_t step = 1; step <= kMaxEspers; ++step) {
-        const int idx = static_cast<int>((after + step) % kMaxEspers);
-        if (g_espers[idx].state == EsperState::ready && !running_somewhere_locked(idx)) {
-            g_espers[idx].state = EsperState::running;
-            const uint32_t cpu = arch::this_cpu_id();
-            if (cpu < kMaxCpus) g_running[cpu] = idx;
-            return idx;
+    // Scan every slot for the runnable Esper that has accrued the LEAST vruntime
+    // (run the least, weighted by nice). The CLAIM (state flip + g_running write)
+    // is identical to the round-robin version -- only the selection criterion
+    // changed -- so every SMP-safety invariant it relied on is unchanged.
+    int best = -1;
+    uint64_t best_vrt = 0;
+    for (uint32_t i = 0; i < kMaxEspers; ++i) {
+        if (g_espers[i].state == EsperState::ready && !running_somewhere_locked(i)) {
+            if (cgroup_cpu_throttled_locked(&g_espers[i])) continue; // over cpu.max this period
+            if (cgroup_io_throttled_locked(&g_espers[i])) continue;  // over io.max this period
+            const uint64_t v = g_espers[i].vruntime;
+            if (best < 0 || v < best_vrt) { best_vrt = v; best = static_cast<int>(i); }
         }
     }
-    return -1;
+    if (best >= 0) {
+        g_espers[best].state = EsperState::running;
+        const uint32_t cpu = arch::this_cpu_id();
+        if (cpu < kMaxCpus) g_running[cpu] = best;
+    }
+    return best;
 }
 
 // Legacy parent-wake predicate. Existing single-core code uses
@@ -332,6 +639,13 @@ void maybe_wake_parent_locked(Esper &me) {
         return;
     }
     Esper &p = g_espers[parent_idx];
+    // An orphan adopted by init (reparented when its original parent died) is
+    // auto-reaped silently: init didn't spawn it and never wait4s for it
+    // specifically, so waking init's wait4 -- which serves init's OWN children
+    // (respawned getty/sshd/the boot shell) -- with a stranger's pid corrupts
+    // init's bookkeeping (it tore down the boot shell). Just free the slot (the
+    // heavy resources were freed at exit): no zombie, no leak, init undisturbed.
+    if (me.reparented) { me.state = EsperState::free; return; }
     if (parent_is_in_wait4_locked(p)) {
         // Honor wait4's pid argument: a parent blocked in waitpid(PID) must only
         // be woken+reaped by THAT child. A non-matching child just stays a zombie
@@ -341,6 +655,7 @@ void maybe_wake_parent_locked(Esper &me) {
             me.pid == static_cast<uint32_t>(p.wait4_target_pid)) {
             p.regs[0] = me.pid;
             p.pending_status = me.exit_code;
+            p.pending_term_signal = me.term_signal; // 0 = normal exit; >0 = signalled
             p.has_pending_status = (p.wait_status_ptr != 0);
             p.state = EsperState::ready;
             me.state = EsperState::free; // reaped by the just-woken wait()
@@ -358,6 +673,9 @@ void maybe_wake_parent_locked(Esper &me) {
     // default action for SIGCHLD is to ignore it).
     const uint64_t chld = p.sig_handler[17 /*SIGCHLD*/];
     if (chld == 0 /*SIG_DFL*/ || chld == 1 /*SIG_IGN*/) {
+        // SIG_IGN -> POSIX auto-reaps (no zombie); free the slot (heavy resources
+        // were freed at exit). SIG_DFL keeps the zombie for the parent's wait4.
+        if (chld == 1 /*SIG_IGN*/) me.state = EsperState::free;
         return;
     }
     if (p.state == EsperState::waiting &&
@@ -388,9 +706,12 @@ void maybe_wake_parent_locked(Esper &me) {
         // and the signal is delivered from sig_pending on the resume drain, after
         // which the read/recv replays cleanly (SA_RESTART-style). Mirrors Linux,
         // where a SA_RESTART-handled signal restarts a slow read transparently.
-        if (p.ipc_wait_kind == Esper::IpcWaitKind::PollWait) {
-            p.regs[0] = static_cast<uint64_t>(-4); // -EINTR (ppoll guards ufds=-4)
-        }
+        // [Fuse=KAZAKIRI] No regs[0] poke at all any more -- not even for
+        // PollWait. The replayed ppoll re-enters with its ufds intact (the old
+        // -EINTR poke blinded that whole ppoll invocation's fd array on a
+        // spurious wake) and its own top-of-loop signal check delivers the
+        // SIGCHLD under the cached ppoll sigset; every other replay-style park
+        // is handled by the syscall-entry signal gate on replay.
         p.ipc_wait_kind = Esper::IpcWaitKind::None;
         p.ipc_wait_id = -1;
         p.wait_pipe_idx = -1;
@@ -437,6 +758,35 @@ int esper_park_and_pick(int cur_idx) {
 int esper_preempt_and_pick(int cur_idx) {
     const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
     if (arch::this_cpu_id() == 0) wake_sleepers_locked(); // central nanosleep wake
+    // [SkillOut] Ghost-resume cure (the cross-kill mm-free root): cur may have
+    // been marked exited/faulted by ANOTHER CPU (fortis931 kill, group-exit) --
+    // or even auto-reaped to free -- while this core was still executing it at
+    // EL0; the hardware only stops at this very tick. The resurrect guard below
+    // never flips a dead cur back to ready, but the old code also KEPT RUNNING
+    // it whenever nothing else was ready (next<0 -> the caller erets straight
+    // back into the corpse). That pinned g_running[cpu] + g_cpu_active_mm[cpu]
+    // at the victim forever, so reality_unref's release barrier could only end
+    // via its 400M-spin safety valve -- freeing the page tables under a still-
+    // executing core (the cpustop smp=8 FAULTLOOP of the first fix attempt).
+    // Detect the dead cur HERE, release this CPU's claim, and pick a successor
+    // unconditionally (no vruntime comparison -- a corpse cannot "keep" the
+    // CPU). With nothing runnable return kEsperCurDead so esper_preempt
+    // abandons the frame via leave_user() (kernel TTBR0 + active-mm clear);
+    // the release barrier then always terminates within one tick.
+    if (cur_idx >= 0 && static_cast<uint32_t>(cur_idx) < kMaxEspers) {
+        const EsperState cs = g_espers[cur_idx].state;
+        if (cs == EsperState::exited || cs == EsperState::faulted ||
+            cs == EsperState::free) {
+            clear_running_slot_locked(cur_idx);
+            const int next = pick_and_claim_locked(cur_idx);
+            anti_skill_unlock_irqrestore(g_esper_lock, flags);
+            return next >= 0 ? next : kEsperCurDead;
+        }
+    }
+    // cgroup cpu.max: charge this core's running task one tick before re-picking.
+    // No-op unless cur is in a cpu.max-limited cgroup (existing workload unchanged).
+    if (cur_idx >= 0 && static_cast<uint32_t>(cur_idx) < kMaxEspers)
+        cgroup_charge_cpu_tick_locked(&g_espers[cur_idx]);
     int next = -1;
     // Honor the EL0 core cap here too: pick_and_claim_locked's header promises
     // "preempt/park/exit all route through [the cap]", but preempt has its own
@@ -448,17 +798,30 @@ int esper_preempt_and_pick(int cur_idx) {
     // pick). cpu 0 always passes (cap is >= 1); uncapped g_online_cpus == ncores
     // so every core scans as before -- normal SMP is unchanged.
     if (arch::this_cpu_id() < g_online_cpus) {
-        for (uint32_t step = 1; step <= kMaxEspers; ++step) {
-            const int idx = static_cast<int>((cur_idx + step) % kMaxEspers);
-            if (idx == cur_idx) continue;
-            if (g_espers[idx].state == EsperState::ready && !running_somewhere_locked(idx)) {
-                next = idx;
-                break;
+        // CFS preempt: switch to a ready Esper only if one has accrued a LOWER
+        // vruntime than cur (has run less). cur charged this tick's vruntime before
+        // calling us, so a low-nice cur (slow-growing vruntime) keeps the CPU until
+        // others catch up. If cur is still the least-vruntime runnable task, keep it
+        // (next stays -1). The CLAIM below is byte-identical to the round-robin
+        // version -- only the selection changed, so SMP safety is unchanged.
+        const uint64_t cur_vrt = (cur_idx >= 0 && static_cast<uint32_t>(cur_idx) < kMaxEspers)
+                                     ? g_espers[cur_idx].vruntime : ~0ull;
+        uint64_t best_vrt = 0;
+        for (uint32_t i = 0; i < kMaxEspers; ++i) {
+            if (static_cast<int>(i) == cur_idx) continue;
+            if (g_espers[i].state == EsperState::ready && !running_somewhere_locked(i)) {
+                if (cgroup_cpu_throttled_locked(&g_espers[i])) continue; // over cpu.max this period
+                if (cgroup_io_throttled_locked(&g_espers[i])) continue;  // over io.max this period
+                const uint64_t v = g_espers[i].vruntime;
+                if (next < 0 || v < best_vrt) { best_vrt = v; next = static_cast<int>(i); }
             }
         }
+        // Keep cur unless the best ready task has strictly lower vruntime.
+        if (next >= 0 && best_vrt >= cur_vrt) next = -1;
     }
     if (next < 0) {
-        // No one else ready -- keep cur running; no state flip.
+        // cur is still the least-vruntime runnable task (or none other ready) --
+        // keep cur running; no state flip.
         anti_skill_unlock_irqrestore(g_esper_lock, flags);
         return -1;
     }
@@ -502,6 +865,49 @@ void esper_detach_tracees_locked(int dead_tracer) {
     }
 }
 
+// On a process's death, reparent its surviving children so none keeps a dangling
+// `parent` slot (which gets recycled into an unrelated process -> misdirected
+// SIGCHLD / wait4 wakeups). POSIX hands orphans to init (pid 1). A child that is
+// already an unreaped zombie is reaped here -- its original parent is gone and
+// init won't collect arbitrary orphans -- which is safe because a zombie's heavy
+// resources (mm/fds/images) were freed at its exit; this just frees the slot,
+// preventing exhaustion of the kMaxEspers=64 pool. Caller holds g_esper_lock.
+// [SkillOut] External linkage (was static): fortis931's fatal signal-kill is a
+// death path too and must reparent exactly like the voluntary/fault exits --
+// it previously didn't, so killing a forking parent left its children with a
+// dangling parent index (misdirected wait4/SIGCHLD after slot recycle) and
+// its unreaped zombie children leaked their slots forever.
+void esper_reparent_children_locked(int dying_idx) {
+    if (dying_idx < 0) return;
+    int init_slot = -1;
+    for (uint32_t i = 0; i < kMaxEspers; ++i) {
+        if (g_espers[i].pid == 1 &&
+            (g_espers[i].state == EsperState::ready ||
+             g_espers[i].state == EsperState::running ||
+             g_espers[i].state == EsperState::waiting)) { init_slot = static_cast<int>(i); break; }
+    }
+    for (uint32_t i = 0; i < kMaxEspers; ++i) {
+        if (static_cast<int>(i) == dying_idx) continue;
+        Esper &c = g_espers[i];
+        if (c.parent != dying_idx) continue;
+        if (c.state == EsperState::exited || c.state == EsperState::faulted) {
+            c.state = EsperState::free; // unreaped zombie of a dying parent -> reap
+        } else {
+            c.parent = init_slot;       // live orphan -> init (or -1 if init is gone)
+            c.reparented = true;        // auto-reap silently on its exit
+        }
+    }
+}
+
+// Exported so fortis931's signal-kill (Fatal) path reuses the ONE canonical
+// parent-notification instead of duplicating a subset of it (wait4 wake with
+// pid-match, SIGCHLD delivery, SIG_IGN auto-reap, reparent/ptrace/PollWait
+// guards). Caller holds g_esper_lock and has already set child.state=exited plus
+// exit_code/term_signal. Mirrors the notify half of esper_exit_and_pick.
+void esper_notify_parent_of_exit_locked(Esper &child) {
+    maybe_wake_parent_locked(child);
+}
+
 int esper_exit_and_pick(int me_idx, int64_t code) {
     const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
     if (me_idx >= 0 && static_cast<uint32_t>(me_idx) < kMaxEspers) {
@@ -511,6 +917,8 @@ int esper_exit_and_pick(int me_idx, int64_t code) {
         clear_running_slot_locked(me_idx);
         maybe_wake_parent_locked(me);
         esper_detach_tracees_locked(me_idx); // don't orphan a dying tracer's tracees
+        esper_reparent_children_locked(me_idx); // orphans -> init (no dangling parent)
+        cgroup_uncharge(&me);                  // release the cgroup memory charge
     }
     const int next = pick_and_claim_locked(me_idx);
     anti_skill_unlock_irqrestore(g_esper_lock, flags);
@@ -526,7 +934,7 @@ int esper_exit_and_pick(int me_idx, int64_t code) {
 // ready Esper once. Used by the EL0 fault path for CLONE_VM groups: java's VM
 // thread faulting on shutdown must take down the whole JVM process, not leave
 // the main thread blocked in join or resumable into a freed mm (vma_count=0).
-int esper_group_exit_and_pick(int fault_idx, const void *mm, int64_t code) {
+int esper_group_exit_and_pick(int fault_idx, const void *mm, int64_t code, int term_sig) {
     const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
     for (uint32_t i = 0; i < kMaxEspers; ++i) {
         Esper &o = g_espers[i];
@@ -537,9 +945,15 @@ int esper_group_exit_and_pick(int fault_idx, const void *mm, int64_t code) {
         if (static_cast<const void *>(o.mm) != mm) continue;
         o.state = EsperState::exited;
         o.exit_code = code;
+        // term_sig>0 (a fatal signal: SIGSEGV/SIGBUS/SIGKILL) makes the parent's
+        // wait4 report WIFSIGNALED(term_sig) instead of WIFEXITED(128+sig). Must be
+        // set BEFORE maybe_wake_parent_locked, which copies it into the woken
+        // parent's pending_term_signal. term_sig==0 for a voluntary exit_group.
+        o.term_signal = term_sig;
         clear_running_slot_locked(static_cast<int>(i));
         maybe_wake_parent_locked(o);
         esper_detach_tracees_locked(static_cast<int>(i));
+        esper_reparent_children_locked(static_cast<int>(i)); // orphans -> init
     }
     const int next = pick_and_claim_locked(fault_idx);
     anti_skill_unlock_irqrestore(g_esper_lock, flags);
@@ -555,6 +969,7 @@ int esper_fault_and_pick(int me_idx) {
         // Faulted children do not wake wait4 -- matches the legacy
         // single-core behaviour where esper_fault never touched the parent.
         esper_detach_tracees_locked(me_idx); // a crashing tracer must not orphan its tracees
+        esper_reparent_children_locked(me_idx); // orphans -> init (no dangling parent)
     }
     const int next = pick_and_claim_locked(me_idx);
     anti_skill_unlock_irqrestore(g_esper_lock, flags);
@@ -572,6 +987,12 @@ void esper_fault_current(int me_idx) {
     if (me_idx >= 0 && static_cast<uint32_t>(me_idx) < kMaxEspers) {
         g_espers[me_idx].state = EsperState::faulted;
         clear_running_slot_locked(me_idx);
+        // Same teardown as esper_fault_and_pick: a faulted Esper's slot is later
+        // recycled, so its tracees must detach and its children reparent to init
+        // now -- otherwise they keep a dangling parent/tracer index that a freshly
+        // allocated process inherits (mis-routed wait4/reap, orphaned tracees).
+        esper_detach_tracees_locked(me_idx);
+        esper_reparent_children_locked(me_idx);
     }
     anti_skill_unlock_irqrestore(g_esper_lock, flags);
 }
@@ -606,7 +1027,17 @@ int esper_pick_and_claim_locked(int after) {
 
 int esper_park_and_pick_locked(int cur_idx) {
     if (cur_idx >= 0 && static_cast<uint32_t>(cur_idx) < kMaxEspers) {
-        g_espers[cur_idx].state = EsperState::waiting;
+        // [SkillOut] Same dead guard as the public esper_park_and_pick: a
+        // cross-CPU kill can mark cur exited while it is mid-syscall about to
+        // park; unconditionally flipping it to waiting resurrected the corpse
+        // into an unwakeable, unreapable ghost (parent's wait4 scans only
+        // exited/faulted -> hangs forever). A dead cur is not parked -- but
+        // this CPU still releases its claim (both caller branches switch away
+        // and never resume cur), so the corpse's references drain and the
+        // sweep can reclaim its space.
+        if (g_espers[cur_idx].state == EsperState::running) {
+            g_espers[cur_idx].state = EsperState::waiting;
+        }
         clear_running_slot_locked(cur_idx);
     }
     return pick_and_claim_locked(cur_idx);

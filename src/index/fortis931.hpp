@@ -32,4 +32,8 @@ bool fortis931_kill(int target_slot, int sig);
 // immediately, if SIG_DFL terminates).
 int fortis931_kill_pgrp(uint32_t pgrp, int sig);
 
+// cpu-0 100 Hz setitimer(ITIMER_REAL) -> SIGALRM tick. Call from wake_sleepers
+// with g_esper_lock held.
+void fortis931_itimer_tick_locked();
+
 } // namespace index

@@ -42,6 +42,14 @@ enum class VmaKind : uint8_t {
     File,   // copied from file_src + (fault_va - start) on first touch
     Stack,  // like Anon but a sentinel kind so we can grow/find it later
     Brk,    // like Anon but the upper bound moves on brk()
+    Device, // maps straight to a fixed physical range (file_off = base PA); /dev/fb0
+    Shared, // shared memory: maps a contiguous shm-pool range (file_off = base PA),
+            // like Device but the pages are real RAM shared writable across fork +
+            // between processes (SysV shm + MAP_SHARED). Not CoW'd, not refcounted.
+    FileShared, // file-backed MAP_SHARED: each page comes from a shared page cache
+            // keyed by (inode, file offset), so ALL mappers of the same file region
+            // see one another's writes; dirty pages are written back to the file on
+            // msync / last-unmap. file_off = starting file offset (like File).
 };
 
 constexpr uint8_t kVmaProtR = 1; // readable from EL0
@@ -75,6 +83,14 @@ struct Vma {
     // no heap and isn't bounded by the old 8-buffer table). ELF segments leave
     // this empty and use the resident file_src buffer.
     char file_path[96] = {};
+    // ext2 inode resolved ONCE at mmap time. Page faults read by inode instead
+    // of re-walking file_path every fault: re-resolution races with concurrent
+    // directory writes (dpkg unpacking siblings into the same dir transiently
+    // broke the walk -> lateran_pread returned -1 -> a ZERO code page was mapped
+    // -> waitpid@plt jumped into zeros = SIGILL). The library's inode is stable,
+    // so by-inode reads are immune to directory churn. 0 = use file_path (tmpfs/
+    // 9p mmaps, which have no stable ext2 inode here).
+    uint32_t file_ino = 0;
 };
 
 // PersonalReality (パーソナルリアリティ): an esper's private, self-consistent
@@ -134,7 +150,15 @@ enum class FdKind { closed, console, file, pipe_read, pipe_write, socket,
                      signalfd /*signalfd4: pending signals -> readable*/,
                      inotify /*inotify_init1: Kazakiri FS-watch event queue*/,
                      pty_master /*master end of a SisterRelay pair*/,
-                     pty_slave  /*slave end (looks like a tty)*/ };
+                     pty_slave  /*slave end (looks like a tty)*/,
+                     nsfd /*/proc/<pid>/ns/uts handle: sock_idx = UTS ns slot (setns)*/,
+                     devfb /*/dev/fb0 framebuffer: ioctl geometry + mmap to screen*/,
+                     usermap /*/proc/self/{uid,gid}_map: write installs a user-ns map; sock_idx 0=uid 1=gid*/,
+                     icmp_sock /*raw/dgram ICMP socket (ping); sock_idx = socket type 2=DGRAM 3=RAW*/,
+                     timens /*/proc/self/timens_offsets: write sets the CLOCK_MONOTONIC/BOOTTIME offset*/,
+                     netlink /*AF_NETLINK (NETLINK_ROUTE): a request generates a dump read back here; sock_idx = slot*/,
+                     v6_stream /*native IPv6 TCP loopback endpoint: sock_idx = g_v6streams slot (full-addr, separate from the v4 antenna)*/,
+                     evdev /*/dev/input/event0: console keystrokes delivered as Linux input_event records*/ };
 struct Fd {
     FdKind kind = FdKind::closed;
     char path[kFdPathCap] = {};
@@ -146,6 +170,8 @@ struct Fd {
     bool nonblock = false; // O_NONBLOCK (fcntl F_SETFL): read/write return -EAGAIN
                            // instead of parking when the pipe is empty/full. apt's
                            // method runs its pipes non-blocking + drives select.
+    bool is_v6 = false;    // AF_INET6 socket: addresses are sockaddr_in6 (routed
+                           // over the v4 Antenna via IPv4-mapped ::ffff:a.b.c.d).
 };
 
 // Linux cwd buffer. Stored as an absolute, normalized path ("/" by default).
@@ -164,6 +190,12 @@ constexpr uint32_t kCwdCap = 256;
 // re-exec'd java never sees it, re-sets it, and re-execs forever (infinite loop).
 constexpr uint32_t kExecArgvCap = 64;
 constexpr uint32_t kExecEnvpCap = 64;
+
+// One queued real-time signal instance (sigqueue). RT signals QUEUE: N sends
+// produce N deliveries in FIFO order per signal number, each carrying its own
+// si_value -- unlike standard signals which coalesce into one pending bit.
+struct RtSigEnt { uint8_t signo; int32_t value; uint32_t seq; bool used; };
+constexpr uint32_t kRtQueueMax = 32; // per-process RT signal queue depth
 
 struct Esper {
     uint32_t pid = 0;
@@ -191,6 +223,18 @@ struct Esper {
     // don't honour the setuid mode bit yet.
     uint32_t uid = 0, euid = 0, suid = 0;
     uint32_t gid = 0, egid = 0, sgid = 0;
+    // Filesystem uid/gid (setfsuid/setfsgid). -1 = "follow euid/egid" (the common
+    // case); dpkg/apt set these to drop fs privilege while installing so created
+    // files get the target owner. fsuid_eff()/fsgid_eff() resolve the effective
+    // value used for file-creation ownership + access checks.
+    int64_t fsuid = -1, fsgid = -1;
+    uint32_t fsuid_eff() const { return fsuid >= 0 ? static_cast<uint32_t>(fsuid) : euid; }
+    uint32_t fsgid_eff() const { return fsgid >= 0 ? static_cast<uint32_t>(fsgid) : egid; }
+    // POSIX capabilities (capget/capset). Stored + queried so runc/libcap/setpriv
+    // don't fail on -ENOSYS; privilege itself stays euid-based (no enforcement off
+    // these bits), so storing them grants nothing -- not a privesc. Default: all
+    // caps (the system runs as crowley=root); fork inherits; execve keeps them.
+    uint64_t cap_eff = ~0ull, cap_perm = ~0ull, cap_inh = 0, cap_bnd = ~0ull, cap_amb = 0;
     // File-creation mode mask (umask). Default 022 matches Linux/musl.
     uint32_t umask = 0022;
 
@@ -202,7 +246,44 @@ struct Esper {
     Rlim rlimits[16] = {};
     EsperState state = EsperState::free;
     int64_t exit_code = 0;
+    // Terminating signal for wait-status encoding. 0 = exited normally (status =
+    // (code&0xff)<<8); >0 = killed by this signal (status = sig&0x7f, so the
+    // parent's WIFSIGNALED/WTERMSIG are correct instead of looking like a normal
+    // exit with code 128+sig). pending_term_signal carries it to a parent that
+    // was already blocked in wait4 (alongside pending_status).
+    int term_signal = 0;
+    int pending_term_signal = 0;
+    // UTS namespace membership (hostname/domainname isolation). Index of a slot in
+    // the kernel UTS-namespace table; 0 = the initial/global namespace. fork/clone
+    // inherit the parent's (shared); unshare(CLONE_NEWUTS)/clone(CLONE_NEWUTS) give
+    // a private copy. This is the first container-isolation primitive (goal #3).
+    int uts_ns = 0;
+    int user_ns = 0;          // user namespace index (uid/gid mapping); 0 = initial
+    int mount_ns = 0;         // mount namespace id; 0 = initial (global mounts)
+    int pid_ns = 0;           // PID namespace id; 0 = initial (global pids)
+    uint32_t ns_pid = 0;      // pid WITHIN pid_ns (1 = the ns's init); 0 if pid_ns==0
+    bool pid_ns_pending = false; // unshare(CLONE_NEWPID): next fork enters a new pid-ns
+    int cgroup_id = -1;       // cgroup v2 membership (index into the cgroup table); -1 = none
+    int ipc_ns = 0;           // IPC namespace (CLONE_NEWIPC): SysV shm/sem/msg isolation; 0 = initial
+    int net_ns = 0;           // network namespace (CLONE_NEWNET): a net_ns != 0 socket is isolated
+    int time_ns = 0;          // time namespace (CLONE_NEWTIME): MONOTONIC/BOOTTIME offset; 0 = initial
+    int8_t nice_val = 0;      // scheduling nice (-20..19); setpriority stores, getpriority reports.
+    uint64_t vruntime = 0;    // CFS virtual runtime: per tick the running task accrues vruntime_weight(nice)
+                              // (low nice -> small step -> grows slow -> favored). The scheduler picks the
+                              // LEAST-vruntime ready task, giving long-term weighted fairness. fork inherits
+                              // the parent's vruntime so a new task can't monopolize from 0.
+    uint64_t cg_charged_pages = 0; // pages this process charged to its cgroup (memory controller)
+    // setitimer(ITIMER_REAL): absolute cntpct deadline (0 = disarmed) + repeat
+    // interval (0 = one-shot). fortis931_itimer_tick_locked (cpu-0 100 Hz
+    // wake_sleepers) raises SIGALRM at the deadline; nanosleep_park's signal-check
+    // delivers it to the handler.
+    uint64_t itimer_real_deadline = 0;
+    uint64_t itimer_real_interval = 0;
+    uint64_t cpu_ticks = 0;   // CPU time consumed, in 100Hz ticks (tick-sampled).
+                              // Feeds getrusage/times + /proc/<pid>/stat -> top %CPU.
     int parent = -1;          // parent Esper slot, or -1 (for wait())
+    bool reparented = false;  // adopted by init after its original parent died:
+                              // auto-reap silently on exit (don't wake init's wait4)
     uint32_t code_pages = 0;  // code pages mapped (for fork's address-space copy)
 
     // EL0 execution context, valid once `started`.
@@ -327,6 +408,9 @@ struct Esper {
         PtraceStop = 14,     // ptrace (Mental Out) stop: tracee parked here is
                              // NOT woken by any generic path -- only the tracer's
                              // PTRACE_CONT/SYSCALL/SINGLESTEP/DETACH resumes it.
+        JobStop = 15,        // job-control stop (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU):
+                             // parked here, resumed ONLY by SIGCONT. The generic
+                             // wakes skip it (kind-specific), like PtraceStop.
     };
     IpcWaitKind ipc_wait_kind = IpcWaitKind::None;
     int ipc_wait_id = -1;
@@ -392,6 +476,15 @@ struct Esper {
     uint64_t sig_mask = 0;
     uint64_t sig_pending = 0;
 
+    // sigaltstack (alternate signal stack). When a signal whose handler set
+    // SA_ONSTACK fires and ss_flags lacks SS_DISABLE, the sigframe is built on
+    // [ss_sp, ss_sp+ss_size) instead of the interrupted SP -- so a handler can
+    // run after a stack overflow (the canonical use). ss_flags==SS_DISABLE(2)
+    // means "no alt stack"; CLONE_VM threads each get their own (per-task here).
+    uint64_t ss_sp = 0;
+    uint64_t ss_size = 0;
+    uint32_t ss_flags = 2; // SS_DISABLE
+
     // ptrace "Mental Out": debugger control of another Esper. A tracee records
     // its tracer; a ptrace-stop parks the tracee (state=waiting, ipc_wait_kind=
     // PtraceStop -- nothing generic wakes that kind, only the tracer's CONT/etc.)
@@ -410,6 +503,20 @@ struct Esper {
     // Tracer-side: a stopped tracee reports a Linux WSTOPPED status. Reuses the
     // wait machinery but needs the (sig<<8)|0x7f encoding (vs exit's (code&0xff)<<8).
     bool wait_status_is_stop = false;
+    bool wait_status_is_cont = false; // WIFCONTINUED report (status 0xffff)
+    bool wait_status_is_siginfo = false; // waitid(2): deliver a siginfo_t, return 0 (not the pid)
+
+    // ---- Job control (POSIX stop/continue) ----
+    // A SIG_DFL stop signal (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) parks the process
+    // (state=waiting, ipc_wait_kind=JobStop) until SIGCONT; the parent's wait4
+    // (with WUNTRACED) sees WIFSTOPPED, and WCONTINUED sees the resume. This is
+    // the shell job-control (Ctrl-Z / fg / bg) and tmux/gdb stop-the-world path.
+    bool job_stopped = false;          // currently job-control stopped (parked)
+    uint8_t job_stop_sig = 0;          // the stop signal (for the WSTOPPED report)
+    bool job_stop_reported = false;    // this stop already consumed by a wait4
+    bool job_continued = false;        // pending WIFCONTINUED report to a waiter
+    uint8_t job_pending_stop = 0;      // stop signal to apply at the next drain
+    uint32_t wait4_options = 0;        // options of a parked wait4 (WUNTRACED/WCONTINUED)
 
     Fd fds[kMaxFds] = {};    // 0/1/2 set to console by esper_create
 
@@ -437,7 +544,53 @@ struct Esper {
     uint32_t exec_argc = 0;
     const char *exec_envp[kExecEnvpCap] = {};
     uint32_t exec_envc = 0;
+
+    // POSIX real-time signals (sigqueue / rt_sigqueueinfo): a FIFO queue of pending
+    // instances, each with its own si_value. Multiple sends of the same RT signal
+    // queue up and deliver separately (SI_QUEUE + value); standard signals still
+    // coalesce via the sig_pending bit. rt_seq orders instances FIFO.
+    RtSigEnt rt_queue[kRtQueueMax] = {};
+    uint32_t rt_seq = 0;
 };
+
+// ---- RT signal queue helpers (operate on Esper::rt_queue). Standard signals
+// (1..33) never touch the queue; only RT signals (34..64) use it. --------------
+inline bool rt_sig_has(const Esper *e, int sig) {
+    for (uint32_t i = 0; i < kRtQueueMax; ++i)
+        if (e->rt_queue[i].used && e->rt_queue[i].signo == sig) return true;
+    return false;
+}
+// Index of the OLDEST queued instance of `sig` (lowest seq), or -1; writes its
+// value to *val if given. Does NOT remove it (peek).
+inline int rt_sig_peek(const Esper *e, int sig, int32_t *val) {
+    int best = -1; uint32_t best_seq = 0;
+    for (uint32_t i = 0; i < kRtQueueMax; ++i) {
+        const RtSigEnt &q = e->rt_queue[i];
+        if (q.used && q.signo == sig && (best < 0 || q.seq < best_seq)) { best = static_cast<int>(i); best_seq = q.seq; }
+    }
+    if (best >= 0 && val != nullptr) *val = e->rt_queue[best].value;
+    return best;
+}
+inline void rt_sig_dequeue(Esper *e, int sig) {
+    const int i = rt_sig_peek(e, sig, nullptr);
+    if (i >= 0) e->rt_queue[i].used = false;
+}
+inline bool rt_sig_enqueue(Esper *e, int sig, int32_t value) {
+    for (uint32_t i = 0; i < kRtQueueMax; ++i)
+        if (!e->rt_queue[i].used) { e->rt_queue[i] = RtSigEnt{ static_cast<uint8_t>(sig), value, e->rt_seq++, true }; return true; }
+    return false; // queue full -> drop (matches Linux SIGQUEUE_MAX overflow)
+}
+// Consume one delivery of `sig`. For an RT signal (34..64): remove the oldest
+// queued instance and KEEP the pending bit if more remain, else clear it. For a
+// standard signal this is EXACTLY the old `sig_pending &= ~bit` -- zero change.
+inline void sig_consume_pending(Esper *e, int sig) {
+    const uint64_t bit = 1ULL << (sig - 1);
+    if (sig >= 34 && sig <= 64) {
+        rt_sig_dequeue(e, sig);
+        if (rt_sig_has(e, sig)) return; // more queued -> stay pending
+    }
+    e->sig_pending &= ~bit;
+}
 
 constexpr uint32_t kMaxEspers = 64; // global Esper pool (processes + threads).
 // Was 16, which openjdk25 overran: its default G1 GC + C1/C2 JIT compiler +
@@ -453,6 +606,45 @@ constexpr uint32_t kMaxEspers = 64; // global Esper pool (processes + threads).
 // call esper_make_ready(slot) to atomically transition the slot to ready;
 // only then does it become eligible for scheduling.
 int esper_create(const char *name);
+uint32_t esper_count_uid(uint32_t uid); // live process count for one uid (RLIMIT_NPROC)
+
+// cgroup v2 (minimal: the pids controller). A cgroup is keyed by its sysfs dir
+// path; writing pids.max sets its process cap, writing cgroup.procs moves a pid
+// into it, and a fork by a member is denied once the cap is reached.
+int  cgroup_find_or_create(const char *path); // -> index, or -1 if the table is full
+void cgroup_set_pids_max(int idx, int max);   // max < 0 = "max" (unlimited)
+void cgroup_assign_pid(uint32_t pid, int idx); // move that pid's process into the cgroup
+bool cgroup_can_fork(const Esper *p);          // false if p's cgroup is at pids.max
+uint32_t cgroup_count(int idx);                // live members of a cgroup
+// memory controller (RSS): memory.max in bytes (<0 = unlimited). cgroup_charge_page
+// is called from the page-fault path before allocating a page -- it returns false
+// (denying the fault -> the over-limit process faults/dies) if the charge would
+// exceed memory.max, else charges one page. cgroup_uncharge releases a process's
+// charge on exit.
+void cgroup_set_memory_max(int idx, int64_t max);
+bool cgroup_charge_page(Esper *e);
+void cgroup_uncharge(Esper *e);
+// cpu controller (cpu.max = "$QUOTA $PERIOD" microseconds; quota < 0 = "max").
+// cgroup_charge_cpu_tick_locked charges the running task one 100 Hz tick from the
+// preempt path; cgroup_cpu_throttled_locked is consulted by the pick scans to skip
+// a task that is over its quota this period (enforced under contention). Both are
+// no-ops for a process outside a cpu.max cgroup. Callers hold g_esper_lock.
+void cgroup_set_cpu_max(int idx, int64_t quota_us, int64_t period_us);
+void cgroup_charge_cpu_tick_locked(Esper *e);
+bool cgroup_cpu_throttled_locked(Esper *e);
+// io controller (io.max = rbps/wbps bytes per second; <0 = unlimited). File-io
+// bytes are charged with cgroup_io_charge (takes g_esper_lock only for a limited
+// cgroup -- unconstrained io is lock-free and unchanged); the pick scans consult
+// cgroup_io_throttled_locked to skip an over-budget task (same mechanism as cpu.max).
+void cgroup_set_io_max(int idx, int64_t rbps, int64_t wbps);
+void cgroup_io_charge(Esper *e, uint64_t bytes, bool is_write);
+bool cgroup_io_throttled_locked(Esper *e);
+// Hard cap: returns a cntpct park deadline if e is over its cpu.max/io.max budget
+// (0 = within budget). The IRQ tick parks an over-budget task until this deadline
+// so the cap holds against an otherwise-idle core. Takes g_esper_lock internally.
+uint64_t cgroup_hardcap_park_deadline(Esper *e, uint64_t now_cntpct, uint64_t cntfrq);
+bool cgroup_at_limit(Esper *e); // cgroup is at memory.max (fault handler -> OOM-kill)
+const char *cgroup_path_for(int idx); // sysfs path of a cgroup index ("/" if none) -- /proc/<pid>/cgroup
 Esper *esper_at(uint32_t index);
 
 // Atomic state transition: EsperState::waiting -> EsperState::ready.
@@ -519,7 +711,19 @@ int esper_park_and_pick_keep(int cur_idx);
 // returning its idx. Otherwise return -1 and leave cur as running (no
 // preempt needed). This avoids the gratuitous self-flip when cur is the
 // only runnable Esper on its CPU.
+//
+// [SkillOut] Returns kEsperCurDead when cur was found DEAD (exited/faulted/
+// free) while this CPU's run slot still claimed it -- a cross-CPU kill /
+// group-exit victim whose core kept executing it at EL0 until this tick --
+// and nothing else is runnable. The caller must NOT eret back into the
+// corpse (the old "ghost resume"): it must leave_user() so this CPU's
+// active-mm/active-esper slots clear and the reality_unref release barrier
+// can terminate. With a successor available the dead cur is simply dropped
+// (run slot cleared, no ready-flip) and the successor's idx is returned.
 int esper_preempt_and_pick(int cur_idx);
+// esper_preempt_and_pick sentinel: cur is dead and nothing is runnable --
+// the caller must abandon the interrupted EL0 context via leave_user().
+constexpr int kEsperCurDead = -2;
 
 // Exit + wake wait-blocked parent + pick next, all under g_esper_lock.
 // Caller has already released pipe / image / address-space refs outside the
@@ -528,15 +732,34 @@ int esper_preempt_and_pick(int cur_idx);
 // IPC / futex blocker is NOT wrongly woken), and picks+claims the next
 // Esper. Returns next idx, or -1 if no one runnable (caller does leave_user).
 int esper_exit_and_pick(int me_idx, int64_t code);
+// Canonical parent-notification for an already-marked-exited child (wait4 wake
+// with pid-match / SIGCHLD delivery / SIG_IGN auto-reap / reparent+ptrace+PollWait
+// guards). Caller holds g_esper_lock and set child.state=exited + exit_code/
+// term_signal. Used by fortis931's signal-kill path so it doesn't duplicate the
+// wait4-vs-nanosleep/futex/IPC parent predicate (the source of a mis-reap bug).
+void esper_notify_parent_of_exit_locked(Esper &child);
 // Thread-group exit for a fatal signal (SIGSEGV) in one CLONE_VM thread: marks
 // every Esper sharing `mm` exited + wakes their parents, then picks next once.
-int esper_group_exit_and_pick(int fault_idx, const void *mm, int64_t code);
+// term_sig = the fatal signal (SIGSEGV/SIGBUS/SIGKILL) so wait4 reports
+// WIFSIGNALED(term_sig); pass 0 for a voluntary exit_group (WIFEXITED).
+int esper_group_exit_and_pick(int fault_idx, const void *mm, int64_t code, int term_sig);
 
 // ptrace "Mental Out": detach all tracees of a dying tracer (slot dead_tracer)
 // so none is orphaned (a ptrace-stopped tracee would never resume otherwise).
 // Untraces each + wakes any that is stopped. Caller MUST hold g_esper_lock.
 // Called from every tracer-death path (exit, fault, fatal-signal kill).
 void esper_detach_tracees_locked(int dead_tracer);
+
+// [SkillOut] Reparent a dying Esper's children to init + reap its unreaped
+// zombie children. One canonical death-path helper (voluntary exit, fault,
+// group exit, AND fortis931's fatal signal-kill). Caller holds g_esper_lock.
+void esper_reparent_children_locked(int dying_idx);
+
+// [SkillOut] True while ANY cpu still references slot `idx` (scheduler claim
+// g_running[] or hardware-execution truth g_cpu_active_esper[]). Gate for the
+// fatal-kill mm strip: a referenced victim's space must not be pulled from
+// under it -- defer to the skill_out sweep instead. Caller holds g_esper_lock.
+bool esper_slot_in_use_locked(int idx);
 
 // Same as exit_and_pick but transitions to faulted (parent is NOT woken --
 // matches existing single-core behaviour where esper_fault never woke

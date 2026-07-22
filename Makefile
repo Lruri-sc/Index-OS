@@ -164,6 +164,235 @@ $(BUILD_DIR)/hellomusl.elf: userprog/hellomusl.c | $(BUILD_DIR)
 	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
 	$(STRIP) $@
 
+# AF_UNIX SOCK_DGRAM torn-frame regression (exercises inc_sendto/inc_recvfrom).
+$(BUILD_DIR)/afunix_dgram.elf: userprog/afunix_dgram.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# Job-control regs[0] regression (exercises prep_interrupt_wait_locked JobStop skip).
+$(BUILD_DIR)/jobctl_regs.elf: userprog/jobctl_regs.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# Fatal-kill reap-predicate regression (esper_notify_parent_of_exit_locked).
+$(BUILD_DIR)/jobreap.elf: userprog/jobreap.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# SIGSTOP-vs-already-parked-sleep regression (job_control_park_fields_locked).
+$(BUILD_DIR)/jobstop.elf: userprog/jobstop.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# 修修补补 batch: fsuid-reset-on-set*id (B2) + netlink RTM_GETADDR (B6).
+$(BUILD_DIR)/fixups.elf: userprog/fixups.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# A1: anon MAP_SHARED reclaim + fork-share + munmap + SysV persistence.
+$(BUILD_DIR)/shmleak.elf: userprog/shmleak.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# A2: SIGSTOP stops a pure-CPU-loop (timer-tick preempt).
+$(BUILD_DIR)/cpustop.elf: userprog/cpustop.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# C-medium: file-backed MAP_SHARED page cache (coherence + writeback).
+$(BUILD_DIR)/fmshare.elf: userprog/fmshare.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# tmpfs MAP_SHARED coherence via the page cache -> POSIX sem_open.
+$(BUILD_DIR)/semtest.elf: userprog/semtest.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# Directory search-bit (x) enforcement for non-root traversal.
+$(BUILD_DIR)/dirx.elf: userprog/dirx.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# Per-network-namespace loopback (fresh netns has its own isolated lo).
+$(BUILD_DIR)/netnslo.elf: userprog/netnslo.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# cgroups v2 cpu.max throttling under contention.
+$(BUILD_DIR)/cpucap.elf: userprog/cpucap.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# Per-network-namespace port space (same port bindable in different netns).
+$(BUILD_DIR)/netnsport.elf: userprog/netnsport.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# cgroups v2 io.max throttling under contention.
+$(BUILD_DIR)/iocap.elf: userprog/iocap.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# Synthetic /sys (cpu online, THP, class/net) + cgroup-mount regression.
+$(BUILD_DIR)/sysfs.elf: userprog/sysfs.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+# cgroups cpu.max HARD cap enforced against an idle core.
+$(BUILD_DIR)/hardcap.elf: userprog/hardcap.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+# net-namespace fd handle + setns(CLONE_NEWNET) (nsenter / veth netns move).
+$(BUILD_DIR)/nssetns.elf: userprog/nssetns.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+# veth pair: cross-network-namespace point-to-point forwarding.
+$(BUILD_DIR)/vethpair.elf: userprog/vethpair.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/vethtcp.elf: userprog/vethtcp.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/vethnl.elf: userprog/vethnl.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/vethnlw.elf: userprog/vethnlw.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/v6nat.elf: userprog/v6nat.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ping6.elf: userprog/ping6.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ovl.elf: userprog/ovl.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/elfguard.elf: userprog/elfguard.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/killleak.elf: userprog/killleak.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# EINTR-semantics suite (item ②: prep_interrupt / blocking-loop rework).
+$(BUILD_DIR)/eintrread.elf: userprog/eintrread.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/restartread.elf: userprog/restartread.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/eintrkill.elf: userprog/eintrkill.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ppollintr.elf: userprog/ppollintr.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/waitintr.elf: userprog/waitintr.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/renamedir.elf: userprog/renamedir.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ptracecow.elf: userprog/ptracecow.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ovldir.elf: userprog/ovldir.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ftrunc.elf: userprog/ftrunc.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/vethnsfd.elf: userprog/vethnsfd.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/v6tcp.elf: userprog/v6tcp.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/v6tcpw.elf: userprog/v6tcpw.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/v6pkt.elf: userprog/v6pkt.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# TLS loopback handshake -- links the same static libssl/libcrypto (OpenSSL
+# 1.1.1w, linux-aarch64) that OpenSSH uses, proving TLS runs at EL0.
+$(BUILD_DIR)/tlstest.elf: userprog/tlstest.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< \
+	    -Ithird_party/openssl-1.1.1w/include -Lthird_party/openssl-1.1.1w -lssl -lcrypto
+	$(STRIP) $@
+
+$(BUILD_DIR)/tlsverify.elf: userprog/tlsverify.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< \
+	    -Ithird_party/openssl-1.1.1w/include -Lthird_party/openssl-1.1.1w -lssl -lcrypto
+	$(STRIP) $@
+
+# RT signal value delivery (sigqueue).
+$(BUILD_DIR)/rtsig.elf: userprog/rtsig.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# mprotect-vs-CoW fork-isolation regression (pr2_mprotect).
+$(BUILD_DIR)/mpcow.elf: userprog/mpcow.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# virtio-rng concurrency regression (random_vector g_rv_lock). Needs -lpthread.
+$(BUILD_DIR)/rngrace.elf: userprog/rngrace.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -O2 -o $@ $< -lpthread
+	$(STRIP) $@
+
+# Fatal-fault group-teardown leak regression (usermode.cpp SIGSEGV path).
+$(BUILD_DIR)/segvloop.elf: userprog/segvloop.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# AF_UNIX channel shared-fd SPSC regression (imaginary_number_channel g_chan_lock).
+$(BUILD_DIR)/chanspsc.elf: userprog/chanspsc.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# pty ring shared-fd SPSC regression (sister_relay ring_lock).
+$(BUILD_DIR)/ptyspsc.elf: userprog/ptyspsc.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# Blocking UDP recv path regression (antenna_recvfrom CPU0-gated drain).
+$(BUILD_DIR)/udploop.elf: userprog/udploop.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# External NIC UDP recv regression (host -> guest).
+$(BUILD_DIR)/udpsrv.elf: userprog/udpsrv.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# SIGSEGV wait-status regression (WIFSIGNALED vs WIFEXITED).
+$(BUILD_DIR)/sigstat.elf: userprog/sigstat.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
 # Same program, dynamically linked. Its PT_INTERP names /lib/ld-musl-aarch64.so.1,
 # which the kernel maps to LD-MUSL.SO on the disk. The interpreter (the musl
 # dynamic linker, a real aarch64 .so vendored under userprog/) self-relocates
@@ -400,7 +629,7 @@ $(EXT2DISK): $(BUILD_DIR)/ld-musl.so $(BUILD_DIR)/hellodyn.elf $(BUILD_DIR)/catf
              $(BUILD_DIR)/argvecho.elf $(BUILD_DIR)/udpecho.elf $(BUILD_DIR)/tcpclient.elf \
              $(BUILD_DIR)/tcpserver.elf $(BUILD_DIR)/hellocxx.elf \
              $(BUILD_DIR)/dlopentest.elf \
-             $(BUILD_DIR)/scmtest.elf \
+             $(BUILD_DIR)/scmtest.elf $(BUILD_DIR)/afunix_dgram.elf $(BUILD_DIR)/jobctl_regs.elf $(BUILD_DIR)/jobreap.elf $(BUILD_DIR)/jobstop.elf $(BUILD_DIR)/fixups.elf $(BUILD_DIR)/shmleak.elf $(BUILD_DIR)/cpustop.elf $(BUILD_DIR)/fmshare.elf $(BUILD_DIR)/semtest.elf $(BUILD_DIR)/dirx.elf $(BUILD_DIR)/netnslo.elf $(BUILD_DIR)/cpucap.elf $(BUILD_DIR)/netnsport.elf $(BUILD_DIR)/iocap.elf $(BUILD_DIR)/sysfs.elf $(BUILD_DIR)/hardcap.elf $(BUILD_DIR)/nssetns.elf $(BUILD_DIR)/vethpair.elf $(BUILD_DIR)/vethtcp.elf $(BUILD_DIR)/vethnl.elf $(BUILD_DIR)/vethnlw.elf $(BUILD_DIR)/v6nat.elf $(BUILD_DIR)/ping6.elf $(BUILD_DIR)/v6tcp.elf $(BUILD_DIR)/v6tcpw.elf $(BUILD_DIR)/v6pkt.elf $(BUILD_DIR)/ovl.elf $(BUILD_DIR)/ovldir.elf $(BUILD_DIR)/ftrunc.elf $(BUILD_DIR)/vethnsfd.elf $(BUILD_DIR)/elfguard.elf $(BUILD_DIR)/killleak.elf $(BUILD_DIR)/renamedir.elf $(BUILD_DIR)/ptracecow.elf $(BUILD_DIR)/tlstest.elf $(BUILD_DIR)/tlsverify.elf $(BUILD_DIR)/rtsig.elf $(BUILD_DIR)/mpcow.elf $(BUILD_DIR)/rngrace.elf $(BUILD_DIR)/segvloop.elf $(BUILD_DIR)/chanspsc.elf $(BUILD_DIR)/ptyspsc.elf $(BUILD_DIR)/udploop.elf $(BUILD_DIR)/udpsrv.elf $(BUILD_DIR)/sigstat.elf \
              userprog/libstdc++.so.6 userprog/libgcc_s.so.1 | $(BUILD_DIR)
 	@command -v $(GENEXT2FS) >/dev/null || { echo "missing genext2fs: brew install genext2fs"; exit 1; }
 	rm -rf $(ROOTFS)
@@ -441,6 +670,51 @@ $(EXT2DISK): $(BUILD_DIR)/ld-musl.so $(BUILD_DIR)/hellodyn.elf $(BUILD_DIR)/catf
 	cp $(BUILD_DIR)/stdmutex.elf $(ROOTFS)/bin/stdmutex
 	cp $(BUILD_DIR)/dlopentest.elf $(ROOTFS)/bin/dltest
 	cp $(BUILD_DIR)/scmtest.elf $(ROOTFS)/bin/scmtest
+	cp $(BUILD_DIR)/afunix_dgram.elf $(ROOTFS)/bin/afunixdg
+	cp $(BUILD_DIR)/jobctl_regs.elf $(ROOTFS)/bin/jobregs
+	cp $(BUILD_DIR)/jobreap.elf $(ROOTFS)/bin/jobreap
+	cp $(BUILD_DIR)/jobstop.elf $(ROOTFS)/bin/jobstop
+	cp $(BUILD_DIR)/fixups.elf $(ROOTFS)/bin/fixups
+	cp $(BUILD_DIR)/shmleak.elf $(ROOTFS)/bin/shmleak
+	cp $(BUILD_DIR)/cpustop.elf $(ROOTFS)/bin/cpustop
+	cp $(BUILD_DIR)/fmshare.elf $(ROOTFS)/bin/fmshare
+	cp $(BUILD_DIR)/semtest.elf $(ROOTFS)/bin/semtest
+	cp $(BUILD_DIR)/dirx.elf $(ROOTFS)/bin/dirx
+	cp $(BUILD_DIR)/netnslo.elf $(ROOTFS)/bin/netnslo
+	cp $(BUILD_DIR)/cpucap.elf $(ROOTFS)/bin/cpucap
+	cp $(BUILD_DIR)/netnsport.elf $(ROOTFS)/bin/netnsport
+	cp $(BUILD_DIR)/iocap.elf $(ROOTFS)/bin/iocap
+	cp $(BUILD_DIR)/sysfs.elf $(ROOTFS)/bin/sysfs
+	cp $(BUILD_DIR)/hardcap.elf $(ROOTFS)/bin/hardcap
+	cp $(BUILD_DIR)/nssetns.elf $(ROOTFS)/bin/nssetns
+	cp $(BUILD_DIR)/vethpair.elf $(ROOTFS)/bin/vethpair
+	cp $(BUILD_DIR)/vethtcp.elf $(ROOTFS)/bin/vethtcp
+	cp $(BUILD_DIR)/vethnl.elf $(ROOTFS)/bin/vethnl
+	cp $(BUILD_DIR)/vethnlw.elf $(ROOTFS)/bin/vethnlw
+	cp $(BUILD_DIR)/v6nat.elf $(ROOTFS)/bin/v6nat
+	cp $(BUILD_DIR)/ping6.elf $(ROOTFS)/bin/ping6
+	cp $(BUILD_DIR)/ovl.elf $(ROOTFS)/bin/ovl
+	cp $(BUILD_DIR)/ovldir.elf $(ROOTFS)/bin/ovldir
+	cp $(BUILD_DIR)/ftrunc.elf $(ROOTFS)/bin/ftrunc
+	cp $(BUILD_DIR)/vethnsfd.elf $(ROOTFS)/bin/vethnsfd
+	cp $(BUILD_DIR)/elfguard.elf $(ROOTFS)/bin/elfguard
+	cp $(BUILD_DIR)/killleak.elf $(ROOTFS)/bin/killleak
+	cp $(BUILD_DIR)/renamedir.elf $(ROOTFS)/bin/renamedir
+	cp $(BUILD_DIR)/ptracecow.elf $(ROOTFS)/bin/ptracecow
+	cp $(BUILD_DIR)/v6tcp.elf $(ROOTFS)/bin/v6tcp
+	cp $(BUILD_DIR)/v6tcpw.elf $(ROOTFS)/bin/v6tcpw
+	cp $(BUILD_DIR)/v6pkt.elf $(ROOTFS)/bin/v6pkt
+	cp $(BUILD_DIR)/tlstest.elf $(ROOTFS)/bin/tlstest
+	cp $(BUILD_DIR)/tlsverify.elf $(ROOTFS)/bin/tlsverify
+	cp $(BUILD_DIR)/rtsig.elf $(ROOTFS)/bin/rtsig
+	cp $(BUILD_DIR)/mpcow.elf $(ROOTFS)/bin/mpcow
+	cp $(BUILD_DIR)/rngrace.elf $(ROOTFS)/bin/rngrace
+	cp $(BUILD_DIR)/segvloop.elf $(ROOTFS)/bin/segvloop
+	cp $(BUILD_DIR)/chanspsc.elf $(ROOTFS)/bin/chanspsc
+	cp $(BUILD_DIR)/ptyspsc.elf $(ROOTFS)/bin/ptyspsc
+	cp $(BUILD_DIR)/udploop.elf $(ROOTFS)/bin/udploop
+	cp $(BUILD_DIR)/udpsrv.elf $(ROOTFS)/bin/udpsrv
+	cp $(BUILD_DIR)/sigstat.elf $(ROOTFS)/bin/sigstat
 	# Optional static busybox (aarch64): drop a binary at userprog/busybox to
 	# enable. busybox uses argv[0] basename to pick its applet, so we install
 	# a symlink under each name (Lateran ext2 follows symlinks). Image is one
@@ -483,7 +757,14 @@ $(EXT2DISK): $(BUILD_DIR)/ld-musl.so $(BUILD_DIR)/hellodyn.elf $(BUILD_DIR)/catf
 	printf '::sysinit:/bin/echo Index booting\n::respawn:/sbin/getty -L 9600 /dev/console linux\n' > $(ROOTFS)/etc/inittab
 	printf 'index\n' > $(ROOTFS)/etc/hostname
 	printf '127.0.0.1\tlocalhost\n10.0.2.15\tindex\n' > $(ROOTFS)/etc/hosts
-	$(GENEXT2FS) -d $(ROOTFS) -b 32768 -B 1024 $@
+	# 4 KiB world-writable data file for the file-backed MAP_SHARED test (fmshare).
+	dd if=/dev/zero of=$(ROOTFS)/fmshare.dat bs=1024 count=4 2>/dev/null
+	chmod 666 $(ROOTFS)/fmshare.dat
+	# -N 4096: genext2fs defaults to a tiny inode count (~192 for 32768 blocks);
+	# the growing test suite (~182 files) exhausted it, so create()/mkdir() on the
+	# ext2 root failed ENOSPC for no-free-inode reasons. 4096 gives ample headroom
+	# (blocks stay ~19 MiB free). Only affects the TEST image, not the deployed rootfs.
+	$(GENEXT2FS) -d $(ROOTFS) -b 32768 -B 1024 -N 4096 $@
 	@echo "built ext2 rootfs $@"
 
 run-qemu-ext2: check-qemu $(BUILD_DIR)/Image $(EXT2DISK)

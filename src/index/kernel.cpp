@@ -5,6 +5,7 @@
 #include "drivers/aleister.hpp"
 #include "drivers/artificial_heaven_canvas.hpp"
 #include "drivers/electro_master.hpp"
+#include "drivers/ramfb.hpp"
 #include "drivers/misaka_mail.hpp"
 #include "drivers/random_vector.hpp"
 #include "drivers/stiyl_magnus.hpp"
@@ -146,6 +147,13 @@ extern "C" void kmain(uint64_t dtb_addr, uint64_t image_start, uint64_t image_en
     index::imaginary_number_district::init(heaven.electro_master);
     index::imaginary_number_district::banner();
 
+    // Goal #5: if firmware gave us no simple-framebuffer, try to set one up via
+    // QEMU/UTM ramfb (fw_cfg). This runs while the low half is identity-mapped,
+    // so the framebuffer's VA == its guest-physical address (what ramfb needs).
+    if (!heaven.canvas.valid) {
+        index::drivers::ramfb_init(&heaven.canvas);
+    }
+
     print_artificial_heaven(heaven);
 
     index::Teleport teleport = index::teleport_enable(heaven);
@@ -248,6 +256,13 @@ extern "C" void kmain(uint64_t dtb_addr, uint64_t image_start, uint64_t image_en
     // RAM-backed, so /tmp + /dev/shm are fast + truly volatile (gone on reboot).
     index::lateran_tmpfs_mount("/tmp");
     index::lateran_tmpfs_mount("/dev/shm");
+    // cgroup v2 hierarchy (RAM-backed): a single unified tree at /sys/fs/cgroup so
+    // systemd/Docker/podman find it, with the pids controller enforced by the
+    // kernel (writes to a cgroup's pids.max + cgroup.procs gate fork()).
+    index::lateran_tmpfs_mount("/sys/fs/cgroup");
+    index::lateran_write_file("/sys/fs/cgroup/cgroup.controllers", "cpuset cpu io memory pids\n", 26);
+    index::lateran_write_file("/sys/fs/cgroup/cgroup.subtree_control", "", 0);
+    index::lateran_write_file("/sys/fs/cgroup/cgroup.procs", "", 0);
 
     index::drivers::MisakaMail net = index::drivers::misaka_mail_probe();
     index::imaginary_number_district::write("  MisakaMail (net)   : ");
@@ -324,6 +339,8 @@ extern "C" void kmain(uint64_t dtb_addr, uint64_t image_start, uint64_t image_en
     index::imaginary_number_district::writeln(" grimoire(s) on the Bookshelf");
 
     index::drivers::draw_index_glyph(heaven.canvas);
+    index::drivers::canvas_console_banner(heaven.canvas);
+    index::drivers::canvas_console_enable(); // from here, console output mirrors to the screen
     index::imaginary_number_district::writeln("Index is alive; entering Necessarius.");
 
     // Teleport to the higher half: from here the shell, scheduler, and IRQ

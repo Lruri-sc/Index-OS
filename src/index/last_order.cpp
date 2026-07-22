@@ -92,6 +92,15 @@ void last_order_set_oneshot_cycles(uint64_t cycles) {
     // CNTV_CVAL = CNTPCT + value. ENABLE stays asserted, so the timer fires
     // when CNTPCT crosses the new compare. The next on_beat will reprogram
     // the regular interval, giving us only one extended sleep.
+    //
+    // Only bits [31:0] of TVAL are architectural and bit 31 is the sign, so a
+    // delta >= 2^31 wraps to a NEGATIVE compare offset: CVAL lands in the past
+    // and the timer fires immediately. The tickless-idle caller normally caps
+    // the delta at one second, but at a high CNTFRQ (>~2.1 GHz) even that
+    // exceeds 2^31 -- and any future long one-shot would trip it too. Clamp to
+    // INT32_MAX so the worst case is a harmless early wake that just re-idles,
+    // never a spin-wake that defeats deep-idle (and heats the host).
+    if (cycles > 0x7fffffffULL) cycles = 0x7fffffffULL;
     write_tval(cycles);
 }
 

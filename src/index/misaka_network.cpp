@@ -328,6 +328,10 @@ void network_tick(uint64_t *frame) {
             }
         }
         drivers::misaka_mail_drain();
+        // [SkillOut] Reclaim one signal-killed corpse whose space strip was
+        // deferred because a core still referenced it at kill time. No-op scan
+        // on ordinary ticks; never spins (only takes unreferenced corpses).
+        skill_out_sweep_one();
         // Generic poll wakeup: a tick may have ingested socket data; even when
         // it hasn't, parked ppoll/pselect waiters must re-check periodically
         // (mirrors Linux poll() being driven by the scheduler + softirqs).
@@ -598,21 +602,30 @@ const char *state_name(State s) {
 [[noreturn]] void become_idle(uint32_t cpu) {
     const uint64_t flags = anti_skill_lock_irqsave(g_sched_lock);
     const int slot = alloc_slot();
-    if (slot >= 0) {
-        Sister &s = g_sisters[slot];
-        for (uint32_t i = 0; i < kCtxWords; ++i) {
-            s.context[i] = 0; // saved when this context is first switched away
-        }
-        s.state = State::running;
-        s.owner = cpu;
-        s.base_level = kLevelIdle;
-        s.level = kLevelIdle;
-        s.runs = 1;
-        s.work = 0;
-        s.name = idle_name(cpu);
-        ++g_count;
-        g_percpu[cpu].current = static_cast<uint32_t>(slot);
+    if (slot < 0) {
+        // No free Sister slot for this core's idle context. Do NOT fall through:
+        // g_percpu[cpu].current would stay 0 and alias slot 0 (the boot Sister),
+        // so this core would clobber slot 0's state/owner as if it owned it.
+        // Exhaustion here is practically impossible (one idle Sister per core at
+        // boot), so treat it as fatal for THIS core: stay offline, claim nothing,
+        // halt. The boot core just sees one fewer online CPU. (This core never ran
+        // EL0, so a bare WFI halts it -- the HVF post-EL0 WFI caveat doesn't apply.)
+        anti_skill_unlock_irqrestore(g_sched_lock, flags);
+        for (;;) asm volatile("wfi");
     }
+    Sister &s = g_sisters[slot];
+    for (uint32_t i = 0; i < kCtxWords; ++i) {
+        s.context[i] = 0; // saved when this context is first switched away
+    }
+    s.state = State::running;
+    s.owner = cpu;
+    s.base_level = kLevelIdle;
+    s.level = kLevelIdle;
+    s.runs = 1;
+    s.work = 0;
+    s.name = idle_name(cpu);
+    ++g_count;
+    g_percpu[cpu].current = static_cast<uint32_t>(slot);
     g_percpu[cpu].online = true;
     g_online_cpus = g_online_cpus + 1;
     arch::dsb_ish(); // publish online + current before the boot core observes us

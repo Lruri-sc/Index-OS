@@ -1,6 +1,7 @@
 #include "index/testament.hpp"
 
 #include "index/dark_matter.hpp"
+#include "index/esper.hpp"    // current process's mount namespace (mount-ns visibility)
 #include "index/idol_theory.hpp"
 #include "index/lateran.hpp" // LateranEntry
 
@@ -8,8 +9,18 @@ namespace index {
 
 namespace {
 
+// The calling process's mount namespace (0 = initial). A tmpfs mount is visible
+// only to processes in its own namespace, plus everyone for the initial (id 0)
+// mounts. Returns 0 when there's no current EL0 process (kernel-context lookups).
+int current_mount_ns() {
+    const int s = esper_running_index();
+    if (s < 0) return 0;
+    Esper *e = esper_at(static_cast<uint32_t>(s));
+    return e != nullptr ? e->mount_ns : 0;
+}
+
 constexpr uint32_t kMaxNodes  = 1024;   // total tmpfs inodes across all mounts
-constexpr uint32_t kMaxMounts = 8;
+constexpr uint32_t kMaxMounts = 32;     // room for per-namespace mount copies
 constexpr uint32_t kNameCap   = 256;    // matches LateranEntry::name (NAME_MAX+1)
 constexpr uint32_t kPointCap  = 128;
 
@@ -36,7 +47,17 @@ struct TmMount {
     bool    active = false;
     char    point[kPointCap] = {};
     int32_t root = -1;         // root dir node index
+    int32_t mount_ns = 0;      // owning mount namespace (0 = initial/global)
 };
+
+// Is mount `m` visible to a process in namespace `ns`? Each namespace sees only
+// its OWN mounts. unshare(CLONE_NEWNS) copies the parent's mounts into the new ns
+// (testament_clone_ns), so a fresh ns starts with the parent's view and can then
+// diverge (mount/umount) without affecting the parent. The initial mounts are
+// tagged ns 0, which every initial-namespace process shares.
+bool mount_visible(const TmMount &m, int ns) {
+    return m.mount_ns == ns;
+}
 
 TmNode  g_nodes[kMaxNodes];
 TmMount g_mounts[kMaxMounts];
@@ -70,8 +91,10 @@ bool point_covers(const char *point, const char *path) {
 int find_mount(const char *path) {
     int best = -1;
     uint32_t best_len = 0;
+    const int ns = current_mount_ns();
     for (uint32_t i = 0; i < kMaxMounts; ++i) {
         if (!g_mounts[i].active) continue;
+        if (!mount_visible(g_mounts[i], ns)) continue; // mount-ns isolation
         if (point_covers(g_mounts[i].point, path)) {
             const uint32_t pl = s_len(g_mounts[i].point);
             if (pl >= best_len) { best = static_cast<int>(i); best_len = pl; }
@@ -229,23 +252,46 @@ bool testament_mount(const char *point) {
     g_nodes[root].perm = 0777;
     g_mounts[slot].active = true;
     g_mounts[slot].root = root;
+    g_mounts[slot].mount_ns = current_mount_ns(); // private to the caller's mount-ns
     s_copy(g_mounts[slot].point, point, sizeof(g_mounts[slot].point));
     return true;
 }
 
+// Duplicate every mount tagged `from_ns` into `to_ns`, sharing the root node (so
+// the namespaces see the same filesystem contents). Called by unshare(CLONE_NEWNS)
+// so a new mount namespace starts with a private COPY of the parent's mount list
+// it can then diverge. Best-effort: stops if the mount table fills.
+void testament_clone_ns(int from_ns, int to_ns) {
+    for (uint32_t i = 0; i < kMaxMounts; ++i) {
+        if (!g_mounts[i].active || g_mounts[i].mount_ns != from_ns) continue;
+        int slot = -1;
+        for (uint32_t j = 0; j < kMaxMounts; ++j) if (!g_mounts[j].active) { slot = static_cast<int>(j); break; }
+        if (slot < 0) return; // table full
+        g_mounts[slot] = g_mounts[i];      // share point + root node
+        g_mounts[slot].mount_ns = to_ns;   // ... but as the new namespace's own mount
+    }
+}
+
 bool testament_umount(const char *point) {
     if (point == nullptr) return false;
+    const int ns = current_mount_ns();
     for (uint32_t i = 0; i < kMaxMounts; ++i) {
-        if (g_mounts[i].active && s_len(g_mounts[i].point) == s_len(point) &&
+        if (g_mounts[i].active && mount_visible(g_mounts[i], ns) &&
+            s_len(g_mounts[i].point) == s_len(point) &&
             point_covers(g_mounts[i].point, point)) {
-            // Free every node belonging to this mount (root + descendants).
             const int root = g_mounts[i].root;
-            for (uint32_t k = 0; k < kMaxNodes; ++k) {
-                if (g_nodes[k].used) {
-                    // Belongs to this tree if any ancestor chain reaches root.
-                    int a = static_cast<int>(k);
-                    while (a >= 0 && a != root) a = g_nodes[a].parent;
-                    if (a == root) free_node(static_cast<int>(k));
+            // Only free the tmpfs nodes if no OTHER mount (another namespace's copy)
+            // still references this root -- otherwise just drop our mount entry.
+            bool shared = false;
+            for (uint32_t j = 0; j < kMaxMounts; ++j)
+                if (j != i && g_mounts[j].active && g_mounts[j].root == root) { shared = true; break; }
+            if (!shared) {
+                for (uint32_t k = 0; k < kMaxNodes; ++k) {
+                    if (g_nodes[k].used) {
+                        int a = static_cast<int>(k);
+                        while (a >= 0 && a != root) a = g_nodes[a].parent;
+                        if (a == root) free_node(static_cast<int>(k));
+                    }
                 }
             }
             g_mounts[i] = TmMount{};
@@ -289,6 +335,67 @@ int64_t tmpfs_pread(const char *path, uint64_t offset, char *buf, uint32_t len) 
     const uint32_t take = (len < avail) ? len : static_cast<uint32_t>(avail);
     for (uint32_t i = 0; i < take; ++i) buf[i] = static_cast<char>(g_nodes[n].data[offset + i]);
     return static_cast<int64_t>(take);
+}
+
+// Find a regular-file node by its inode number (0 = none). Used by the file page
+// cache to read/write a tmpfs-backed MAP_SHARED file BY INODE -- immune to the
+// path being unlinked while still mapped (exactly musl sem_open's temp-then-link).
+int find_node_by_ino(uint32_t ino) {
+    if (ino == 0) return -1;
+    for (uint32_t i = 0; i < kMaxNodes; ++i)
+        if (g_nodes[i].used && !g_nodes[i].is_dir && g_nodes[i].ino == ino) return static_cast<int>(i);
+    return -1;
+}
+int64_t tmpfs_pread_ino(uint32_t ino, uint64_t offset, char *buf, uint32_t len) {
+    const int n = find_node_by_ino(ino);
+    if (n < 0) return -1;
+    if (offset >= g_nodes[n].size) return 0;
+    const uint64_t avail = g_nodes[n].size - offset;
+    const uint32_t take = (len < avail) ? len : static_cast<uint32_t>(avail);
+    for (uint32_t i = 0; i < take; ++i) buf[i] = static_cast<char>(g_nodes[n].data[offset + i]);
+    return static_cast<int64_t>(take);
+}
+int64_t tmpfs_pwrite_ino(uint32_t ino, uint64_t offset, const char *buf, uint32_t len) {
+    const int n = find_node_by_ino(ino);
+    if (n < 0) return -1;
+    const uint64_t end = offset + len;
+    if (end > g_nodes[n].size) {
+        if (!ensure_cap(g_nodes[n], static_cast<uint32_t>(end))) return -1;
+        g_nodes[n].size = static_cast<uint32_t>(end);
+    }
+    for (uint32_t i = 0; i < len; ++i) g_nodes[n].data[offset + i] = static_cast<uint8_t>(buf[i]);
+    return static_cast<int64_t>(len);
+}
+// Hard link: publish `old_path`'s file under `new_path` (musl sem_open's atomic
+// "link the temp to the final name"). Shares the target's INODE NUMBER (so the
+// page cache treats a MAP_SHARED region of either name as one object) but COPIES
+// the data bytes -- no shared pointer means no cross-name UAF on realloc. Cache
+// I/O goes by inode, so the surviving name is found after the other is unlinked.
+// read()/write() coherence between the two names is not maintained (fine for the
+// mmap-only sem/shm use this exists for).
+bool tmpfs_link(const char *old_path, const char *new_path) {
+    const int t = resolve(old_path);
+    if (t < 0 || g_nodes[t].is_dir || g_nodes[t].is_symlink) return false;
+    if (resolve(new_path) >= 0) return false; // new exists
+    char leaf[kNameCap];
+    const int parent = resolve_parent(new_path, leaf, sizeof(leaf));
+    if (parent < 0 || !g_nodes[parent].is_dir) return false;
+    const int s = alloc_node();
+    if (s < 0) return false;
+    s_copy(g_nodes[s].name, leaf, sizeof(g_nodes[s].name));
+    g_nodes[s].parent = parent;
+    g_nodes[s].ino = g_nodes[t].ino; // SAME inode -> shared page-cache key
+    g_nodes[s].perm = g_nodes[t].perm;
+    g_nodes[s].uid = g_nodes[t].uid;
+    g_nodes[s].gid = g_nodes[t].gid;
+    g_nodes[s].mtime = g_nodes[t].mtime;
+    const uint32_t sz = g_nodes[t].size;
+    if (sz > 0) {
+        if (!ensure_cap(g_nodes[s], sz)) { free_node(s); return false; }
+        for (uint32_t i = 0; i < sz; ++i) g_nodes[s].data[i] = g_nodes[t].data[i];
+        g_nodes[s].size = sz;
+    }
+    return true;
 }
 
 int64_t tmpfs_write_file(const char *path, const char *buf, uint32_t len) {
@@ -489,8 +596,10 @@ uint32_t tmpfs_list_dir(const char *path, LateranEntry *out, uint32_t max) {
 }
 
 uint32_t tmpfs_proc_mounts(char *buf, uint32_t cap, uint32_t off) {
+    const int ns = current_mount_ns();
     for (uint32_t i = 0; i < kMaxMounts; ++i) {
         if (!g_mounts[i].active) continue;
+        if (!mount_visible(g_mounts[i], ns)) continue; // mount-ns: hide others' mounts
         const char *pt = g_mounts[i].point;
         const char *a = "tmpfs ";
         const char *b = " tmpfs rw,nosuid,nodev 0 0\n";

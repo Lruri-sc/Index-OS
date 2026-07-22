@@ -162,6 +162,12 @@ void TreeDiagram::free_page(uint64_t phys) {
         imaginary_number_district::write("[DBLFREE] pa=");
         imaginary_number_district::hex(phys);
         imaginary_number_district::write("\n");
+        // Do NOT re-push: the page is already on the free list. Pushing it again
+        // links free_list -> phys -> (old free_list containing phys) = a cycle, so
+        // allocate_page would later hand the same page to two owners. It is already
+        // accounted as free, so leave used_pages untouched too. Drop the stale free.
+        anti_skill_unlock_irqrestore(g_lock, flags);
+        return;
     }
     *free_slot(phys) = free_list; // push onto the free-list stack (slot+0 = next)
     free_slot(phys)[1] = kFreeMagic; // mark free

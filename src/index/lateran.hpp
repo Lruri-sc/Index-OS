@@ -55,6 +55,8 @@ int64_t lateran_read_file(const char *name, char *buf, uint32_t cap);
 // Demand-paging read: `len` bytes at byte `offset` (file-backed mmap faults a
 // page at a time instead of reading the whole file). -1 on unsupported backend.
 int64_t lateran_pread(const char *name, uint64_t offset, char *buf, uint32_t len);
+int64_t lateran_pread_ino(uint32_t ino, uint64_t offset, char *buf, uint32_t len);
+uint32_t lateran_resolve_disk_ino(const char *path);
 
 // --- write support (#7) ---------------------------------------------------
 

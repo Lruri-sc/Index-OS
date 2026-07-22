@@ -28,6 +28,13 @@ struct PersonalReality;
 PersonalReality *reality_alloc();
 void reality_ref(PersonalReality *mm);
 void reality_unref(Esper *e);
+// [SkillOut] Raw-mm variant of reality_unref for a reference already STRIPPED
+// from its Esper (fortis931's fatal-kill capture nulls t->mm under g_esper_lock
+// so a recycled slot can't be double-freed, then releases the captured pointer
+// outside the lock through this). Identical drop/destroy semantics; must be
+// called with g_esper_lock NOT held (takes it itself, and the SMP off-core
+// barrier may spin up to a tick waiting for a core still executing the victim).
+void reality_unref_mm(PersonalReality *mm);
 uint32_t reality_active_count(); // diagnostics (procfs)
 
 // Build a fresh address space into e->mm (which the caller must have already
@@ -47,6 +54,25 @@ bool pr2_add_vma(Esper *e, uint64_t start, uint64_t end, uint8_t prot,
                  uint8_t kind, const uint8_t *file_src, uint64_t file_off,
                  uint64_t file_size, uint64_t seg_vaddr,
                  const char *file_path = nullptr);
+void pr2_set_vma_ino(Esper *e, uint64_t va, uint32_t ino);
+uint32_t pr2_fcache_key_ino(const char *path); // ext2 inode, or tmpfs inode | 0x80000000 (0 = none)
+// Register the /dev/fb0 framebuffer's physical range so page_ref/unref never
+// touch it (reserved BSS, must not be freed into the heap). Called once by ramfb.
+void pr2_set_devfb_range(uint64_t pa, uint64_t size);
+
+// Shared-memory segments (SysV shm + anonymous MAP_SHARED). pr2_shm_get finds or
+// creates a segment (key 0 = IPC_PRIVATE -> always new); the rest query/refcount
+// it. A Shared VMA maps [base_pa, base_pa+size) so writes are visible to every
+// attacher + across fork. See linux_abi.cpp shmget/shmat/shmctl/shmdt + mmap.
+// `anon`=true marks an anonymous MAP_SHARED segment (freed when its last VMA
+// unmaps); SysV shmget passes false (persists until IPC_RMID).
+int pr2_shm_get(int key, uint64_t size, bool create, int ipc_ns, bool anon = false);
+uint64_t pr2_shm_base_pa(int segid);
+uint64_t pr2_shm_size(int segid);
+void pr2_shm_attach(int segid);
+void pr2_shm_detach(int segid);
+void pr2_shm_rmid(int segid);
+void pr2_shm_detach_at(Esper *e, uint64_t va); // shmdt(addr)
 
 // Try to service a translation fault at `far` for this Esper. Returns true
 // iff a matching VMA was found and the page was successfully installed; the
@@ -102,6 +128,10 @@ void pr2_mprotect(Esper *e, uint64_t va, uint64_t len, uint8_t prot);
 // mmap with MAP_FIXED before installing the new mapping, since ld-musl
 // expects MAP_FIXED to displace whatever was there.
 void pr2_remove_vma_range(Esper *e, uint64_t lo, uint64_t hi);
+
+// msync(addr,len): write back file-backed MAP_SHARED (page-cache) pages in the
+// range to their files, without unmapping. No-op for non-cache pages.
+void pr2_msync(Esper *e, uint64_t addr, uint64_t len);
 
 // Tear down an address space (PersonalReality), returning every physical page
 // to TreeDiagram: each leaf data page is page_unref'd (freed when its last

@@ -18,9 +18,15 @@ namespace index {
 
 bool ext2_mount();                  // true if the disk holds an ext2 volume
 bool ext2_mounted();
+bool ext2_was_clean();              // false if the FS was not cleanly unmounted (crash)
+void ext2_mark_clean();             // mark cleanly unmounted (call on clean shutdown)
+void ext2_set_create_owner(uint32_t uid, uint32_t gid); // owner stamped on new inodes
+void ext2_set_chroot_prefix(const char *p); // chroot prefix for symlink re-root
 
 int64_t ext2_read_file(const char *path, char *buf, uint32_t cap);
-int64_t ext2_pread(const char *path, uint64_t offset, char *buf, uint32_t len); // demand-paging read
+int64_t ext2_pread(const char *path, uint64_t offset, char *buf, uint32_t len);
+int64_t ext2_pread_ino(uint32_t ino, uint64_t offset, char *buf, uint32_t len);
+uint32_t ext2_resolve_ino(const char *path); // demand-paging read
 uint32_t ext2_list_dir(const char *path, LateranEntry *out, uint32_t max);
 bool ext2_is_dir(const char *path);
 

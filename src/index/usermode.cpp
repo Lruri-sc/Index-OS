@@ -3,6 +3,7 @@
 #include "arch/aarch64/cpu.hpp"
 #include "drivers/misaka_mail.hpp"
 #include "drivers/othinus.hpp"
+#include "drivers/random_vector.hpp"
 #include "index/aiwass.hpp"
 #include "index/anti_skill.hpp"
 #include "index/antenna.hpp"
@@ -207,13 +208,32 @@ uint64_t build_image(const uint8_t *file, int64_t len, uint8_t *img, uint64_t ca
     const uint16_t e_phentsize = rd16(file + 54);
     const uint16_t e_phnum = rd16(file + 56);
 
+    // Bound the program-header table against the file: a crafted ELF can set
+    // e_phoff/e_phnum/e_phentsize so that `file + e_phoff + i*e_phentsize` reads
+    // past the mapped file buffer (OOB read of adjacent kernel memory). All
+    // arithmetic is done as no-wrap subtractions.
+    const uint64_t ulen = static_cast<uint64_t>(len);
+    if (e_phentsize < 56 || e_phnum == 0 || e_phoff > ulen ||
+        static_cast<uint64_t>(e_phnum) * e_phentsize > ulen - e_phoff) {
+        district::writeln("exec: bad phdr table.");
+        return 0;
+    }
+
     uint64_t max_end = 0;
     for (uint16_t i = 0; i < e_phnum; ++i) {
         const uint8_t *ph = file + e_phoff + static_cast<uint64_t>(i) * e_phentsize;
         if (rd32(ph) != 1) {
             continue;
         }
-        const uint64_t end = rd64(ph + 16) + rd64(ph + 40); // vaddr + memsz
+        const uint64_t vaddr = rd64(ph + 16);
+        const uint64_t memsz = rd64(ph + 40);
+        // Reject an overflowing vaddr+memsz (would wrap `end` small and let the
+        // copy below write past the image) and anything beyond the image cap.
+        if (vaddr > cap || memsz > cap - vaddr) {
+            district::writeln("exec: image too large.");
+            return 0;
+        }
+        const uint64_t end = vaddr + memsz;
         if (end > max_end) {
             max_end = end;
         }
@@ -233,7 +253,12 @@ uint64_t build_image(const uint8_t *file, int64_t len, uint8_t *img, uint64_t ca
         const uint64_t off = rd64(ph + 8);
         const uint64_t vaddr = rd64(ph + 16);
         const uint64_t filesz = rd64(ph + 32);
-        if (off + filesz > static_cast<uint64_t>(len)) {
+        // Source bound (no-wrap): the copy reads file[off .. off+filesz).
+        // Dest bound (no-wrap): it writes img[vaddr .. vaddr+filesz) into the
+        // `cap`-byte image. Both were previously unchecked/wrap-prone -> a
+        // filesz>memsz or wild p_offset segment overran the kernel-heap image.
+        if (off > ulen || filesz > ulen - off ||
+            vaddr > cap || filesz > cap - vaddr) {
             district::writeln("exec: bad segment.");
             return 0;
         }
@@ -512,6 +537,13 @@ uint8_t elf_prot_to_vma_prot(uint32_t pflags) {
 bool map_elf_loads(Esper *e, const uint8_t *image, uint64_t image_len,
                    uint64_t load_base, uint64_t *out_max_end, uint64_t *out_phdr_va) {
     namespace district = imaginary_number_district;
+    // Never read a header field from a sub-64-byte buffer: the interpreter path
+    // allocates a tight `ilen`-byte ibuf, so a truncated PT_INTERP file would make
+    // the rd64(image+32)/rd16(image+54..56) below read past the allocation.
+    if (image_len < 64) {
+        district::writeln("exec: ELF too short.");
+        return false;
+    }
     const uint64_t e_phoff = rd64(image + 32);
     const uint16_t e_phentsize = rd16(image + 54);
     const uint16_t e_phnum = rd16(image + 56);
@@ -612,10 +644,27 @@ bool load_linux_elf_into_slot(Esper *e, uint8_t *file, int64_t len) {
     const uint16_t e_phentsize = rd16(file + 54);
     const uint16_t e_phnum = rd16(file + 56);
 
+    // ASLR: per-exec random offsets from hardware entropy (virtio-rng; falls back
+    // to the architected counter). Bounded + page/64K-aligned so they never reach
+    // the widely-separated mmap (64G) / interp (320G) / stack (512G) regions.
+    // Randomising the PIE base, mmap base, and stack top makes ROP-gadget,
+    // heap-spray, and canary-leak addresses unpredictable across execs. ET_EXEC
+    // (fixed-address, non-PIE) keeps load_base 0 -- its vaddrs can't move.
+    uint64_t aslr_r = 0;
+    if (drivers::random_vector_read(reinterpret_cast<uint8_t *>(&aslr_r), 8) != 8) {
+        uint64_t c; asm volatile("mrs %0, cntpct_el0" : "=r"(c));
+        aslr_r = c * 6364136223846793005ULL + 1442695040888963407ULL;
+    }
+    const uint64_t pie_off     = (aslr_r & 0xFFu) << 16;          // 0..16 MiB, 64K-aligned
+    const uint64_t mmap_off    = ((aslr_r >> 8) & 0xFFFu) << 12;  // 0..16 MiB, page-aligned
+    const uint64_t stk_off     = ((aslr_r >> 24) & 0x1FFu) << 12; // 0..2 MiB,  page-aligned
+    const uint64_t stack_top_r = kLinuxStackTop - stk_off;
+
     // ET_DYN (PIE) segment vaddrs are relative to a load base we choose;
     // ET_EXEC vaddrs are absolute and must be honoured as-is. So the base
-    // offset is kLinuxElfBase for PIE and 0 for a fixed-address executable.
-    const uint64_t load_base = (e_type == 2 /*ET_EXEC*/) ? 0 : kLinuxElfBase;
+    // offset is (kLinuxElfBase + ASLR slide) for PIE and 0 for a fixed-address
+    // executable.
+    const uint64_t load_base = (e_type == 2 /*ET_EXEC*/) ? 0 : (kLinuxElfBase + pie_off);
 
     // Free any stale interpreter image from a previous exec on this slot (the
     // old main image is freed just before we reassign it, lower down). MUST
@@ -743,7 +792,7 @@ bool load_linux_elf_into_slot(Esper *e, uint8_t *file, int64_t len) {
         start_pc = interp_base + rd64(ibuf + 24); // interpreter's e_entry
     }
 
-    if (!pr2_add_vma(e, kLinuxStackTop - kLinuxStackSize, kLinuxStackTop,
+    if (!pr2_add_vma(e, stack_top_r - kLinuxStackSize, stack_top_r,
                      kVmaProtR | kVmaProtW, static_cast<uint8_t>(VmaKind::Stack),
                      nullptr, 0, 0, 0)) {
         district::writeln("exec: stack VMA failed.");
@@ -760,7 +809,7 @@ bool load_linux_elf_into_slot(Esper *e, uint8_t *file, int64_t len) {
     }
     e->mm->brk_start = brk_base;
     e->mm->brk_cur = brk_base;
-    e->mm->mmap_next = kLinuxMmapBase;
+    e->mm->mmap_next = kLinuxMmapBase + mmap_off;
 
     // Replace any prior image (a previous exec on this slot) and take
     // ownership of `file`. image_unref so a forked sibling sharing the old
@@ -774,7 +823,7 @@ bool load_linux_elf_into_slot(Esper *e, uint8_t *file, int64_t len) {
     image_ref(file);
     e->linux_elf_image_size = static_cast<uint64_t>(len);
     e->entry = start_pc; // interpreter entry if dynamic, else program entry
-    e->stack_top = kLinuxStackTop;
+    e->stack_top = stack_top_r;
     e->started = false;
     e->abi = Abi::Linux;
     // ELF metadata for the aux vector. AT_PHDR/PHENT/PHNUM and AT_ENTRY always
@@ -896,8 +945,15 @@ bool load_elf_into_slot(uint32_t slot, const char *name) {
     }
     const int64_t len = read_named_file(name, reinterpret_cast<char *>(file), kElfReadCap);
     if (len < 0) {
-        district::write("exec: no such file: ");
-        district::writeln(name);
+        // Linux programs use execvp(), which PROBES each PATH dir in turn and
+        // expects ENOENT silently (dpkg tries /usr/sbin/dpkg-deb then /usr/bin/
+        // dpkg-deb -- the first miss is normal). Only the Index-native shell,
+        // which has no errno path, wants the diagnostic. Suppress it for Linux
+        // callers so an `apt-get install` isn't spammed with "no such file".
+        if (e == nullptr || e->abi != Abi::Linux) {
+            district::write("exec: no such file: ");
+            district::writeln(name);
+        }
         dark_matter_free(file);
         dark_matter_free(img);
         return false;
@@ -977,7 +1033,7 @@ bool load_elf_into_slot(uint32_t slot, const char *name) {
 // near-null (<0x10000, e.g. 0x11), the user context was corrupted -- report it
 // AT THE SOURCE (save vs load) to localize whether user space jumped wild or the
 // kernel overwrote the saved context between save and resume.
-static inline bool dbg_in_ktext(uint64_t v) {
+[[maybe_unused]] static inline bool dbg_in_ktext(uint64_t v) {
     return v >= 0x40080000ULL && v < 0x400b9000ULL; // kernel text (low/identity)
 }
 static inline void dbg_check_ctx(const char *tag, const Esper *e) {
@@ -1027,13 +1083,36 @@ void deliver_pending_status(Esper *e) {
         // (a pointer -> the SMP EL0 crash: FAR=0x11 near-null deref / a kernel
         // address in the user's PC). pr2_write_user is what signal-frame delivery
         // already uses for exactly this reason.
-        if (e->wait_status_is_stop) {
+        if (e->wait_status_is_siginfo) {
+            // waitid(2): write a siginfo_t (SIGCHLD) and make the syscall return 0
+            // (the child info is in the siginfo, not the return value). si_pid was
+            // staged into regs[0] by the waker; classify exit/kill/stop/continue.
+            uint8_t si[128] = {};
+            *reinterpret_cast<int32_t *>(si + 0) = 17; // si_signo = SIGCHLD
+            int code, status;
+            if (e->wait_status_is_cont)       { code = 6; status = 18; }            // CLD_CONTINUED
+            else if (e->wait_status_is_stop)  { code = 5; status = static_cast<int>(e->pending_status & 0xff); } // CLD_STOPPED
+            else if (e->pending_term_signal)  { code = 2; status = e->pending_term_signal & 0x7f; }              // CLD_KILLED
+            else                              { code = 1; status = static_cast<int>(e->pending_status & 0xff); } // CLD_EXITED
+            *reinterpret_cast<int32_t *>(si + 8) = code;                       // si_code
+            *reinterpret_cast<int32_t *>(si + 16) = static_cast<int32_t>(e->regs[0]); // si_pid
+            *reinterpret_cast<int32_t *>(si + 24) = status;                    // si_status
+            pr2_write_user(e, e->wait_status_ptr, si, sizeof(si));
+            e->regs[0] = 0; // waitid returns 0 on success
+        } else if (e->wait_status_is_cont) {
+            // job-control continue: WIFCONTINUED -> status 0xffff.
+            const int32_t st = static_cast<int32_t>(0xffff);
+            pr2_write_user(e, e->wait_status_ptr, &st, sizeof(st));
+        } else if (e->wait_status_is_stop) {
             // ptrace-stop / job-control stop: WSTOPPED -> (stopsig << 8) | 0x7f.
             const int32_t st = static_cast<int32_t>(((e->pending_status & 0xff) << 8) | 0x7f);
             pr2_write_user(e, e->wait_status_ptr, &st, sizeof(st));
         } else if (e->wait_status_is_linux) {
-            // Linux wait status: normal exit -> (code & 0xff) << 8, a 32-bit int.
-            const int32_t st = static_cast<int32_t>((e->pending_status & 0xff) << 8);
+            // Linux wait status: killed by signal -> sig in the low 7 bits (so
+            // WIFSIGNALED/WTERMSIG are right); normal exit -> (code & 0xff) << 8.
+            const int32_t st = (e->pending_term_signal != 0)
+                ? static_cast<int32_t>(e->pending_term_signal & 0x7f)
+                : static_cast<int32_t>((e->pending_status & 0xff) << 8);
             pr2_write_user(e, e->wait_status_ptr, &st, sizeof(st));
         } else {
             const int64_t st = e->pending_status;
@@ -1041,9 +1120,64 @@ void deliver_pending_status(Esper *e) {
         }
     }
     e->has_pending_status = false;
+    e->pending_term_signal = 0;
     e->wait_status_ptr = 0;
     e->wait_status_is_linux = false;
     e->wait_status_is_stop = false;
+    e->wait_status_is_cont = false;
+    e->wait_status_is_siginfo = false;
+}
+
+// Write a minimal ELF core dump for a process about to die from a fatal signal:
+// ELF header + PT_NOTE (NT_PRSTATUS with the fault-time registers) + PT_LOAD (the
+// top of the stack) -- enough for gdb to show a backtrace. Best-effort -> /tmp/core.
+void write_core_dump(Esper *bad, uint64_t *frame, int sig) {
+    if (bad == nullptr || bad->mm == nullptr || !bad->started) return;
+    static uint8_t buf[80 * 1024];
+    uint64_t sp, pc, pstate;
+    asm volatile("mrs %0, sp_el0" : "=r"(sp));
+    asm volatile("mrs %0, elr_el1" : "=r"(pc));
+    asm volatile("mrs %0, spsr_el1" : "=r"(pstate));
+    uint64_t stk_start = 0, stk_end = 0;
+    for (uint32_t i = 0; i < bad->mm->vma_count; ++i) {
+        const Vma &v = bad->mm->vmas[i];
+        if (v.kind == VmaKind::Free) continue;
+        if (sp >= v.start && sp < v.end) { stk_start = sp & ~0xFFFull; stk_end = v.end; break; }
+    }
+    if (stk_start == 0) return;
+    uint64_t stk_size = stk_end - stk_start;
+    if (stk_size > 64 * 1024) stk_size = 64 * 1024;
+
+    auto w16 = [&](uint32_t off, uint16_t v) { buf[off] = v & 0xff; buf[off + 1] = (v >> 8) & 0xff; };
+    auto w32 = [&](uint32_t off, uint32_t v) { for (int i = 0; i < 4; ++i) buf[off + i] = (v >> (i * 8)) & 0xff; };
+    auto w64 = [&](uint32_t off, uint64_t v) { for (int i = 0; i < 8; ++i) buf[off + i] = (v >> (i * 8)) & 0xff; };
+
+    const uint32_t kEhdr = 64, kPhdr = 56;
+    const uint32_t note_off = kEhdr + 2 * kPhdr;       // 176
+    const uint32_t note_size = 12 + 8 + 392;           // namesz/descsz/type + "CORE\0\0\0\0" + prstatus
+    const uint32_t data_off = note_off + note_size;
+    uint32_t total = data_off + static_cast<uint32_t>(stk_size);
+    if (total > sizeof(buf)) { stk_size = sizeof(buf) - data_off; total = sizeof(buf); }
+    for (uint32_t i = 0; i < total; ++i) buf[i] = 0;
+
+    buf[0] = 0x7f; buf[1] = 'E'; buf[2] = 'L'; buf[3] = 'F';
+    buf[4] = 2; buf[5] = 1; buf[6] = 1;                // ELFCLASS64, LSB, EV_CURRENT
+    w16(16, 4); w16(18, 183); w32(20, 1);             // ET_CORE, EM_AARCH64, version
+    w64(32, kEhdr); w16(52, kEhdr); w16(54, kPhdr); w16(56, 2); // phoff/ehsize/phentsize/phnum
+    uint32_t p = kEhdr;                                // phdr[0] PT_NOTE
+    w32(p + 0, 4); w64(p + 8, note_off); w64(p + 32, note_size);
+    p = kEhdr + kPhdr;                                 // phdr[1] PT_LOAD (stack)
+    w32(p + 0, 1); w32(p + 4, 6); w64(p + 8, data_off);
+    w64(p + 16, stk_start); w64(p + 32, stk_size); w64(p + 40, stk_size); w64(p + 48, 4096);
+    w32(note_off + 0, 5); w32(note_off + 4, 392); w32(note_off + 8, 1); // NT_PRSTATUS note hdr
+    buf[note_off + 12] = 'C'; buf[note_off + 13] = 'O'; buf[note_off + 14] = 'R'; buf[note_off + 15] = 'E';
+    w16(note_off + 20 + 12, static_cast<uint16_t>(sig)); // pr_cursig (desc off 12)
+    w32(note_off + 20 + 32, bad->pid);                   // pr_pid (desc off 32)
+    const uint32_t reg_off = note_off + 20 + 112;        // pr_reg (desc off 112)
+    for (uint32_t i = 0; i < 31; ++i) w64(reg_off + i * 8, frame[i]); // x0..x30
+    w64(reg_off + 31 * 8, sp); w64(reg_off + 32 * 8, pc); w64(reg_off + 33 * 8, pstate);
+    pr2_read_user(bad, stk_start, buf + data_off, stk_size);
+    lateran_write_file("/tmp/core", reinterpret_cast<const char *>(buf), total);
 }
 
 // Forward decl so park_on_pipe can hand the CPU to the next Esper.
@@ -1128,6 +1262,12 @@ void release_esper_fd(Esper *e, uint32_t fd) {
 } // namespace [anonymous] -- lift release_esper_pipes to external linkage so
   // Fortis931 (and any future kernel caller) can release a target's pipes.
 
+// Forward decl (namespace index, matching the definition below): the parking
+// primitives (nanosleep/IPC) check for a posted job-control stop before re-
+// parking, so a process blocked in sleep/read still stops on SIGSTOP/SIGTSTP/
+// Ctrl-Z. rewind_elr replays the interrupted svc on resume (restart the syscall).
+void job_control_stop(int idx, int sig, uint64_t *frame, bool rewind_elr);
+
 void release_esper_pipes(Esper *e) {
     for (uint32_t i = 0; i < kMaxFds; ++i) {
         release_esper_fd(e, i);
@@ -1166,6 +1306,7 @@ void linux_release_fd_backend(const Fd &f) {
         wake_pipe_readers(f.pipe_idx);
         break;
     case FdKind::socket:     antenna_close(f.sock_idx); break;
+    case FdKind::v6_stream:  v6stream_close(f.sock_idx); break;
     case FdKind::unix_sock:  inc_close(f.sock_idx); break;
     case FdKind::eventfd:    eventfd_close(f.sock_idx); break;
     case FdKind::epoll:      epoll_close(f.sock_idx); break;
@@ -1174,6 +1315,7 @@ void linux_release_fd_backend(const Fd &f) {
     case FdKind::inotify:    inotify_close(f.sock_idx); break;
     case FdKind::pty_master: sr_close_master(f.sock_idx); break;
     case FdKind::pty_slave:  sr_close_slave(f.sock_idx); break;
+    case FdKind::netlink:    netlink_free(f.sock_idx); break;
     default: break;
     }
 }
@@ -1198,8 +1340,13 @@ int linux_pipe2(Esper *e, int *out_fds, uint64_t /*flags*/) {
     if (e == nullptr || out_fds == nullptr) {
         return -14; // -EFAULT
     }
+    // NOTE: pipe2 flags (O_CLOEXEC/O_NONBLOCK) are deliberately ignored. apt's
+    // method fd plumbing relies on Index's historical lax fd behaviour (pipes
+    // surviving exec, blocking semantics); honouring these flags broke / crashed
+    // `apt update`. This ABI laxness is LOAD-BEARING for apt -- tightening it
+    // needs apt's deeper fd handling sorted first (a separate, careful task).
     int rfd = -1, wfd = -1;
-    for (uint32_t i = 3; i < kMaxFds; ++i) {
+    for (uint32_t i = 0; i < kMaxFds; ++i) {
         if (e->fds[i].kind == FdKind::closed) {
             if (rfd < 0) {
                 rfd = static_cast<int>(i);
@@ -1265,7 +1412,7 @@ int linux_dup_fd_from(Esper *e, int oldfd, int minfd) {
     return -24; // -EMFILE
 }
 
-int linux_dup3_fd(Esper *e, int oldfd, int newfd, uint64_t /*flags*/) {
+int linux_dup3_fd(Esper *e, int oldfd, int newfd, uint64_t flags) {
     if (e == nullptr || oldfd < 0 || newfd < 0 ||
         static_cast<uint32_t>(oldfd) >= kMaxFds ||
         static_cast<uint32_t>(newfd) >= kMaxFds ||
@@ -1273,11 +1420,18 @@ int linux_dup3_fd(Esper *e, int oldfd, int newfd, uint64_t /*flags*/) {
         return -9; // -EBADF
     }
     if (oldfd == newfd) {
-        return newfd;
+        return newfd; // dup3 (unlike dup2) actually requires oldfd!=newfd -> EINVAL,
+                      // but keep the lenient legacy behaviour rather than risk a regression
     }
     release_esper_fd(e, static_cast<uint32_t>(newfd));
     e->fds[newfd] = e->fds[oldfd];
     linux_ref_fd_backend(e->fds[newfd]);
+    // dup3 sets the new fd's close-on-exec from its O_CLOEXEC(0x80000) flag --
+    // it does NOT inherit oldfd's cloexec (that's the whole point of dup3 over
+    // dup2). Unlike the openat/pipe2 O_CLOEXEC leak (deliberately ignored because
+    // apt relies on fds surviving exec), dup3's flag is an EXPLICIT per-call
+    // request, so honouring it is correct. (Verified apt non-regressed.)
+    e->fds[newfd].cloexec = (flags & 0x80000u) != 0;
     return newfd;
 }
 
@@ -1346,7 +1500,7 @@ void linux_rt_sigsuspend(int idx, uint64_t *frame) {
         // wait_sigsuspend is still true -> deliver via the waking_sigsuspend path.
         linux_deliver_signal(me, sig, frame); // runs handler, or SIG_DFL/IGN: just
                                               // restores mask + clears the wait
-        me->sig_pending &= ~(1ULL << (sig - 1));
+        sig_consume_pending(me, sig);
         return;
     }
 
@@ -1367,6 +1521,42 @@ void linux_nanosleep_park(int idx, uint64_t deadline_cntpct, uint64_t *frame) {
     if (me == nullptr) {
         frame[0] = 0;
         return;
+    }
+    // POSIX: a deliverable (unmasked) signal interrupts the sleep and runs BEFORE
+    // it returns. nanosleep_park holds the LIVE trap frame, so build the handler
+    // sigframe right here (deliver_sigint does the same for Ctrl-C). Without this,
+    // the only delivery point was the IRQ-drain on a RUNNING process, which a tight
+    // sleep-loop almost never is -- so e.g. a setitimer/alarm SIGALRM (raised by the
+    // 100 Hz itimer tick on a sleep-parked process) never reached its handler. This
+    // makes the next nanosleep after the signal deliver it. (Only fires when a
+    // signal is actually pending+unmasked, so ordinary sleeps are unaffected.)
+    {
+        // A posted job-control stop parks us here instead of re-sleeping, so
+        // `sleep 100` & friends stop on SIGSTOP/SIGTSTP/Ctrl-Z.
+        if (me->job_pending_stop != 0) {
+            const int ssig = me->job_pending_stop;
+            me->job_pending_stop = 0;
+            frame[0] = static_cast<uint64_t>(-4); // -EINTR: the sleep was interrupted
+            job_control_stop(idx, ssig, frame, /*rewind_elr=*/false);
+            return;
+        }
+        const uint64_t deliverable = me->sig_pending & ~me->sig_mask;
+        if (deliverable != 0) {
+            const int sig = __builtin_ctzll(deliverable) + 1;
+            frame[0] = static_cast<uint64_t>(-4); // -EINTR (saved into the sigframe)
+            if (linux_deliver_signal(me, sig, frame)) {
+                sig_consume_pending(me, sig); // caught: handler entered on the live frame
+                return;
+            }
+            // No handler (SIG_DFL): apply the default action.
+            sig_consume_pending(me, sig);
+            if (sig_default_is_terminate(sig)) {
+                me->term_signal = sig;
+                linux_exit_running(idx, 128 + sig, frame);
+                return;
+            }
+            frame[0] = 0; // default-ignore (SIGCHLD/URG/WINCH/CONT): drop, then sleep
+        }
     }
     save_ctx(me, frame);
     me->regs[0] = 0;             // nanosleep returns 0 on full completion
@@ -1539,6 +1729,23 @@ bool linux_execve_replace(int idx, const char *path, const char *const *user_arg
         for (; b[n] != 0 && n + 1 < sizeof(e->name); ++n) e->name[n] = b[n];
         e->name[n] = 0;
     }
+    // execve honours the set-user-ID / set-group-ID mode bits (POSIX). When the
+    // executed file has S_ISUID (04000) its effective+saved uid become the file
+    // owner's; S_ISGID (02000) does the same for gid. The REAL uid/gid are left
+    // unchanged. This is what lets a non-root user run a setuid-root tool (su,
+    // passwd, ping, mount) and have it elevate -- the multi-user piece that was
+    // documented missing in esper.hpp. Root-owned binaries (the normal case)
+    // leave euid 0 -> euid 0, so processes already running as crowski are
+    // unaffected; only a genuinely non-root caller changes credentials here.
+    // real_path is the actual binary loaded (the interpreter for a #! script,
+    // which is not setuid -- so setuid scripts don't elevate, matching Linux).
+    {
+        LateranEntry xm = {};
+        if (lateran_stat(real_path, &xm) && xm.mode != 0) {
+            if (xm.mode & 0004000u) { e->euid = e->suid = xm.uid; } // S_ISUID
+            if (xm.mode & 0002000u) { e->egid = e->sgid = xm.gid; } // S_ISGID
+        }
+    }
     // POSIX close-on-exec: now that exec has succeeded, drop every fd marked
     // O_CLOEXEC/FD_CLOEXEC. sshd marks its listener/monitor/pty fds CLOEXEC;
     // without this they leak across the re-exec chain, pinning the pty
@@ -1565,6 +1772,11 @@ bool linux_execve_replace(int idx, const char *path, const char *const *user_arg
             e->sig_act_mask[s] = 0;
         }
     }
+    // execve also drops the alternate signal stack: ss_sp pointed into the now-
+    // replaced address space (Linux clears it in the exec path too).
+    e->ss_sp = 0;
+    e->ss_size = 0;
+    e->ss_flags = 2; // SS_DISABLE
     // CLONE_VFORK: the child has now replaced its address space (load_elf_into_
     // slot gave it a fresh ttbr0), so the parent can safely resume on the old
     // shared stack. Release the vfork-suspended parent (keyed by our pid).
@@ -1586,7 +1798,11 @@ int linux_file_open(Esper *e, const char *path) {
     if (linux_file_size(path) < 0) {
         return -1;
     }
-    for (uint32_t i = 3; i < kMaxFds; ++i) {
+    // RLIMIT_NOFILE: the lowest free fd must be below the soft limit (default ==
+    // table size, so this only bites under an explicit `ulimit -n`).
+    const uint32_t lim = e->rlimits[7 /*RLIMIT_NOFILE*/].cur < kMaxFds
+                             ? static_cast<uint32_t>(e->rlimits[7].cur) : kMaxFds;
+    for (uint32_t i = 0; i < lim; ++i) {
         if (e->fds[i].kind == FdKind::closed) {
             e->fds[i] = Fd{};
             e->fds[i].kind = FdKind::file;
@@ -1595,7 +1811,7 @@ int linux_file_open(Esper *e, const char *path) {
             return static_cast<int>(i);
         }
     }
-    return -1; // fd table full
+    return -24; // -EMFILE: at RLIMIT_NOFILE (or fd table full)
 }
 
 // linux_file_mmap_buf removed: file-backed mmap is now demand-paged. The fault
@@ -1627,6 +1843,14 @@ int64_t linux_file_write(Esper *e, uint32_t fd, const char *buf, uint64_t len) {
     }
     const uint64_t off = e->fds[fd].off;
     if (len > 0xffffffffULL) len = 0xffffffffULL; // u32 chunk (callers write <=128K)
+    // RLIMIT_FSIZE: a write may not grow a file past the soft limit. At/over the
+    // limit -> -EFBIG; a write straddling it is truncated to the limit. Default
+    // cur is RLIM_INFINITY, so this only bites under an explicit `ulimit -f`.
+    const uint64_t fsz = e->rlimits[1 /*RLIMIT_FSIZE*/].cur;
+    if (off + len > fsz) {
+        if (off >= fsz) return -27;   // -EFBIG (POSIX also raises SIGXFSZ; TODO)
+        len = fsz - off;
+    }
     // Fast path: ext2 incremental write -- touches only the blocks at `off`, no
     // whole-file rewrite, no RAM-buffer size cap. This is what makes large guest
     // writes (apt .deb / dpkg-extracted binaries) practical instead of O(n^2).
@@ -1713,7 +1937,9 @@ const char *linux_fd_path(Esper *e, uint32_t fd) {
 
 int linux_dir_open(Esper *e, const char *path) {
     if (e == nullptr) return -1;
-    for (uint32_t i = 3; i < kMaxFds; ++i) {
+    const uint32_t lim = e->rlimits[7 /*RLIMIT_NOFILE*/].cur < kMaxFds
+                             ? static_cast<uint32_t>(e->rlimits[7].cur) : kMaxFds;
+    for (uint32_t i = 0; i < lim; ++i) {
         if (e->fds[i].kind == FdKind::closed) {
             e->fds[i] = Fd{};
             e->fds[i].kind = FdKind::file; // a directory fd: path set, off = cursor
@@ -1722,23 +1948,18 @@ int linux_dir_open(Esper *e, const char *path) {
             return static_cast<int>(i);
         }
     }
-    return -1;
+    return -24; // -EMFILE
 }
 
 void linux_fd_close(Esper *e, uint32_t fd) {
     if (e == nullptr || fd >= kMaxFds) return;
-    // close() on the standard fds (0/1/2): a blanket `fd >= 3` no-op (the old
-    // behaviour) keeps getty/login's console wired -- they rely on the console
-    // staying pinned at 0/1/2 across their close()/dup2() dance. But it also
-    // silently dropped OpenSSH's monitor close()ing a pty *slave* that openpty
-    // placed at fd 0, pinning the pty so its master never EOF'd -> the ssh
-    // client hung on logout. Compromise: keep only console/tty kinds pinned at
-    // the std fds; let every other fd kind (pty, file, socket, pipe) close
-    // normally there. The ssh session child's 0/1/2 are never the console.
-    if (fd < 3 && (e->fds[fd].kind == FdKind::console ||
-                   e->fds[fd].kind == FdKind::devtty)) {
-        return;
-    }
+    // close() on the standard fds (0/1/2) now actually closes, even for the
+    // console/devtty kinds. POSIX requires close(0) to free fd 0 so the next
+    // open() returns it -- busybox relies on exactly this for `cmd &` (it does
+    // close(0); open("/dev/null"); and errors if the fd isn't 0). getty/login
+    // re-establish 0/1/2 by opening the console and dup2'ing onto them, which
+    // works because the fd allocator hands back the lowest free fd. (The old
+    // console/devtty pin here is what broke background jobs and `>/dev/null`.)
     release_esper_fd(e, fd);
 }
 
@@ -1768,22 +1989,82 @@ void release_linux_image(Esper *e) {
     // is the last sharer (threads keep it alive for siblings). Safe to free the
     // live TTBR0 here: we're in a syscall with IRQs masked, the kernel runs on
     // TTBR1, and the caller switches TTBR0 (with a TLBI) before any user access.
-    reality_unref(e);
-    if (e->linux_elf_image != nullptr) {
-        if (image_unref(e->linux_elf_image)) {
-            dark_matter_free(e->linux_elf_image);
-        }
-        e->linux_elf_image = nullptr;
-        e->linux_elf_image_size = 0;
+    //
+    // [SkillOut] Structured as an atomic strip-under-lock + release-outside so
+    // it can never race the fatal-kill capture (or another exit path) into a
+    // double image_unref/reality-unref: exactly one context walks away owning
+    // each reference. Byte-equivalent to the old inline body for the winner;
+    // the loser's capture comes back all-null and releases nothing.
+    SkillOut s;
+    {
+        const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+        skill_out_capture_locked(e, &s);
+        anti_skill_unlock_irqrestore(g_esper_lock, flags);
     }
-    if (e->linux_interp_image != nullptr) {
-        if (image_unref(e->linux_interp_image)) {
-            dark_matter_free(e->linux_interp_image);
-        }
-        e->linux_interp_image = nullptr;
-    }
+    skill_out_release(s);
     // (file-backed mmap is demand-paged now -- no per-Esper mmap buffers to free;
     // the VMA list belongs to the now-unref'd PersonalReality `mm`.)
+}
+
+// [SkillOut] Capture/release pair for a signal-killed victim's space -- see the
+// header comment. Capture is a pure pointer strip (cheap, lock-held); release
+// mirrors release_linux_image's body exactly, just on the captured pointers.
+void skill_out_capture_locked(Esper *t, SkillOut *out) {
+    if (t == nullptr || out == nullptr) return;
+    out->mm = t->mm;
+    t->mm = nullptr;
+    out->elf = t->linux_elf_image;
+    t->linux_elf_image = nullptr;
+    t->linux_elf_image_size = 0;
+    out->interp = t->linux_interp_image;
+    t->linux_interp_image = nullptr;
+}
+void skill_out_release(const SkillOut &s) {
+    reality_unref_mm(s.mm);
+    if (s.elf != nullptr && image_unref(s.elf)) {
+        dark_matter_free(s.elf);
+    }
+    if (s.interp != nullptr && image_unref(s.interp)) {
+        dark_matter_free(s.interp);
+    }
+}
+
+// [SkillOut] Sweep backstop: reclaim ONE dead slot whose space strip was
+// deferred at kill time because a core still referenced it (mid-syscall
+// victim, EL0 ghost until its core's tick, claim-to-resume window, Ctrl-C on
+// the interrupted core, ...). Once the references drain -- the dead-cur cure
+// clears them within a tick -- the corpse is (state exited/faulted/free,
+// mm/images still owned, referenced by nobody) and can be stripped safely.
+// Called from cpu 0's 100 Hz tick (aleister after-EOI hook): the release
+// never spins there because the sweep only takes UNREFERENCED corpses (the
+// same reason the OOM-kill path may release from EL1 trap context). One slot
+// per tick bounds the IRQ-context work; esper_create refuses to recycle a
+// pending-sweep slot, so nothing is lost by the deferral.
+void skill_out_sweep_one() {
+    SkillOut s;
+    bool got = false;
+    {
+        const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+        for (uint32_t i = 0; i < kMaxEspers; ++i) {
+            Esper *e = esper_at(i);
+            if (e == nullptr) continue;
+            const EsperState st = e->state;
+            if (st != EsperState::exited && st != EsperState::faulted &&
+                st != EsperState::free) {
+                continue;
+            }
+            if (e->mm == nullptr && e->linux_elf_image == nullptr &&
+                e->linux_interp_image == nullptr) {
+                continue; // nothing owed (ordinary zombie / clean slot)
+            }
+            if (esper_slot_in_use_locked(static_cast<int>(i))) continue;
+            skill_out_capture_locked(e, &s);
+            got = true;
+            break;
+        }
+        anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    }
+    if (got) skill_out_release(s);
 }
 
 // Tear the running Esper down with the given exit code and hand the CPU to
@@ -1831,6 +2112,11 @@ namespace { // resume helpers
 // under SMP the peer usually exists but is transiently not-ready -- the old
 // next<0 -> frame[0]=-1 here surfaced as -EPERM and was the OpenSSH privsep
 // monitor log-pipe ("log fd read: Operation not permitted") failure on smp>1.
+// [Fuse=KAZAKIRI] Defined later in this TU (before el0_sync_dispatch), same
+// anonymous namespace; the parks below bail into it instead of sleeping
+// through a pending signal.
+bool linux_entry_signal_gate(int idx, Esper *me, uint64_t *frame);
+
 bool park_on_pipe(int idx, int pipe_idx, bool is_write, uint64_t *frame) {
     Esper *e = esper_at(idx);
     if (e == nullptr) return false;
@@ -1840,6 +2126,15 @@ bool park_on_pipe(int idx, int pipe_idx, bool is_write, uint64_t *frame) {
     if (ready) {
         anti_skill_unlock_irqrestore(g_esper_lock, flags);
         return false; // delivered in the window -- don't sleep, retry the op
+    }
+    // [Fuse=KAZAKIRI] Same never-sleep-through-a-signal rule as ipc_park_impl:
+    // deliver a pending unmasked signal on the live frame instead of parking.
+    // true = "treat as parked": the caller returns the kFdParked sentinel, the
+    // dispatch leaves frame[0] alone, and the eret runs the handler.
+    if (e->abi == Abi::Linux && (e->sig_pending & ~e->sig_mask) != 0) {
+        anti_skill_unlock_irqrestore(g_esper_lock, flags);
+        if (linux_entry_signal_gate(idx, e, frame)) return true;
+        return false; // consumed default-ignore / transient: retry the op
     }
     save_ctx(e, frame);
     e->elr -= 4; // svc re-execution on resume
@@ -1861,6 +2156,17 @@ bool park_on_pipe(int idx, int pipe_idx, bool is_write, uint64_t *frame) {
 int ipc_park_impl(int idx, Esper::IpcWaitKind kind, int id, uint64_t *frame) {
     Esper *e = esper_at(idx);
     if (e == nullptr) return -1;
+    // [Fuse=KAZAKIRI] Never sleep through a deliverable signal: the sender may
+    // have marked sig_pending while this Esper was RUNNING (no prep_interrupt
+    // wake for a running target), and once parked nothing would deliver it
+    // until an unrelated wake. Deliver it NOW on the live frame -- the gate
+    // runs the handler and returns -EINTR or arranges the SA_RESTART replay.
+    // A consumed default-ignore (or a transient sigframe-build failure) falls
+    // through and parks as before.
+    if (e->abi == Abi::Linux && (e->sig_pending & ~e->sig_mask) != 0 &&
+        linux_entry_signal_gate(idx, e, frame)) {
+        return 0; // handler frame built: caller returns kFdParked; eret runs it
+    }
     save_ctx(e, frame);
     e->elr -= 4; // svc re-execution on resume
     e->ipc_wait_kind = kind;
@@ -1973,6 +2279,18 @@ void load_ctx(Esper *e, uint64_t *frame) {
 static_assert(sizeof(reinterpret_cast<Esper*>(0)->regs) == 31 * 8,
               "Esper::regs must be 31 contiguous uint64_t for resume_user_eret");
 
+// CFS virtual-runtime weight: how much vruntime the running task accrues per 100 Hz
+// tick. Lower nice -> smaller step -> vruntime grows slower -> the least-vruntime
+// pick (in esper_preempt_and_pick / pick_and_claim_locked) favors it -> more CPU.
+// nice -20 -> 1, nice 0 -> 21, nice +19 -> 40. This replaces the earlier
+// quantum-deferral approximation with a real weighted-fair queue: the SMP-fragile
+// CLAIM (state flips / g_running) is untouched -- only the SCAN now picks by vruntime.
+uint64_t vruntime_weight(int8_t nv) {
+    int w = static_cast<int>(nv) + 21;
+    if (w < 1) w = 1;
+    return static_cast<uint64_t>(w);
+}
+
 // Preempt the running Esper from IRQ context: its EL0 state is in the IRQ frame
 // (x0..x30, ELR at [32], SPSR at [33]) plus the live SP_EL0. Swap it (and the
 // address space) for the next ready Esper so the pending eret resumes it.
@@ -2006,6 +2324,57 @@ void esper_preempt(uint64_t *frame) {
         return;
     }
 
+    // Job control on the timer tick: a SIG_DFL SIGSTOP/SIGTSTP posted to a process
+    // that makes NO syscalls (a pure CPU loop) never reaches the syscall-return
+    // drain where job_control_check_stop applies the stop -- so it would run right
+    // through the stop. Apply it here, exactly as a real kernel stops a task at the
+    // timer IRQ. job_control_stop saves the live EL0 frame (incl. FP via save_ctx),
+    // parks the process in a JobStop, notifies the parent, and switches away
+    // (rewind_elr=false: it was running EL0 code, not a syscall -- resume continues
+    // from the interrupted PC on SIGCONT). Only non-traced processes ever carry
+    // job_pending_stop (a tracee's stop signal becomes ptrace_pending_stop), so no
+    // extra guard is needed. Cheap no-op on every ordinary tick.
+    {
+        Esper *me = esper_at(static_cast<uint32_t>(idx));
+        // [SkillOut] state==running guard: a cross-CPU kill can have marked cur
+        // exited while a not-yet-applied job stop (job_pending_stop) is still
+        // set (SIGSTOP then SIGKILL). Parking the corpse here would resurrect
+        // it to waiting -- unreapable, parent hangs. A dead cur falls through
+        // to esper_preempt_and_pick's dead-cur cure instead. (Unlocked read:
+        // the racing kill writes state under g_esper_lock; seeing the stale
+        // `running` value is the pre-existing one-tick window, no worse.)
+        if (me != nullptr && me->job_pending_stop != 0 &&
+            me->state == EsperState::running) {
+            const int ssig = me->job_pending_stop;
+            me->job_pending_stop = 0;
+            job_control_stop(idx, ssig, frame, /*rewind_elr=*/false);
+            // job_control_stop's load_ctx switched the next task in by writing the
+            // LIVE ELR_EL1/SPSR_EL1 (msr) -- correct for the syscall-return eret,
+            // but THIS is the IRQ path: irq_entry erets from frame[kFrameElr]/
+            // frame[kFrameSpsr], not the live sysregs. Without syncing them the eret
+            // returns to the STOPPED child's PC with the switched-in task's GP regs
+            // (a frankenstein context -> instruction abort). Same sync the SMP-
+            // logout-hang fix does below. (If no other task was runnable,
+            // job_control_stop leave_user'd and never returned here.)
+            uint64_t live_elr, live_spsr;
+            asm volatile("mrs %0, elr_el1" : "=r"(live_elr));
+            asm volatile("mrs %0, spsr_el1" : "=r"(live_spsr));
+            frame[kFrameElr] = live_elr;
+            frame[kFrameSpsr] = live_spsr;
+            return; // parked + switched away (or leave_user'd)
+        }
+    }
+
+    // CFS: charge cur this tick's virtual runtime (weighted by its nice) before the
+    // pick. esper_preempt_and_pick then switches to a ready task ONLY if one has a
+    // lower vruntime (has run less) -- so a low-nice task, whose vruntime grows
+    // slowly, keeps the CPU until others catch up. cur is running on this CPU (no
+    // other CPU can claim it), so this write is race-free without the scheduler lock.
+    {
+        Esper *c = esper_at(static_cast<uint32_t>(idx));
+        if (c != nullptr) c->vruntime += vruntime_weight(c->nice_val);
+    }
+
     // Pre-save cur's EL0 context into the Esper struct WHILE cur is still
     // state=running on this CPU. No other CPU can pick a running Esper, so
     // these writes don't race. The atomic [cur->state=ready + pick + claim]
@@ -2024,6 +2393,22 @@ void esper_preempt(uint64_t *frame) {
 
     const int next = esper_preempt_and_pick(idx);
 
+    if (next == kEsperCurDead) {
+        // [SkillOut] cur died under us (cross-CPU kill / group-exit) and
+        // nothing else is runnable: NEVER eret back into the corpse (the old
+        // ghost resume kept a SIGKILLed process executing at EL0 forever and
+        // pinned this CPU's active-mm slot, hanging the reality_unref release
+        // barrier until its safety valve freed the page tables under us).
+        // leave_user restores the kernel TTBR0 and clears the active-mm/
+        // active-esper slots, releasing the barrier so the killer can reclaim
+        // the mm. (GIC EOI is already done -- this tick runs as aleister's
+        // after-EOI hook; same leave_user-from-IRQ precedent as the hardcap
+        // park below and job_control_stop above. esper_preempt_and_pick
+        // already cleared this CPU's run slot under g_esper_lock.)
+        leave_user();
+        __builtin_unreachable();
+    }
+
     // Drain one pending unblocked signal on cur. This is Linux's IRQ-return
     // TIF_SIGPENDING check, collapsed into the timer-tick preempt path.
     // Without it a fortis931_kill_pgrp on a state=running target (e.g. busybox
@@ -2035,10 +2420,16 @@ void esper_preempt(uint64_t *frame) {
     // IRQ frame so the eret immediately enters the handler.
     if (cur->abi == Abi::Linux) {
         const uint64_t lock_flags = anti_skill_lock_irqsave(g_esper_lock);
-        const uint64_t deliverable = cur->sig_pending & ~cur->sig_mask;
+        // [SkillOut] Alive guard (under the lock): when cur was cross-killed in
+        // the pick window (next>=0 switch path with a dead cur), don't build a
+        // signal frame into the corpse's saved context. Alive cur is `ready`
+        // (just preempted) or `running` (kept, next<0).
+        const bool cur_alive = (cur->state == EsperState::running ||
+                                cur->state == EsperState::ready);
+        const uint64_t deliverable =
+            cur_alive ? (cur->sig_pending & ~cur->sig_mask) : 0;
         if (deliverable != 0) {
             const int sig = __builtin_ctzll(deliverable) + 1;
-            const uint64_t bit = 1ULL << (sig - 1);
             uint64_t *deliver_to = (next < 0) ? frame : nullptr;
             const bool ok = linux_deliver_signal_locked(cur, sig, deliver_to);
             // Consume the pending bit only when it was really handled, NEVER drop
@@ -2047,7 +2438,7 @@ void esper_preempt(uint64_t *frame) {
             // preempted) linux_deliver_signal_locked RE-QUEUES it (returns true)
             // so the target delivers it on its next schedule -- must keep the bit.
             if (ok && deliver_to != nullptr) {
-                cur->sig_pending &= ~bit; // handler frame built into the live frame
+                sig_consume_pending(cur, sig); // handler frame built into the live frame
                 // CRITICAL (SMP logout-hang root cause): linux_deliver_signal_locked
                 // entered the handler by MSR'ing elr_el1/spsr_el1 live, but this is
                 // the IRQ frame and irq_entry RESTORES elr/spsr from frame[32]/[33]
@@ -2065,7 +2456,7 @@ void esper_preempt(uint64_t *frame) {
                 frame[kFrameElr] = live_elr;
                 frame[kFrameSpsr] = live_spsr;
             } else if (!ok && (cur->sig_handler[sig] == 0 || cur->sig_handler[sig] == 1)) {
-                cur->sig_pending &= ~bit; // genuine SIG_DFL/SIG_IGN
+                sig_consume_pending(cur, sig); // genuine SIG_DFL/SIG_IGN
             }
             // else: keep pending (re-queued for preempt, or transient build fail).
         }
@@ -2073,14 +2464,54 @@ void esper_preempt(uint64_t *frame) {
     }
 
     if (next < 0) {
-        // No other ready Esper -- preempt_and_pick left cur in state=running
-        // and did not write g_running. Keep running cur (the drain above may
-        // have rewritten frame to enter a handler).
+        // No other ready Esper. cgroups cpu.max/io.max HARD cap: if cur is over its
+        // budget this period, park it (exactly like a nanosleep -- save_ctx, set a
+        // wake deadline, park+pick, leave_user if alone) so the core IDLES rather
+        // than gifting an over-budget task the free cycles. This turns the
+        // contention-only throttle into a true ceiling against an idle core, reusing
+        // the same IRQ-tick park+leave_user that stops a CPU-loop on SIGSTOP.
+        // cgroup_hardcap_park_deadline returns 0 (no park) for any task outside a
+        // cpu.max/io.max cgroup, so the normal workload keeps the old "keep cur" path
+        // byte-identical.
+        Esper *cur2 = esper_at(static_cast<uint32_t>(idx));
+        if (cur2 != nullptr) {
+            uint64_t now_c = 0, freq_c = 0;
+            asm volatile("mrs %0, cntpct_el0" : "=r"(now_c));
+            asm volatile("mrs %0, cntfrq_el0" : "=r"(freq_c));
+            const uint64_t deadline = cgroup_hardcap_park_deadline(cur2, now_c, freq_c);
+            if (deadline != 0) {
+                save_ctx(cur2, frame);          // save the interrupted EL0 context as-is
+                cur2->wake_cntpct = deadline;   // wake_sleepers re-admits after the period resets
+                const int pnext = esper_park_and_pick(idx);
+                if (pnext < 0) {
+                    leave_user();               // nothing else runnable -> idle the core (WFI)
+                    __builtin_unreachable();
+                }
+                // A task readied in the park window won: switch to it. Same IRQ-path
+                // frame sync as the job-control-stop branch above (irq_entry erets
+                // from frame[kFrameElr/Spsr], not the live sysregs load_ctx msr'd).
+                load_ctx(esper_at(static_cast<uint32_t>(pnext)), frame);
+                uint64_t live_elr, live_spsr;
+                asm volatile("mrs %0, elr_el1" : "=r"(live_elr));
+                asm volatile("mrs %0, spsr_el1" : "=r"(live_spsr));
+                frame[kFrameElr] = live_elr;
+                frame[kFrameSpsr] = live_spsr;
+                return;
+            }
+        }
+        // Within budget (or not in a limited cgroup) -- preempt_and_pick left cur in
+        // state=running and did not write g_running. Keep running cur (the drain
+        // above may have rewritten frame to enter a handler).
         return;
     }
 
     Esper *n = esper_at(next);
     switch_ttbr0(n->ttbr0);
+    pr2_note_active_mm(n->mm); // [SkillOut] this CPU now executes n's address
+    // space -- without this note a preempt switch left g_cpu_active_mm stale at
+    // the OLD Esper's mm, so a reality_unref of that mm spun its release
+    // barrier against a core that had long moved on (until the safety valve).
+    // Mirrors load_ctx's switch_ttbr0 -> note -> set_active ordering.
     esper_set_active_esper(next); // [HWEXEC] hardware-execution truth
     deliver_pending_status(n);
     asm volatile("msr tpidr_el0, %0" ::"r"(n->tpidr)); // per-thread TLS base
@@ -2202,6 +2633,13 @@ void run_one_esper(int next) {
             return;
         }
         switch_ttbr0(e->ttbr0);
+        // [SkillOut] Hardware-truth note, mirroring load_ctx: without it a
+        // secondary core resuming an Esper via this path ran EL0 with
+        // g_cpu_active_mm[cpu]==nullptr, so a concurrent teardown's release
+        // barrier saw "no core on this mm" and freed the page tables under
+        // the executing core. Placed after the guards so an early corrupt-kill
+        // return never leaves a stale claim.
+        pr2_note_active_mm(e->mm);
         // [L1GUARD] Detect + self-heal the residual SMP wild-write that smashes a
         // process's L1[0] (its 0..1 GiB user window) from {invalid|table} into a
         // 1 GiB BLOCK. That block is the inherited kernel device/RAM mapping
@@ -2229,6 +2667,7 @@ void run_one_esper(int next) {
         resume_user_eret(e->regs, e->sp_el0, e->elr, e->spsr, e->tpidr);
     } else {
         e->started = true;
+        pr2_note_active_mm(e->mm); // [SkillOut] hardware-truth note (see above)
         fpsimd_restore(e->fpsimd); // zeroed for a fresh Esper: a clean FP slate
         enter_user(e->entry, e->stack_top, e->ttbr0);
     }
@@ -2465,6 +2904,16 @@ bool ipc_park_unless_ready(int idx, Esper::IpcWaitKind kind, int id,
                            uint64_t park_sig_mask) {
     Esper *e = esper_at(idx);
     if (e == nullptr) return false;
+    // A posted job-control stop parks us here (replaying the blocked syscall on
+    // resume) instead of sleeping through it -- a process blocked in read/recv
+    // still stops on SIGSTOP/SIGTSTP/Ctrl-Z. Checked before taking g_esper_lock
+    // (job_control_stop takes it itself).
+    if (e->job_pending_stop != 0) {
+        const int ssig = e->job_pending_stop;
+        e->job_pending_stop = 0;
+        job_control_stop(idx, ssig, frame, /*rewind_elr=*/true);
+        return true; // parked
+    }
     const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
     if (ready != nullptr && ready(id)) {
         anti_skill_unlock_irqrestore(g_esper_lock, flags);
@@ -2702,7 +3151,13 @@ void linux_futex(int idx, uint64_t *frame) {
         // concurrent CPU's pick can't grab us mid-flip. One critical section
         // on g_esper_lock covers all three.
         const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
-        const uint32_t cur = *reinterpret_cast<const uint32_t *>(uaddr);
+        // Read the futex word through the kernel's permanent high-half alias of
+        // its resolved physical page, NOT the raw user VA: a sibling thread
+        // sharing this address space could munmap uaddr between pr2_user_phys and
+        // here, and a bare EL1 load from an unmapped user VA is an unrecoverable
+        // kernel data abort. The alias is always mapped; a raced unmap at worst
+        // yields a stale value (benign -- futex permits spurious EAGAIN/wakeups).
+        const uint32_t cur = *reinterpret_cast<const uint32_t *>(teleport_high_alias(phys));
         if (cur != val) {
             anti_skill_unlock_irqrestore(g_esper_lock, flags);
             frame[0] = static_cast<uint64_t>(-11); // -EAGAIN
@@ -2739,7 +3194,9 @@ void linux_futex(int idx, uint64_t *frame) {
         // the mutex lock cmpxchg. Slower than real REQUEUE but functional.
         if (op == 4) {
             const uint32_t expect = static_cast<uint32_t>(frame[5]);
-            const uint32_t cur = *reinterpret_cast<const uint32_t *>(uaddr);
+            // Same as FUTEX_WAIT: read via the physical alias, never the raw user
+            // VA (a raced sibling munmap would fault the kernel unrecoverably).
+            const uint32_t cur = *reinterpret_cast<const uint32_t *>(teleport_high_alias(phys));
             if (cur != expect) {
                 frame[0] = static_cast<uint64_t>(-11); // -EAGAIN
                 return;
@@ -2757,6 +3214,30 @@ void linux_futex(int idx, uint64_t *frame) {
 }
 
 // Linux clone(flags, child_stack, parent_tid, tls, child_tid). Without
+// PID namespace assignment. CLONE_NEWPID (new_ns) puts the child in a fresh
+// pid-ns as its init (ns-local pid 1); otherwise it inherits the parent's pid-ns
+// with the next ns-local pid. Per-ns pid counters are file-static so both the
+// clone() and fork paths share them. (Full kill/wait4/proc translation across the
+// ns boundary is future work -- this gives ns-local getpid/getppid.)
+namespace { int g_next_pid_ns = 0; uint32_t g_ns_pid_next[64] = {}; }
+void assign_pid_ns(Esper *c, Esper *p, bool clone_newpid) {
+    // CLONE_NEWPID on clone(), or a prior unshare(CLONE_NEWPID) on the parent,
+    // makes this child the init of a fresh pid-ns. Consume the pending flag.
+    const bool new_ns = clone_newpid || (p != nullptr && p->pid_ns_pending);
+    if (p != nullptr) p->pid_ns_pending = false;
+    if (new_ns) {
+        c->pid_ns = ++g_next_pid_ns;
+        if (c->pid_ns < 64) g_ns_pid_next[c->pid_ns] = 1;
+        c->ns_pid = 1;
+    } else if (p != nullptr && p->pid_ns > 0 && p->pid_ns < 64) {
+        c->pid_ns = p->pid_ns;
+        c->ns_pid = ++g_ns_pid_next[p->pid_ns];
+    } else {
+        c->pid_ns = 0;
+        c->ns_pid = 0;
+    }
+}
+
 // CLONE_VM (0x100) it's a fork: the child gets an independent copy of the
 // address space. With CLONE_VM it's a thread sharing the address space (Wave
 // F4). Runs in the svc trap of the parent (frame = parent's context).
@@ -2770,6 +3251,20 @@ void linux_clone(int idx, uint64_t *frame) {
     const bool share_vm = (flags & 0x100) != 0; // CLONE_VM -> thread
     const bool is_vfork = (flags & 0x4000) != 0; // CLONE_VFORK -> parent suspends
 
+    // RLIMIT_NPROC: refuse if the child's uid already owns >= its soft limit of
+    // live processes (fork-bomb containment + multi-user fairness so one uid
+    // can't grab the whole Esper pool). Threads (CLONE_VM) count too, matching
+    // Linux. Default cur == the pool size, so this only bites when a program
+    // explicitly lowers `ulimit -u`.
+    if (esper_count_uid(p->uid) >= p->rlimits[6 /*RLIMIT_NPROC*/].cur) {
+        frame[0] = static_cast<uint64_t>(-11); // -EAGAIN
+        return;
+    }
+    // cgroup v2 pids.max: a member at its cap may not fork.
+    if (!cgroup_can_fork(p)) {
+        frame[0] = static_cast<uint64_t>(-11); // -EAGAIN
+        return;
+    }
     const int cslot = esper_create(p->name);
     if (cslot < 0) {
         frame[0] = static_cast<uint64_t>(-11); // -EAGAIN
@@ -2826,10 +3321,30 @@ void linux_clone(int idx, uint64_t *frame) {
     for (uint32_t i = 0; i < kCwdCap; ++i) c->exe_path[i] = p->exe_path[i]; // same image until execve
     c->uid = p->uid; c->euid = p->euid; c->suid = p->suid;
     c->gid = p->gid; c->egid = p->egid; c->sgid = p->sgid;
+    c->fsuid = p->fsuid; c->fsgid = p->fsgid; // inherit fs uid/gid (setfsuid)
+    c->cap_eff = p->cap_eff; c->cap_perm = p->cap_perm; c->cap_inh = p->cap_inh;
+    c->cap_bnd = p->cap_bnd; c->cap_amb = p->cap_amb; // inherit capabilities
+    c->uts_ns = p->uts_ns; // fork/clone share the parent UTS namespace
+    c->user_ns = p->user_ns; // ... and the parent user namespace
+    c->mount_ns = p->mount_ns; // ... and the parent mount namespace
+    c->cgroup_id = p->cgroup_id; // inherit the parent cgroup
+    c->ipc_ns = p->ipc_ns;       // ... and the parent IPC namespace (CLONE_NEWIPC)
+    c->net_ns = p->net_ns;       // ... and the parent network namespace (CLONE_NEWNET)
+    c->time_ns = p->time_ns;     // ... and the parent time namespace (CLONE_NEWTIME)
+    c->nice_val = p->nice_val;   // ... and the parent scheduling nice (setpriority)
+    c->vruntime = p->vruntime;   // ... and the parent's CFS vruntime (so the child can't monopolize from 0)
     for (uint32_t i = 0; i < 64; ++i) {
         c->sig_handler[i] = p->sig_handler[i];
         c->sig_restorer[i] = p->sig_restorer[i];
         c->sig_flags[i] = p->sig_flags[i];
+    }
+    // Alternate signal stack: fork inherits the parent's; a CLONE_VM thread gets
+    // it DISABLED (it shares the address space, so two threads can't share one
+    // alt stack -- Linux sigaltstack(2) semantics).
+    if (share_vm) {
+        c->ss_sp = 0; c->ss_size = 0; c->ss_flags = 2; // SS_DISABLE
+    } else {
+        c->ss_sp = p->ss_sp; c->ss_size = p->ss_size; c->ss_flags = p->ss_flags;
     }
     c->elf_phdr_va = p->elf_phdr_va;
     c->elf_phnum = p->elf_phnum;
@@ -2837,6 +3352,7 @@ void linux_clone(int idx, uint64_t *frame) {
     c->elf_base = p->elf_base;
     c->elf_entry = p->elf_entry;
     c->parent = idx;
+    assign_pid_ns(c, p, (flags & 0x20000000u /*CLONE_NEWPID*/) != 0);
 
     // The child inherits the parent's live EL0 context and returns 0 from
     // clone; a thread starts on the stack clone() supplied.
@@ -2946,6 +3462,83 @@ void linux_clone(int idx, uint64_t *frame) {
 // Linux wait4(pid, status, options, rusage): reap a child. Reuses the Esper
 // wait machinery; encodes the exit code into the Linux wait status format
 // ((code & 0xff) << 8 for a normal exit).
+// waitid(idtype, id, infop, options). The modern wait primitive (posix_spawn,
+// container runtimes, double-fork daemonizers). Reuses the wait4 reap + park
+// machinery but reports a siginfo_t and returns 0 (not the pid). Handles
+// WEXITED / WSTOPPED / WCONTINUED / WNOHANG / WNOWAIT.
+void linux_waitid(int idx, uint64_t *frame) {
+    Esper *p = esper_at(static_cast<uint32_t>(idx));
+    const uint64_t idtype = frame[0];   // P_ALL=0, P_PID=1, P_PGID=2
+    const uint64_t id = frame[1];
+    const uint64_t infop = frame[2];
+    const uint64_t options = frame[3];
+    const int64_t wantpid = (idtype == 1 /*P_PID*/) ? static_cast<int64_t>(id) : -1;
+    const bool wexited = (options & 4) != 0, wstopped = (options & 2) != 0;
+    const bool wcontinued = (options & 8) != 0, wnowait = (options & 0x01000000) != 0;
+
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    uint32_t fpid = 0; int fcode = 0, fstatus = 0; bool found = false;
+    for (uint32_t i = 0; i < kMaxEspers && !found; ++i) {
+        Esper *c = esper_at(i);
+        if (c == nullptr || c->parent != idx || c->state == EsperState::free) continue;
+        if (wantpid > 0 && c->pid != static_cast<uint32_t>(wantpid)) continue;
+        if (wexited && (c->state == EsperState::exited || c->state == EsperState::faulted)) {
+            fpid = c->pid;
+            if (c->term_signal) { fcode = 2 /*CLD_KILLED*/; fstatus = c->term_signal & 0x7f; }
+            else                { fcode = 1 /*CLD_EXITED*/; fstatus = static_cast<int>(c->exit_code & 0xff); }
+            if (!wnowait) c->state = EsperState::free; // reap
+            found = true;
+        } else if (wstopped && c->job_stopped && !c->job_stop_reported) {
+            fpid = c->pid; fcode = 5 /*CLD_STOPPED*/; fstatus = c->job_stop_sig;
+            if (!wnowait) c->job_stop_reported = true;
+            found = true;
+        } else if (wcontinued && c->job_continued) {
+            fpid = c->pid; fcode = 6 /*CLD_CONTINUED*/; fstatus = 18 /*SIGCONT*/;
+            if (!wnowait) c->job_continued = false;
+            found = true;
+        }
+    }
+    if (found) {
+        anti_skill_unlock_irqrestore(g_esper_lock, flags);
+        if (infop != 0) {
+            uint8_t si[128] = {};
+            *reinterpret_cast<int32_t *>(si + 0) = 17; // SIGCHLD
+            *reinterpret_cast<int32_t *>(si + 8) = fcode;
+            *reinterpret_cast<int32_t *>(si + 16) = static_cast<int32_t>(fpid);
+            *reinterpret_cast<int32_t *>(si + 24) = fstatus;
+            pr2_write_user(p, infop, si, sizeof(si));
+        }
+        frame[0] = 0;
+        return;
+    }
+    if (esper_child_count(idx) == 0) {
+        anti_skill_unlock_irqrestore(g_esper_lock, flags);
+        frame[0] = static_cast<uint64_t>(-10); // -ECHILD
+        return;
+    }
+    if (options & 1 /*WNOHANG*/) {
+        anti_skill_unlock_irqrestore(g_esper_lock, flags);
+        if (infop != 0) { uint8_t z[128] = {}; pr2_write_user(p, infop, z, sizeof(z)); } // si_pid=0
+        frame[0] = 0;
+        return;
+    }
+    // Block: park as a wait4 waiter, but deliver a siginfo + return 0 on wake.
+    save_ctx(p, frame);
+    p->wait_status_ptr = infop;
+    p->wait_status_is_siginfo = true;
+    p->wait_status_is_linux = false;
+    p->wait4_target_pid = static_cast<int32_t>(wantpid);
+    p->wait4_options = static_cast<uint32_t>(options);
+    p->ipc_wait_kind = Esper::IpcWaitKind::None;
+    p->wait_pipe_idx = -1;
+    p->wait_futex = false;
+    p->wake_cntpct = 0;
+    const int next = esper_park_and_pick_locked(idx);
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    if (next < 0) { leave_user(); __builtin_unreachable(); }
+    load_ctx(esper_at(static_cast<uint32_t>(next)), frame);
+}
+
 void linux_wait4(int idx, uint64_t *frame) {
     Esper *p = esper_at(static_cast<uint32_t>(idx));
     const uint64_t status_ptr = frame[1];
@@ -2981,6 +3574,41 @@ void linux_wait4(int idx, uint64_t *frame) {
         }
     }
 
+    // Job-control stop/continue reporting (pull side): with WUNTRACED report a
+    // child currently job-control-stopped (WIFSTOPPED, (stopsig<<8)|0x7f); with
+    // WCONTINUED report a child just SIGCONT'd (WIFCONTINUED, 0xffff). The child
+    // stays in its state -- a stopped child remains parked until SIGCONT. This is
+    // what lets the shell's wait see a Ctrl-Z'd job and `fg` resume it.
+    {
+        const bool wuntraced  = (options & 2) != 0;  // WUNTRACED / WSTOPPED
+        const bool wcontinued = (options & 8) != 0;  // WCONTINUED
+        if (wuntraced || wcontinued) {
+            const uint64_t jflags = anti_skill_lock_irqsave(g_esper_lock);
+            int jf = -1; uint32_t jpid = 0; int32_t jst = 0;
+            for (uint32_t i = 0; i < kMaxEspers; ++i) {
+                Esper *c = esper_at(i);
+                if (c == nullptr || c->parent != idx || c->state == EsperState::free) continue;
+                if (wantpid > 0 && c->pid != static_cast<uint32_t>(wantpid)) continue;
+                if (wuntraced && c->job_stopped && !c->job_stop_reported) {
+                    c->job_stop_reported = true;
+                    jpid = c->pid; jst = static_cast<int32_t>(((c->job_stop_sig & 0xff) << 8) | 0x7f);
+                    jf = static_cast<int>(i); break;
+                }
+                if (wcontinued && c->job_continued) {
+                    c->job_continued = false;
+                    jpid = c->pid; jst = static_cast<int32_t>(0xffff);
+                    jf = static_cast<int>(i); break;
+                }
+            }
+            anti_skill_unlock_irqrestore(g_esper_lock, jflags);
+            if (jf >= 0) {
+                if (status_ptr != 0) pr2_write_user(p, status_ptr, &jst, sizeof(jst));
+                frame[0] = jpid;
+                return;
+            }
+        }
+    }
+
     // Reap-or-park, all under ONE g_esper_lock critical section so a child's
     // concurrent exit (maybe_wake_parent_locked takes the same lock) cannot slip
     // into a gap between "scan finds no exited child" and "park". With one lock
@@ -2996,6 +3624,7 @@ void linux_wait4(int idx, uint64_t *frame) {
     // concurrent kill/exit on another CPU can't re-reap the same slot.
     uint32_t cpid = 0;
     int64_t code = 0;
+    int term_signal = 0;
     int reaped = -1;
     for (uint32_t i = 0; i < kMaxEspers; ++i) {
         Esper *cand = esper_at(i);
@@ -3005,6 +3634,7 @@ void linux_wait4(int idx, uint64_t *frame) {
              cand->state == EsperState::faulted)) {
             cpid = cand->pid;
             code = cand->exit_code;
+            term_signal = cand->term_signal;
             cand->state = EsperState::free;
             reaped = static_cast<int>(i);
             break;
@@ -3032,7 +3662,9 @@ void linux_wait4(int idx, uint64_t *frame) {
             // A raw write to a status pointer in a fork-shared CoW page would hit
             // the shared physical page without copying, smashing the child's view
             // (the SMP EL0 corruption: FAR=0x11 / kernel addr in the user PC).
-            const int32_t st = static_cast<int32_t>((code & 0xff) << 8);
+            const int32_t st = (term_signal != 0)
+                ? static_cast<int32_t>(term_signal & 0x7f)        // WIFSIGNALED
+                : static_cast<int32_t>((code & 0xff) << 8);       // normal exit
             pr2_write_user(p, status_ptr, &st, sizeof(st));
         }
         frame[0] = cpid;
@@ -3087,6 +3719,7 @@ void linux_wait4(int idx, uint64_t *frame) {
     p->wait_status_ptr = status_ptr;
     p->wait_status_is_linux = true; // encode as Linux wait status on delivery
     p->wait4_target_pid = static_cast<int32_t>(wantpid); // only the matching child wakes us
+    p->wait4_options = static_cast<uint32_t>(options); // WUNTRACED/WCONTINUED -> job_control_stop push
     // Park as a GENERIC wait4 waiter so a child's exit takes the REAP branch in
     // maybe_wake_parent (parent_is_in_wait4_locked). That predicate requires
     // ipc_wait_kind==None && wait_pipe_idx<0 && !wait_futex && wake_cntpct==0;
@@ -3224,11 +3857,80 @@ bool mental_out_check_stop(int idx, uint64_t *frame) {
     const int sig = me->ptrace_pending_stop;
     if (sig != 0) {
         me->ptrace_pending_stop = 0;
-        me->sig_pending &= ~(1ULL << (sig - 1)); // absorbed into the stop (CONT re-injects)
+        sig_consume_pending(me, sig); // absorbed into the stop (CONT re-injects)
     }
     anti_skill_unlock_irqrestore(g_esper_lock, flags);
     if (sig == 0) return false;
     mental_out_stop(idx, sig, 0, frame, /*rewind_elr=*/false);
+    return true;
+}
+
+// Park the running process `idx` in a POSIX job-control stop (a SIG_DFL stop
+// signal: SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU), notify the parent's wait4 (WUNTRACED
+// -> WIFSTOPPED) or SIGCHLD it, and switch to the next runnable Esper. The
+// process resumes (from right here) only when SIGCONT flips it back to ready.
+// Mirrors mental_out_stop but uses the JobStop wait-kind, which no generic wake
+// touches -- so a stopped process stays stopped until explicitly continued.
+// Set an Esper's JobStop wait fields and report the stop to its parent (WUNTRACED
+// wait4 -> WIFSTOPPED, else SIGCHLD). No context save / no switch: shared by
+// job_control_stop (which saves the running frame + switches away itself) and by
+// kill_one_locked (which stops an already-parked sleeper that reuses the context
+// its sleep saved). Caller holds g_esper_lock.
+void job_control_park_fields_locked(Esper *t, int sig) {
+    // [SkillOut] Dead guard: a cross-CPU SIGKILL can land between a stop being
+    // posted and this park (SIGSTOP+SIGKILL back to back). Parking the corpse
+    // set job_stopped on an exited slot, which wait4's WUNTRACED scan then
+    // reported as a live stopped child -- the parent waited forever on a
+    // process that was already dead. `ready` stays allowed: kill_one_locked's
+    // woke-sleeper stop path parks a target prep_interrupt_wait just readied.
+    if (t->state != EsperState::running && t->state != EsperState::ready) return;
+    t->job_stopped = true;
+    t->job_stop_sig = static_cast<uint8_t>(sig);
+    t->job_stop_reported = false;
+    t->ipc_wait_kind = Esper::IpcWaitKind::JobStop;
+    t->ipc_wait_id = -1;
+    t->wake_cntpct = 0;
+    t->state = EsperState::waiting;
+    Esper *p = (t->parent >= 0) ? esper_at(static_cast<uint32_t>(t->parent)) : nullptr;
+    if (p != nullptr && mental_out_tracer_in_wait4(*p) && (p->wait4_options & 2 /*WUNTRACED*/)) {
+        t->job_stop_reported = true;
+        p->regs[0] = t->pid;
+        p->pending_status = sig;
+        p->wait_status_is_stop = true;
+        p->has_pending_status = (p->wait_status_ptr != 0);
+        p->state = EsperState::ready;
+    } else if (p != nullptr) {
+        const uint64_t chld = p->sig_handler[17 /*SIGCHLD*/];
+        if (chld != 0 && chld != 1) linux_deliver_signal_locked(p, 17, nullptr);
+    }
+}
+
+void job_control_stop(int idx, int sig, uint64_t *frame, bool rewind_elr) {
+    Esper *t = esper_at(static_cast<uint32_t>(idx));
+    if (t == nullptr) return;
+    save_ctx(t, frame); // resume continues past the current point on SIGCONT
+    if (rewind_elr) t->elr -= 4; // replay the interrupted svc (restart the syscall)
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    job_control_park_fields_locked(t, sig);
+    const int next = esper_park_and_pick_locked(idx);
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    esper_kick_secondaries();
+    if (next < 0) { leave_user(); __builtin_unreachable(); }
+    load_ctx(esper_at(static_cast<uint32_t>(next)), frame);
+}
+
+// Syscall-return drain hook: if a SIG_DFL stop signal was posted by a sender
+// (job_pending_stop), park in a job-control stop. Returns true if it stopped
+// (caller must just return -- we switched away). Cheap no-op otherwise.
+bool job_control_check_stop(int idx, uint64_t *frame) {
+    Esper *me = esper_at(static_cast<uint32_t>(idx));
+    if (me == nullptr || me->job_pending_stop == 0) return false;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const int sig = me->job_pending_stop;
+    me->job_pending_stop = 0;
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    if (sig == 0) return false;
+    job_control_stop(idx, sig, frame, /*rewind_elr=*/false);
     return true;
 }
 
@@ -3307,6 +4009,15 @@ void linux_ptrace(int tracer_idx, uint64_t *frame) {
             }
         }
         if (t == nullptr) { frame[0] = static_cast<uint64_t>(-3); return; } // -ESRCH
+        // CAP_SYS_PTRACE(19): attaching to a process whose real uid differs from the
+        // tracer's real AND effective uid needs the capability. Same-uid attach is
+        // always allowed (a debugger tracing its own all-root processes is
+        // unaffected); cap_eff defaults ~0, so only a dropped-cap process is held to
+        // the same-uid rule -- a real security boundary against cross-uid snooping.
+        if (t->uid != tracer->uid && t->uid != tracer->euid &&
+            !(tracer->cap_eff & (1ull << 19))) {
+            frame[0] = static_cast<uint64_t>(-1); return; // -EPERM
+        }
         if (t->ptrace_tracer >= 0) { frame[0] = static_cast<uint64_t>(-1); return; } // -EPERM
         t->ptrace_tracer = tracer_idx;
         t->ptrace_in_syscall = false;
@@ -3464,6 +4175,112 @@ void linux_ptrace(int tracer_idx, uint64_t *frame) {
     }
 }
 
+// ---- [Fuse=KAZAKIRI] Unified syscall-entry signal gate ---------------------
+// (named for 风斩冰华, the fusion that reconciles two worlds: this is the ONE
+// place where the two interruption conventions -- svc REPLAY parks and
+// RETURN-style parks -- meet POSIX signal semantics.)
+//
+// A blocking syscall interrupted by a caught signal must, per POSIX: run the
+// handler, then either RESTART transparently (handler installed with
+// SA_RESTART, syscall restartable) or fail with -EINTR. Before this gate the
+// kernel had neither behaviour reliably: replay-style parks either had their
+// saved x0 (the fd!) clobbered to -EINTR by prep_interrupt (the replayed read
+// ran read(-4) = EBADF) or restarted unconditionally (a non-SA_RESTART
+// alarm+read timeout idiom hung forever), and pipe/ipc parks could sleep
+// straight through a pending signal.
+//
+// The gate runs at Linux syscall entry (fresh AND replayed -- a replay is just
+// a fresh entry with the same args) for the interruptible set only. It
+// delivers ONE pending unmasked signal on the live trap frame:
+//   - handler with SA_RESTART on a restartable nr: pre-point the sigframe's
+//     resume PC at the svc itself (live ELR - 4), so sigreturn replays the
+//     syscall with its arguments intact;
+//   - otherwise: pre-set x0 = -EINTR (resume PC stays after-svc), so sigreturn
+//     returns -EINTR;
+//   - SIG_DFL terminate: exit the process here; default-ignore: consume and
+//     let the syscall run.
+// Interrupting BEFORE the syscall body has attempted anything is conformant
+// for the blocking set ("interrupted before any data was transferred").
+// poll/select/nanosleep-family syscalls are never restarted, matching Linux.
+namespace {
+
+bool linux_syscall_interruptible(uint64_t nr) {
+    switch (nr) {
+    case 63: case 65:           // read, readv
+    case 64: case 66:           // write, writev (pipe/socket can block)
+    case 202: case 242:         // accept, accept4
+    case 203:                   // connect
+    case 206: case 211:         // sendto, sendmsg
+    case 207: case 212:         // recvfrom, recvmsg
+    case 72: case 73:           // pselect6, ppoll
+    case 22:                    // epoll_pwait
+    case 260: case 95:          // wait4, waitid
+    case 101: case 115:         // nanosleep, clock_nanosleep
+    case 98:                    // futex
+    case 137:                   // rt_sigtimedwait
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool linux_syscall_never_restarts(uint64_t nr) {
+    switch (nr) {                // Linux: poll/select/epoll + sleeps are never
+    case 72: case 73: case 22:   // transparently restarted, SA_RESTART or not
+    case 101: case 115: case 137:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Returns true if a handler frame was built (or the process died): the caller
+// must return so the pending eret runs the handler. False = nothing delivered
+// (or default-ignore consumed): run the syscall normally.
+bool linux_entry_signal_gate(int idx, Esper *me, uint64_t *frame) {
+    const uint64_t deliverable = me->sig_pending & ~me->sig_mask;
+    if (deliverable == 0) return false;
+    const int sig = __builtin_ctzll(deliverable) + 1;
+    const uint64_t h = me->sig_handler[sig];
+    if (h > 1) { // installed handler: EINTR vs transparent restart
+        constexpr uint64_t kSaRestart = 0x10000000ULL;
+        const uint64_t nr = frame[8];
+        const bool restart = !linux_syscall_never_restarts(nr) &&
+                             (me->sig_flags[sig] & kSaRestart) != 0;
+        if (restart) {
+            // Point the sigframe's resume PC at the svc: sigreturn replays the
+            // syscall with all argument registers intact (frame regs untouched).
+            uint64_t elr;
+            asm volatile("mrs %0, elr_el1" : "=r"(elr));
+            asm volatile("msr elr_el1, %0" ::"r"(elr - 4));
+            if (linux_deliver_signal(me, sig, frame)) {
+                sig_consume_pending(me, sig);
+                return true;
+            }
+            asm volatile("msr elr_el1, %0" ::"r"(elr)); // transient build fail: undo
+            return false; // run the syscall; the signal stays pending
+        }
+        const uint64_t saved_x0 = frame[0];
+        frame[0] = static_cast<uint64_t>(-4); // -EINTR (saved into the sigframe)
+        if (linux_deliver_signal(me, sig, frame)) {
+            sig_consume_pending(me, sig);
+            return true;
+        }
+        frame[0] = saved_x0; // transient build fail: restore the syscall arg
+        return false;
+    }
+    // No handler: default action (mirrors linux_nanosleep_park's inline block).
+    sig_consume_pending(me, sig);
+    if (sig_default_is_terminate(sig)) {
+        me->term_signal = sig;
+        linux_exit_running(idx, 128 + sig, frame);
+        return true; // never returns, but keep the shape
+    }
+    return false; // default-ignore (SIGCHLD/URG/WINCH/CONT): drop, run syscall
+}
+
+} // namespace
+
 extern "C" void el0_sync_dispatch(uint64_t esr, uint64_t *frame) {
     namespace district = imaginary_number_district;
 
@@ -3505,6 +4322,14 @@ extern "C" void el0_sync_dispatch(uint64_t esr, uint64_t *frame) {
                 // on resume). Placed ahead of the specials so clone/wait4/etc. are
                 // trapped too. No-op unless this Esper is a traced tracee.
                 if (mental_out_syscall_trap(idx, frame, /*entry=*/true)) return;
+                // [Fuse=KAZAKIRI] Deliver a pending unmasked signal at the
+                // entry of any interruptible (blocking-capable) syscall --
+                // fresh or replayed -- deciding EINTR vs transparent restart
+                // per SA_RESTART. See the gate's comment block above.
+                if (linux_syscall_interruptible(nr) &&
+                    linux_entry_signal_gate(idx, me, frame)) {
+                    return; // handler frame built (or process died): eret runs it
+                }
                 // Process-control syscalls need the scheduler internals
                 // (save/load ctx, pick_ready), so they're handled here rather
                 // than in linux_abi.cpp. Everything else goes to the table.
@@ -3518,6 +4343,10 @@ extern "C" void el0_sync_dispatch(uint64_t esr, uint64_t *frame) {
                 }
                 if (nr == 260 /*wait4*/) {
                     linux_wait4(idx, frame);
+                    return;
+                }
+                if (nr == 95 /*waitid*/) {
+                    linux_waitid(idx, frame);
                     return;
                 }
                 if (nr == 98 /*futex*/) {
@@ -3585,7 +4414,7 @@ extern "C" void el0_sync_dispatch(uint64_t esr, uint64_t *frame) {
                         }
                         const int next = esper_group_exit_and_pick(
                             idx, static_cast<const void *>(gmm),
-                            static_cast<int64_t>(frame[0]));
+                            static_cast<int64_t>(frame[0]), /*term_sig=*/0); // voluntary exit_group -> WIFEXITED
                         // Release the address space + ELF images of EVERY member
                         // still on this mm. The old guard (state==exited) leaked
                         // them: esper_group_exit_and_pick AUTO-REAPS a member whose
@@ -3619,6 +4448,10 @@ extern "C" void el0_sync_dispatch(uint64_t esr, uint64_t *frame) {
                 // absorbed into a pending ptrace signal-stop. Either switches away.
                 if (mental_out_syscall_trap(idx, frame, /*entry=*/false)) return;
                 if (mental_out_check_stop(idx, frame)) return;
+                // Job-control stop: a SIG_DFL SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU posted
+                // by a sender parks us here (resumed only by SIGCONT). No-op unless
+                // a stop is pending.
+                if (job_control_check_stop(idx, frame)) return;
                 return;
             }
         }
@@ -3716,6 +4549,16 @@ extern "C" void el0_sync_dispatch(uint64_t esr, uint64_t *frame) {
             // toggle these unless we honour suid bits later.
             c->uid = p->uid; c->euid = p->euid; c->suid = p->suid;
             c->gid = p->gid; c->egid = p->egid; c->sgid = p->sgid;
+    c->uts_ns = p->uts_ns; // fork/clone share the parent UTS namespace
+    c->user_ns = p->user_ns; // ... and the parent user namespace
+    c->mount_ns = p->mount_ns; // ... and the parent mount namespace
+    c->cgroup_id = p->cgroup_id; // inherit the parent cgroup
+    c->ipc_ns = p->ipc_ns;       // ... and the parent IPC namespace (CLONE_NEWIPC)
+    c->net_ns = p->net_ns;       // ... and the parent network namespace (CLONE_NEWNET)
+    c->time_ns = p->time_ns;     // ... and the parent time namespace (CLONE_NEWTIME)
+    c->nice_val = p->nice_val;   // ... and the parent scheduling nice (setpriority)
+    c->vruntime = p->vruntime;   // ... and the parent's CFS vruntime (so the child can't monopolize from 0)
+    assign_pid_ns(c, p, false); // inherit the parent's pid-ns (this path has no flags)
             for (uint32_t i = 0; i < kMaxFds; ++i) {
                 c->fds[i] = p->fds[i]; // child inherits open fds
                 if (c->fds[i].kind == FdKind::pipe_read) {
@@ -3882,7 +4725,7 @@ extern "C" void el0_sync_dispatch(uint64_t esr, uint64_t *frame) {
                 return;
             }
             int fd = -1;
-            for (uint32_t i = 3; i < kMaxFds; ++i) {
+            for (uint32_t i = 0; i < kMaxFds; ++i) {
                 if (e->fds[i].kind == FdKind::closed) {
                     fd = static_cast<int>(i);
                     break;
@@ -3927,7 +4770,7 @@ extern "C" void el0_sync_dispatch(uint64_t esr, uint64_t *frame) {
                 return;
             }
             int rfd = -1, wfd = -1;
-            for (uint32_t i = 3; i < kMaxFds; ++i) {
+            for (uint32_t i = 0; i < kMaxFds; ++i) {
                 if (e->fds[i].kind == FdKind::closed) {
                     if (rfd < 0) {
                         rfd = static_cast<int>(i);
@@ -4100,6 +4943,64 @@ extern "C" void el0_sync_dispatch(uint64_t esr, uint64_t *frame) {
         }
     }
 
+    // cgroup v2 memory.max OOM-kill: pr2_handle_fault denied a page because the
+    // faulting process's cgroup is at its memory limit. Kill the whole group
+    // cleanly with SIGKILL (uncatchable, WIFSIGNALED in the parent) and a one-line
+    // message -- NOT the noisy [EL0 FAULT] page-table dump below, and ahead of the
+    // SIGSEGV-handler path so a registered handler can't catch an OOM kill.
+    if (idx >= 0 && (ec == kEcDataAbortLowerEl || ec == kEcInstrAbortLowerEl)) {
+        Esper *oom = esper_at(static_cast<uint32_t>(idx));
+        if (oom != nullptr && oom->abi == Abi::Linux && cgroup_at_limit(oom)) {
+            district::write("[cgroup] pid "); district::dec(oom->pid);
+            district::writeln(" killed: memory.max exceeded");
+            oom->term_signal = 9; // SIGKILL -> WIFSIGNALED in the waiter
+            PersonalReality *om = oom->mm;
+            int nx;
+            if (om != nullptr) {
+                nx = esper_group_exit_and_pick(idx, static_cast<const void *>(om), 128 + 9, /*term_sig=*/9); // OOM SIGKILL
+                for (uint32_t i = 0; i < kMaxEspers; ++i) {
+                    Esper *o = esper_at(i);
+                    // Gate on mm alone, NOT state==exited: esper_group_exit_and_pick
+                    // AUTO-REAPS a member whose parent is in wait4 (state -> free, not
+                    // exited), so a state==exited guard skips it and leaks its reality
+                    // slot + ELF image (same fix as the exit_group path). Releases are
+                    // idempotent (reality_unref no-ops once o->mm is cleared).
+                    if (o != nullptr && o->mm == om) {
+                        release_esper_pipes(o); release_linux_image(o);
+                    }
+                }
+            } else {
+                release_esper_pipes(oom); release_linux_image(oom);
+                nx = esper_fault_and_pick(idx);
+            }
+            if (nx < 0) leave_user();
+            load_ctx(esper_at(static_cast<uint32_t>(nx)), frame);
+            return;
+        }
+    }
+
+    // Deliver SIGSEGV/SIGBUS to a user handler instead of terminating, when the
+    // faulting Linux process registered one. This is what makes sigaltstack(2)
+    // usable (a SA_ONSTACK SIGSEGV handler runs on the alt stack after a stack
+    // overflow) and matches Linux: a synchronous fault is reported to the task.
+    // Guard against an infinite fault->handler->fault loop with Linux's force_sig
+    // rule -- if the signal is already blocked (the handler itself re-faulted,
+    // since delivery masks the signal during the handler), fall through to
+    // terminate the whole group instead.
+    if (idx >= 0 && (ec == kEcDataAbortLowerEl || ec == kEcInstrAbortLowerEl)) {
+        Esper *cur = esper_at(static_cast<uint32_t>(idx));
+        if (cur != nullptr && cur->abi == Abi::Linux) {
+            // Alignment fault (DFSC 0b100001) -> SIGBUS(7); else SIGSEGV(11).
+            const int fsig = ((esr & 0x3f) == 0x21) ? 7 : 11;
+            const uint64_t fbit = 1ULL << (fsig - 1);
+            if (cur->sig_handler[fsig] > 1 && !(cur->sig_mask & fbit)) {
+                if (linux_deliver_signal(cur, fsig, frame)) {
+                    return; // handler entered; eret runs it (alt stack if SA_ONSTACK)
+                }
+            }
+        }
+    }
+
     district::write("\n[EL0 FAULT] ESR ");
     district::hex(esr);
     district::write(" ELR ");
@@ -4148,6 +5049,13 @@ extern "C" void el0_sync_dispatch(uint64_t esr, uint64_t *frame) {
             }
         }
     }
+    // Core dump (/tmp/core) before teardown so a post-mortem debugger can inspect
+    // the crash. SIGBUS(7) for an alignment fault, else SIGSEGV(11).
+    if (idx >= 0) {
+        Esper *cd = esper_at(static_cast<uint32_t>(idx));
+        if (cd != nullptr && cd->abi == Abi::Linux)
+            write_core_dump(cd, frame, ((esr & 0x3f) == 0x21) ? 7 : 11);
+    }
     district::writeln("\n  Esper terminated; kernel survives.");
     Esper *bad2 = (idx >= 0) ? esper_at(static_cast<uint32_t>(idx)) : nullptr;
     PersonalReality *gmm = (bad2 != nullptr) ? bad2->mm : nullptr;
@@ -4160,11 +5068,20 @@ extern "C" void el0_sync_dispatch(uint64_t esr, uint64_t *frame) {
         // VM thread faulting on shutdown left the main thread blocked in join --
         // or, once woken, resumed into the freed address space (vma_count=0). Now
         // the whole JVM process exits and the shell gets its prompt back.
+        // SIGBUS(7) for an alignment fault, else SIGSEGV(11) -- same as the core
+        // dump. Pass it as term_sig so the parent's wait4 reports WIFSIGNALED(sig)
+        // (Linux semantics), not WIFEXITED(128+sig).
+        const int fsig = ((esr & 0x3f) == 0x21) ? 7 : 11;
         const int next = esper_group_exit_and_pick(idx, static_cast<const void *>(gmm),
-                                                   128 + 11 /*SIGSEGV*/);
+                                                   128 + fsig, /*term_sig=*/fsig);
         for (uint32_t i = 0; i < kMaxEspers; ++i) {
             Esper *o = esper_at(i);
-            if (o != nullptr && o->mm == gmm && o->state == EsperState::exited) {
+            // Gate on mm alone, NOT state==exited: a member auto-reaped by
+            // esper_group_exit_and_pick (its parent parked in wait4) goes to free,
+            // not exited, so a state==exited guard leaks its reality slot + ELF image
+            // on every such crash (same fix as the exit_group path). Releases are
+            // idempotent (reality_unref no-ops once o->mm is cleared).
+            if (o != nullptr && o->mm == gmm) {
                 release_esper_pipes(o);
                 release_linux_image(o); // reality_unref (clears o->mm) + image_unref
             }

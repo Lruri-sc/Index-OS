@@ -26,8 +26,11 @@ void draw_index_glyph(const ArtificialHeavenCanvas &canvas) {
 
     auto *pixels = reinterpret_cast<volatile uint32_t *>(canvas.base);
     const uint32_t max_y = canvas.height < 240 ? canvas.height : 240;
-    const uint32_t max_x = canvas.width < 640 ? canvas.width : 640;
+    uint32_t max_x = canvas.width < 640 ? canvas.width : 640;
     const uint32_t words_per_row = canvas.stride / 4;
+    // Never write past a row: if the stride is narrower than width*4 (words_per_row
+    // < width), an x up to `width` would spill into the next row / off the buffer.
+    if (max_x > words_per_row) max_x = words_per_row;
     const uint32_t ink = rgb(235, 243, 236);
     const uint32_t veil = rgb(46, 96, 123);
     const uint32_t accent = rgb(78, 178, 145);

@@ -1,6 +1,7 @@
 #include "drivers/random_vector.hpp"
 
 #include "drivers/underground.hpp"
+#include "index/anti_skill.hpp"
 #include "index/imaginary_number_district.hpp"
 #include "index/last_order.hpp"
 #include "index/mmio.hpp"
@@ -79,6 +80,11 @@ RandomVector g_rv;
 uint64_t g_notify = 0;
 uint32_t g_next_slot = 0;
 uint16_t g_used_last = 0;
+// Serialises the single shared virtio-rng queue. getrandom() can run on several
+// cores at once; without this they race the descriptor slot / avail.idx / used
+// cursor / shared bufs -> two requests collide on one slot, tear avail.idx, or
+// cross-consume each other's used entry (corrupted / reused entropy).
+index::AntiSkill g_rv_lock;
 
 uint64_t phys(const volatile void *p) {
     return reinterpret_cast<uint64_t>(p) & ~index::kHighHalfBase;
@@ -107,6 +113,10 @@ uint64_t setup_queue(uint64_t common, uint64_t notify_base, uint32_t notify_mult
 uint32_t request_chunk(uint8_t *out, uint32_t len) {
     if (!g_rv.present || len == 0) return 0;
     if (len > kChunkBytes) len = kChunkBytes;
+    // One core drives the queue at a time (slot alloc + avail publish + notify +
+    // used consume are one indivisible round-trip). virtio-rng answers in a few
+    // spins, so the hold is short.
+    const uint64_t rvflags = index::anti_skill_lock_irqsave(g_rv_lock);
     const uint32_t slot = g_next_slot % kRing;
     g_next_slot = g_next_slot + 1;
     g_q.desc[slot].addr = phys(g_bufs[slot]);
@@ -127,9 +137,17 @@ uint32_t request_chunk(uint8_t *out, uint32_t len) {
             uint32_t got = e.len;
             if (got > len) got = len;
             for (uint32_t i = 0; i < got; ++i) out[i] = g_bufs[slot][i];
+            index::anti_skill_unlock_irqrestore(g_rv_lock, rvflags);
             return got;
         }
     }
+    // Timed out with the request still outstanding. Resync our used cursor to the
+    // device's current head so a LATE completion of THIS descriptor can't later be
+    // mistaken for the NEXT request's completion -- that would consume the wrong
+    // ring slot and hand back another buffer's stale bytes (used-ring desync). We
+    // forfeit this chunk; getrandom() PRNG-fills the unfilled tail.
+    g_used_last = g_q.used.idx;
+    index::anti_skill_unlock_irqrestore(g_rv_lock, rvflags);
     return 0; // device didn't answer
 }
 
@@ -137,6 +155,7 @@ uint32_t request_chunk(uint8_t *out, uint32_t len) {
 
 RandomVector random_vector_probe() {
     g_rv = RandomVector{};
+    index::anti_skill_init(g_rv_lock);
     zero(&g_q, sizeof(g_q));
     PciAddr a = underground_find(kVirtioVendor, kVirtioRngLegacyId, kVirtioRngModernId);
     if (!a.valid) return g_rv;

@@ -261,8 +261,11 @@ ArtificialHeaven construct_artificial_heaven(uint64_t dtb_addr) {
     const auto *strings = base + be32(&hdr->off_dt_strings);
     const auto *struct_end = struct_p + be32(&hdr->size_dt_struct);
     const auto *reserve_p = base + be32(&hdr->off_mem_rsvmap);
+    // The reservation block precedes the struct block in a valid FDT; bound the
+    // walk by it so a DTB missing the (0,0) terminator can't read off the end.
+    const auto *reserve_end = struct_p;
 
-    while (true) {
+    while (reserve_p + 16 <= reserve_end) {
         const uint64_t address = be64(reserve_p);
         const uint64_t size = be64(reserve_p + 8);
         reserve_p += 16;
@@ -322,6 +325,14 @@ ArtificialHeaven construct_artificial_heaven(uint64_t dtb_addr) {
             const uint32_t len = be32(struct_p);
             const uint32_t nameoff = be32(struct_p + 4);
             struct_p += 8;
+            // Guard a malformed DTB: the payload must fit in the struct block
+            // (downstream parsers read prop.data[0..len)) and nameoff must index
+            // inside the strings block (prop.name is strcmp'd). Either failing
+            // means the tree is corrupt -- stop walking rather than read OOB.
+            if (len > static_cast<uint32_t>(struct_end - struct_p) ||
+                nameoff >= be32(&hdr->size_dt_strings)) {
+                break;
+            }
 
             Property prop;
             prop.name = reinterpret_cast<const char *>(strings + nameoff);

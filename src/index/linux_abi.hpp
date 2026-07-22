@@ -46,4 +46,13 @@ bool linux_deliver_signal(Esper *e, int sig, uint64_t *frame);
 // the signal, and tear down the Esper if it's an uncaught fatal signal).
 bool linux_deliver_signal_locked(Esper *e, int sig, uint64_t *frame);
 
+// True if signal `sig`'s default action (SIG_DFL) terminates the process (vs the
+// default-IGNORE / default-STOP sets). Used where a pending SIG_DFL signal must
+// be acted on (rt_sigprocmask unblock, nanosleep park).
+bool sig_default_is_terminate(int sig);
+
+// Release an AF_NETLINK socket's slot (FdKind::netlink). Called from the fd-close
+// backend so the fixed g_netlink[] pool isn't leaked when a netlink fd is closed.
+void netlink_free(int slot);
+
 } // namespace index

@@ -1,5 +1,6 @@
 #include "index/antenna.hpp"
 
+#include "arch/aarch64/cpu.hpp" // arch::this_cpu_id (CPU0-gate the RX drain)
 #include "drivers/misaka_mail.hpp"
 #include "index/dns.hpp" // dns_resolve (kernel DNS proxy for userspace getaddrinfo)
 #include "index/esper.hpp"
@@ -26,26 +27,56 @@ uint8_t g_rx_bufs[kMaxAntennas][kAntennaRxBytes];
 static inline uint8_t *rxbuf(Antenna &a) { return g_rx_bufs[&a - g_ants]; }
 uint16_t g_ephemeral = 49152;
 
+// ---- veth pairs (cross-namespace point-to-point links) --------------------
+// A veth pair is two endpoints, each with an IP and a net_ns membership; a packet
+// sent to one endpoint's IP is delivered into that endpoint's net_ns -- but ONLY
+// from its peer's net_ns (point-to-point), so the two paired namespaces reach each
+// other and nobody else. Reuses the deliver_ns delivery the net_ns loopback work
+// added; the IP is just the routing key. Endpoints are created in pairs (each
+// entry's `peer` indexes the other). This is the forwarding CORE; the control
+// plane (an Index prctl now, netlink `ip link add type veth` later) just fills the
+// table. Anything not addressed to a veth IP is untouched -> apt/SSH unaffected.
+struct VethEndpoint {
+    bool used = false;
+    bool up = false;
+    uint8_t ip[4] = {};
+    int net_ns = 0;
+    int peer = -1; // index into g_veth of the paired endpoint
+};
+VethEndpoint g_veth[16];
+
+bool ip_eq4(const uint8_t a[4], const uint8_t b[4]) {
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
 bool valid(int idx) {
     return idx >= 0 && static_cast<uint32_t>(idx) < kMaxAntennas &&
            g_ants[idx].proto != AntennaProto::Free;
 }
 
-bool port_taken(uint16_t port) {
+// A port is "taken" only within the SAME network namespace, so two different
+// netns can each bind the same port (each has its own port space). net_ns 0 (the
+// host / everything without CLONE_NEWNET) checks only net_ns-0 sockets -- i.e.
+// unchanged for the normal workload, since all its sockets are net_ns 0.
+// Protocol-aware: TCP and UDP have SEPARATE port spaces (a TCP :80 and a UDP :80
+// don't conflict). The old check hard-coded Udp, so a TCP bind/ephemeral never saw
+// existing TCP ports -> two TCP sockets could grab the same port and an ephemeral
+// could be handed out atop a live TCP port. Compare against the caller's proto.
+bool port_taken(uint16_t port, AntennaProto proto, int net_ns = 0) {
     for (auto &a : g_ants) {
-        if (a.proto == AntennaProto::Udp && a.local_port == port) {
+        if (a.proto == proto && a.local_port == port && a.net_ns == net_ns) {
             return true;
         }
     }
     return false;
 }
 
-uint16_t next_ephemeral() {
+uint16_t next_ephemeral(AntennaProto proto, int net_ns = 0) {
     for (uint32_t tries = 0; tries < 65536; ++tries) {
         uint16_t p = g_ephemeral++;
         if (g_ephemeral == 0) g_ephemeral = 49152;
         if (p == 0) continue;
-        if (!port_taken(p)) return p;
+        if (!port_taken(p, proto, net_ns)) return p;
     }
     return 0;
 }
@@ -111,10 +142,75 @@ void antenna_inc_ref(int idx) {
     if (valid(idx)) __atomic_add_fetch(&g_ants[idx].refs, 1, __ATOMIC_ACQ_REL);
 }
 
+// Tag a socket with its creator's network namespace (CLONE_NEWNET). External
+// (SLIRP) traffic is net_ns 0; a net_ns != 0 socket is network-isolated.
+void antenna_set_net_ns(int idx, int ns) {
+    if (valid(idx)) g_ants[idx].net_ns = ns;
+}
+
+// Create a veth pair: one endpoint in net_ns 0 with host_ip, the other in
+// `child_ns` with child_ip (typically the caller's fresh CLONE_NEWNET ns). Both
+// come up immediately. Returns true, or false if the table is full / an IP
+// collides. This is the veth control primitive; a netlink RTM_NEWLINK front-end
+// can call it later. (host<->child are symmetric peers; naming is by convention.)
+bool antenna_veth_connect(const uint8_t host_ip[4], int child_ns, const uint8_t child_ip[4]) {
+    // Full IP-collision scan FIRST, over all 16 slots (no early break): the old
+    // loop combined the collision check with finding two free slots and broke as
+    // soon as it had them, so a used endpoint holding host_ip/child_ip at a HIGHER
+    // index than the second free slot was never checked -> a duplicate IP slipped
+    // in (misrouted veth traffic).
+    for (uint32_t i = 0; i < 16; ++i) {
+        if (g_veth[i].used &&
+            (ip_eq4(g_veth[i].ip, host_ip) || ip_eq4(g_veth[i].ip, child_ip)))
+            return false; // IP in use
+    }
+    int a = -1, b = -1;
+    for (uint32_t i = 0; i < 16; ++i) {
+        if (!g_veth[i].used) { if (a < 0) a = static_cast<int>(i); else { b = static_cast<int>(i); break; } }
+    }
+    if (a < 0 || b < 0) return false; // need two free slots
+    g_veth[a] = VethEndpoint{}; g_veth[b] = VethEndpoint{};
+    g_veth[a].used = true; g_veth[a].up = true; g_veth[a].net_ns = 0;        g_veth[a].peer = b;
+    g_veth[b].used = true; g_veth[b].up = true; g_veth[b].net_ns = child_ns; g_veth[b].peer = a;
+    for (int k = 0; k < 4; ++k) { g_veth[a].ip[k] = host_ip[k]; g_veth[b].ip[k] = child_ip[k]; }
+    return true;
+}
+
+// Route a datagram addressed to `dst_ip` from a socket in `sender_ns`. If dst_ip is
+// an up veth endpoint AND sender_ns is its peer's ns (point-to-point), return the
+// endpoint's net_ns to deliver into and hand back the peer's IP as the source; else
+// -1 (not a veth route -> caller falls back to loopback/SLIRP). Anything not a veth
+// IP returns -1 immediately, so non-veth traffic is byte-identical.
+int antenna_veth_route(const uint8_t dst_ip[4], int sender_ns, uint8_t out_src_ip[4]) {
+    for (uint32_t i = 0; i < 16; ++i) {
+        if (!g_veth[i].used || !g_veth[i].up || !ip_eq4(g_veth[i].ip, dst_ip)) continue;
+        const int p = g_veth[i].peer;
+        if (p < 0 || p >= 16 || !g_veth[p].used) return -1;
+        if (g_veth[p].net_ns != sender_ns) return -1; // only the peer's ns may reach it
+        for (int k = 0; k < 4; ++k) out_src_ip[k] = g_veth[p].ip[k];
+        return g_veth[i].net_ns;
+    }
+    return -1;
+}
+
+// Tear down the veth pair that owns `ip` (either endpoint), freeing both slots.
+// Used by RTM_DELLINK so `ip link del` reclaims the table. No-op if not found.
+bool antenna_veth_disconnect(const uint8_t ip[4]) {
+    for (uint32_t i = 0; i < 16; ++i) {
+        if (!g_veth[i].used || !ip_eq4(g_veth[i].ip, ip)) continue;
+        const int p = g_veth[i].peer;
+        if (p >= 0 && p < 16) g_veth[p] = VethEndpoint{};
+        g_veth[i] = VethEndpoint{};
+        return true;
+    }
+    return false;
+}
+
 bool antenna_bind(int idx, uint16_t port) {
     if (!valid(idx)) return false;
-    if (port != 0 && port_taken(port)) return false;
-    if (port == 0) port = next_ephemeral();
+    const int ns = g_ants[idx].net_ns;
+    if (port != 0 && port_taken(port, g_ants[idx].proto, ns)) return false; // conflict only within the same netns
+    if (port == 0) port = next_ephemeral(g_ants[idx].proto, ns);
     if (port == 0) return false;
     g_ants[idx].local_port = port;
     return true;
@@ -122,6 +218,14 @@ bool antenna_bind(int idx, uint16_t port) {
 
 bool antenna_connect(int idx, const uint8_t ip[4], uint16_t port) {
     if (!valid(idx)) return false;
+    // Network namespace: a net_ns != 0 socket has no external route (a fresh netns
+    // with no veth has no connectivity -- correct container behaviour). Loopback
+    // (127.x) still works: each netns has its own isolated lo, so a client and
+    // server inside the same fresh namespace can talk over 127.0.0.1.
+    const bool is_loop = (ip != nullptr && ip[0] == 127);
+    uint8_t vtmp[4];
+    const bool is_veth = (ip != nullptr && antenna_veth_route(ip, g_ants[idx].net_ns, vtmp) >= 0);
+    if (g_ants[idx].net_ns != 0 && !is_loop && !is_veth) return false;
     // TCP: do the three-way handshake. The TCP code is defined further down
     // (it touches LastOrder + retransmit timers), so just forward.
     if (g_ants[idx].proto == AntennaProto::Tcp) {
@@ -132,7 +236,7 @@ bool antenna_connect(int idx, const uint8_t ip[4], uint16_t port) {
     g_ants[idx].remote_port = port;
     g_ants[idx].has_remote = true;
     if (g_ants[idx].local_port == 0) {
-        g_ants[idx].local_port = next_ephemeral();
+        g_ants[idx].local_port = next_ephemeral(g_ants[idx].proto, g_ants[idx].net_ns);
     }
     return true;
 }
@@ -208,14 +312,30 @@ int64_t antenna_sendto(int idx, const uint8_t *dst_ip, uint16_t dst_port,
     const uint16_t port = dst_port != 0 ? dst_port : a.remote_port;
     if (!a.has_remote && dst_ip == nullptr) return -89; // -EDESTADDRREQ
     if (port == 0) return -22; // -EINVAL
+    // veth: if dst is the peer endpoint of a veth pair this ns is wired to, deliver
+    // straight into the peer's net_ns (cross-namespace point-to-point). Checked
+    // before the net_ns route gate so a container (net_ns != 0) can reach its veth
+    // peer even though it has no SLIRP route. Non-veth IPs return -1 -> unchanged.
+    if (ip != nullptr) {
+        uint8_t vsrc[4];
+        const int vns = antenna_veth_route(ip, a.net_ns, vsrc);
+        if (vns >= 0) {
+            if (a.local_port == 0) { a.local_port = next_ephemeral(a.proto, a.net_ns); if (a.local_port == 0) return -98; }
+            antenna_deliver_udp(vsrc, a.local_port, port, buf, len, vns);
+            return static_cast<int64_t>(len);
+        }
+    }
+    // net_ns != 0 has no external route; loopback (127.x) still works (own lo).
+    if (a.net_ns != 0 && !(ip != nullptr && ip[0] == 127)) return -101; // -ENETUNREACH
     if (a.local_port == 0) {
-        a.local_port = next_ephemeral(); // implicit bind
+        a.local_port = next_ephemeral(a.proto, a.net_ns); // implicit bind
         if (a.local_port == 0) return -98; // -EADDRINUSE
     }
     // Intercept DNS: resolve in-kernel and deliver the reply to our own ring.
-    // Skip when we're inside dns_resolve's own send (else infinite recursion).
-    if (port == 53 && !g_dns_resolving && dns_proxy_try(a, buf, len)) return static_cast<int64_t>(len);
-    if (!drivers::misaka_mail_send_udp(ip, a.local_port, port, buf, len)) {
+    // Skip when we're inside dns_resolve's own send (else infinite recursion),
+    // and only in the global ns (the resolver reaches the external network).
+    if (port == 53 && a.net_ns == 0 && !g_dns_resolving && dns_proxy_try(a, buf, len)) return static_cast<int64_t>(len);
+    if (!drivers::misaka_mail_send_udp(ip, a.local_port, port, buf, len, a.net_ns)) {
         return -101; // -ENETUNREACH
     }
     return len;
@@ -230,9 +350,21 @@ int64_t antenna_recvfrom(int idx, uint8_t *buf, uint32_t cap, uint8_t *src_ip,
     // the budget runs out. handle_inbound() calls antenna_deliver_udp which
     // pushes into a.rx_buf.
     if (rx_avail_load(a) == 0) {
-        // First do a NON-blocking drain so an already-arrived datagram is picked
-        // up even on a non-blocking socket.
-        drivers::misaka_mail_drain();
+        // Only CPU0 may touch the lock-free virtio RX consumer: misaka_mail_drain
+        // AND misaka_mail_pump (via net_rx_poll) both advance g_rx_last + re-arm
+        // used_event on the SINGLE RX used-ring that network_tick owns and drives at
+        // 100 Hz -- and network_tick is CPU0-gated. Draining/pumping here on another
+        // core races CPU0's tick over the used-ring index -> torn/skipped entries ->
+        // RX ring corruption (which also wrecks a concurrent TCP flow on the shared
+        // NIC). This mirrors the TCP read path (linux_abi.cpp fd_read_dispatch), and
+        // covers EVERY caller of antenna_recvfrom at once (recvfrom / recvmsg /
+        // connected-UDP read + the kernel-synchronous dns/necessarius/dns_proxy).
+        // Off CPU0 we do NOT drive the consumer -- CPU0's network_tick delivers into
+        // our ring (rx_put's RELEASE add pairs with our ACQUIRE rx_avail_load); we
+        // just wait for rx_avail to appear (the DNS proxy also delivers synchronously
+        // at sendto time, so a proxied reply is usually already in the ring).
+        const bool cpu0 = (arch::this_cpu_id() == 0);
+        if (cpu0) drivers::misaka_mail_drain(); // NON-blocking pick of an arrived dgram
         if (rx_avail_load(a) == 0) {
             // ★ Honour O_NONBLOCK / MSG_DONTWAIT: return -EAGAIN immediately
             // instead of pumping for ~10 s. musl's getaddrinfo (res_msend) drains
@@ -242,10 +374,26 @@ int64_t antenna_recvfrom(int idx, uint8_t *buf, uint32_t cap, uint8_t *src_ip,
             // apt could only reach a raw-IP repo. With this, name resolution works
             // and apt can hit real internet mirrors.
             if (nonblock) return -11; // -EAGAIN
-            drivers::misaka_mail_pump(timeout_ticks);
+            if (cpu0) {
+                drivers::misaka_mail_pump(timeout_ticks);
+            } else {
+                // Off CPU0: never drive the RX consumer. Wait (bounded) for CPU0's
+                // 100 Hz network_tick to drain the NIC and deliver into our ring.
+                const uint64_t deadline = last_order_ticks() + timeout_ticks;
+                while (rx_avail_load(a) == 0 && last_order_ticks() < deadline) {
+                    asm volatile("yield");
+                }
+            }
         }
     }
-    if (rx_avail_load(a) == 0) return nonblock ? -11 : 0; // timed out / would block
+    // Hardening: a datagram is an 8-byte header + plen payload, enqueued
+    // atomically (space-checked) by datagram_deliver, so a present datagram
+    // always has rx_avail >= 8 + plen. NEVER rx_get() more than is actually in
+    // the ring: each rx_get does rx_avail_sub, and over-reading an incomplete
+    // ring (a partial/corrupt enqueue or a producer/consumer desync) would
+    // underflow rx_avail (unsigned wrap to ~4e9) -> the socket reports readable
+    // forever on stale bytes and never recovers. Require a full header first.
+    if (rx_avail_load(a) < 8) return nonblock ? -11 : 0; // no complete header yet
 
     // Decode a datagram header: src_ip(4) src_port(2) len(2).
     uint8_t hdr[8];
@@ -255,12 +403,29 @@ int64_t antenna_recvfrom(int idx, uint8_t *buf, uint32_t cap, uint8_t *src_ip,
     const uint16_t plen = static_cast<uint16_t>((hdr[6] << 8) | hdr[7]);
     if (src_port != nullptr) *src_port = sport;
 
+    // The payload must be fully present (rx_avail, now header-consumed, >= plen).
+    // If not (should never happen with atomic enqueue), drain only the bytes
+    // that ARE there instead of over-reading past the ring -- defensive.
+    if (rx_avail_load(a) < plen) {
+        uint32_t rem = rx_avail_load(a);
+        for (uint32_t i = 0; i < rem; ++i) (void)rx_get(a);
+        return nonblock ? -11 : 0;
+    }
+
     uint32_t n = plen;
     if (n > cap) n = cap;
     for (uint32_t i = 0; i < n; ++i) buf[i] = rx_get(a);
     // Discard any leftover bytes of this datagram (truncated read).
     for (uint32_t i = n; i < plen; ++i) (void)rx_get(a);
     return static_cast<int64_t>(n);
+}
+
+bool antenna_recently_active(int idx, uint64_t window_ticks) {
+    if (!valid(idx) || g_ants[idx].proto != AntennaProto::Tcp) return false;
+    const Antenna &a = g_ants[idx];
+    if (a.last_rx_tick == 0) return false;
+    const uint64_t now = last_order_ticks();
+    return now >= a.last_rx_tick && (now - a.last_rx_tick) <= window_ticks;
 }
 
 bool antenna_get_local(int idx, uint8_t local_ip[4], uint16_t *local_port) {
@@ -344,13 +509,17 @@ void antenna_close(int idx) {
 }
 
 bool antenna_deliver_udp(const uint8_t src_ip[4], uint16_t src_port,
-                         uint16_t dst_port, const uint8_t *payload, uint32_t len) {
+                         uint16_t dst_port, const uint8_t *payload, uint32_t len,
+                         int deliver_ns) {
     // Find the Antenna bound to dst_port. If multiple sockets match the port,
     // prefer one with a matching connect() peer; otherwise pick the first.
     int chosen = -1;
     for (uint32_t i = 0; i < kMaxAntennas; ++i) {
         Antenna &a = g_ants[i];
-        if (a.proto != AntennaProto::Udp || a.local_port != dst_port) continue;
+        // Deliver only within the target namespace. External RX passes deliver_ns
+        // 0, so `net_ns != 0` (unchanged host behaviour); a net_ns loopback send
+        // passes its own ns so it reaches only same-ns sockets.
+        if (a.proto != AntennaProto::Udp || a.local_port != dst_port || a.net_ns != deliver_ns) continue;
         if (a.has_remote) {
             if (ip_eq(a.remote_ip, src_ip) && a.remote_port == src_port) {
                 chosen = static_cast<int>(i);
@@ -373,7 +542,55 @@ bool antenna_deliver_udp(const uint8_t src_ip[4], uint16_t src_port,
     rx_put(a, static_cast<uint8_t>(len >> 8));
     rx_put(a, static_cast<uint8_t>(len & 0xff));
     for (uint32_t i = 0; i < len; ++i) rx_put(a, payload[i]);
+    // Wake any Esper parked on this UDP socket's recv (mirrors the TCP deliver
+    // path's linux_ipc_wake). A userspace recvfrom/recvmsg that found the ring
+    // empty parks on AntennaRecv and relies on CPU0's 100 Hz network_tick to
+    // drain the NIC and deliver the datagram HERE, then wake it. Without this
+    // wake the park is a permanent lost wakeup (network_tick fires only
+    // PollWait/EpollWait wildcards -- never AntennaRecv). Delivery runs either
+    // from network_tick's drain (CPU0) or from the loopback/DNS-proxy send in a
+    // syscall (EL1); in neither is g_esper_lock held, so ipc_wake_impl taking it
+    // fresh cannot deadlock -- identical to antenna_deliver_tcp, which already
+    // wakes AntennaRecv from these same call sites.
+    linux_ipc_wake(Esper::IpcWaitKind::AntennaRecv, chosen);
     return true;
+}
+
+// Non-blocking datagram pop: NO NIC drain, NO pump -- pure ring consumer with
+// the same full-header/full-payload hardening as antenna_recvfrom. The
+// userspace recvfrom syscall uses this so it can gate the (CPU0-only) NIC drain
+// itself and PARK off-CPU0 instead of driving the lock-free virtio RX consumer
+// from a non-CPU0 core (which would race network_tick's own drain over the
+// used-ring index). Returns bytes popped (0..cap), or -11 (-EAGAIN) if there is
+// no complete datagram in the ring yet.
+int64_t antenna_udp_try_recv(int idx, uint8_t *buf, uint32_t cap,
+                             uint8_t *src_ip, uint16_t *src_port) {
+    if (!valid(idx)) return -9;
+    Antenna &a = g_ants[idx];
+    // A datagram is an 8-byte header + plen payload, enqueued atomically by
+    // antenna_deliver_udp, so a present datagram always has rx_avail >= 8 + plen.
+    // Never rx_get() more than is actually in the ring (each rx_get does
+    // rx_avail_sub; over-reading underflows rx_avail to ~4e9 -> "readable
+    // forever" on stale bytes). Require a full header first.
+    if (rx_avail_load(a) < 8) return -11; // -EAGAIN: no complete datagram yet
+    uint8_t hdr[8];
+    for (uint32_t i = 0; i < 8; ++i) hdr[i] = rx_get(a);
+    if (src_ip != nullptr) copy_bytes(src_ip, hdr, 4);
+    const uint16_t sport = static_cast<uint16_t>((hdr[4] << 8) | hdr[5]);
+    const uint16_t plen = static_cast<uint16_t>((hdr[6] << 8) | hdr[7]);
+    if (src_port != nullptr) *src_port = sport;
+    // Payload must be fully present (rx_avail, now header-consumed, >= plen). If
+    // not (should never happen with atomic enqueue), drain only what IS there.
+    if (rx_avail_load(a) < plen) {
+        uint32_t rem = rx_avail_load(a);
+        for (uint32_t i = 0; i < rem; ++i) (void)rx_get(a);
+        return -11; // -EAGAIN: partial datagram consumed, nothing to return
+    }
+    uint32_t n = plen;
+    if (n > cap) n = cap;
+    for (uint32_t i = 0; i < n; ++i) buf[i] = rx_get(a);
+    for (uint32_t i = n; i < plen; ++i) (void)rx_get(a); // discard truncated tail
+    return static_cast<int64_t>(n);
 }
 
 // ---- TCP -----------------------------------------------------------------
@@ -470,7 +687,8 @@ void tcp_send_seg(Antenna &a, uint8_t flags, const uint8_t *payload, uint32_t pl
     const uint16_t win = antenna_rcv_window(a);
     a.last_adv_win = win; // remember what the peer now believes our window is
     drivers::misaka_mail_send_tcp(a.remote_ip, a.local_port, a.remote_port,
-                                  flags, a.snd_nxt, a.rcv_nxt, win, payload, plen);
+                                  flags, a.snd_nxt, a.rcv_nxt, win, payload, plen,
+                                  a.net_ns);
 }
 
 void tcp_send_ack(Antenna &a) {
@@ -521,7 +739,7 @@ void tcp_check_retransmit(Antenna &a) {
     // Resend with the original seq; ack reflects whatever we've received since.
     drivers::misaka_mail_send_tcp(a.remote_ip, a.local_port, a.remote_port,
                                   kTcpAck | kTcpPsh, a.tx_seq, a.rcv_nxt,
-                                  antenna_rcv_window(a), a.tx_buf, a.tx_len);
+                                  antenna_rcv_window(a), a.tx_buf, a.tx_len, a.net_ns);
     a.tx_deadline_ticks = last_order_ticks() + 100; // back off a bit
 }
 
@@ -591,7 +809,7 @@ bool antenna_tcp_connect(int idx, const uint8_t ip[4], uint16_t port) {
     Antenna &a = g_ants[idx];
     if (a.tcp_state != TcpState::Closed) return false;
     if (a.local_port == 0) {
-        a.local_port = next_ephemeral();
+        a.local_port = next_ephemeral(a.proto, a.net_ns);
         if (a.local_port == 0) return false;
     }
     copy_bytes(a.remote_ip, ip, 4);
@@ -609,7 +827,7 @@ bool antenna_tcp_connect(int idx, const uint8_t ip[4], uint16_t port) {
     // raw SYN by checking state + len==0).
     drivers::misaka_mail_send_tcp(a.remote_ip, a.local_port, a.remote_port,
                                   kTcpSyn, a.snd_iss, 0,
-                                  antenna_rcv_window(a), nullptr, 0);
+                                  antenna_rcv_window(a), nullptr, 0, a.net_ns);
     a.tx_deadline_ticks = last_order_ticks() + 100;
     a.tx_retries = 0;
 
@@ -639,7 +857,7 @@ int64_t antenna_tcp_send(int idx, const uint8_t *buf, uint32_t len) {
     a.snd_nxt += len;
     drivers::misaka_mail_send_tcp(a.remote_ip, a.local_port, a.remote_port,
                                   kTcpAck | kTcpPsh, this_seq, a.rcv_nxt,
-                                  antenna_rcv_window(a), buf, len);
+                                  antenna_rcv_window(a), buf, len, a.net_ns);
     // Do NOT pump-and-spin here waiting for the ACK. That ran a multi-second
     // RX-drain spin inside the write() syscall (EL1) -- which esper_preempt
     // deliberately won't preempt -- so on the uniprocessor it monopolized the
@@ -776,7 +994,7 @@ void antenna_tcp_close(int idx) {
         // Send FIN+ACK, transition to FinWait1.
         drivers::misaka_mail_send_tcp(a.remote_ip, a.local_port, a.remote_port,
                                       kTcpFin | kTcpAck, a.snd_nxt, a.rcv_nxt,
-                                      antenna_rcv_window(a), nullptr, 0);
+                                      antenna_rcv_window(a), nullptr, 0, a.net_ns);
         a.snd_nxt += 1; // FIN consumes a seq
         a.tcp_state = TcpState::FinWait1;
         // Wait briefly for the peer's ACK + FIN. We tolerate timing out --
@@ -789,7 +1007,7 @@ void antenna_tcp_close(int idx) {
     } else if (a.tcp_state == TcpState::CloseWait) {
         drivers::misaka_mail_send_tcp(a.remote_ip, a.local_port, a.remote_port,
                                       kTcpFin | kTcpAck, a.snd_nxt, a.rcv_nxt,
-                                      antenna_rcv_window(a), nullptr, 0);
+                                      antenna_rcv_window(a), nullptr, 0, a.net_ns);
         a.snd_nxt += 1;
         a.tcp_state = TcpState::LastAck;
         tcp_pump_until(a, 100, [](Antenna &x) {
@@ -802,13 +1020,16 @@ void antenna_tcp_close(int idx) {
 
 bool antenna_deliver_tcp(const uint8_t src_ip[4], uint16_t src_port,
                          uint16_t dst_port, uint8_t flags, uint32_t seq,
-                         uint32_t ack, const uint8_t *payload, uint32_t plen) {
+                         uint32_t ack, const uint8_t *payload, uint32_t plen,
+                         int deliver_ns) {
     // Step 1: try to match an existing connection by 4-tuple. This covers
-    // SynSent/SynRcvd/Established/closing sockets.
+    // SynSent/SynRcvd/Established/closing sockets. External RX passes deliver_ns
+    // 0 (host behaviour unchanged); a net_ns loopback send passes its own ns, so
+    // a net_ns != 0 connection is reachable only from the same namespace.
     int chosen = -1;
     for (uint32_t i = 0; i < kMaxAntennas; ++i) {
         Antenna &x = g_ants[i];
-        if (x.proto != AntennaProto::Tcp || x.local_port != dst_port) continue;
+        if (x.proto != AntennaProto::Tcp || x.local_port != dst_port || x.net_ns != deliver_ns) continue;
         if (x.has_remote && ip_eq(x.remote_ip, src_ip) && x.remote_port == src_port) {
             chosen = static_cast<int>(i);
             break;
@@ -822,7 +1043,7 @@ bool antenna_deliver_tcp(const uint8_t src_ip[4], uint16_t src_port,
         for (uint32_t i = 0; i < kMaxAntennas; ++i) {
             Antenna &x = g_ants[i];
             if (x.proto == AntennaProto::Tcp && x.local_port == dst_port &&
-                x.tcp_state == TcpState::Listen) {
+                x.tcp_state == TcpState::Listen && x.net_ns == deliver_ns) {
                 listen_idx = static_cast<int>(i);
                 break;
             }
@@ -842,6 +1063,7 @@ bool antenna_deliver_tcp(const uint8_t src_ip[4], uint16_t src_port,
         Antenna &child = g_ants[child_idx];
         child = Antenna{};
         child.proto = AntennaProto::Tcp;
+        child.net_ns = listener.net_ns; // accepted connection inherits the listener's netns (0)
         child.refs = 1; // future fd from accept() owns this
         child.local_port = dst_port;
         copy_bytes(child.remote_ip, src_ip, 4);
@@ -858,12 +1080,13 @@ bool antenna_deliver_tcp(const uint8_t src_ip[4], uint16_t src_port,
         // the wake we issue then needs to see this entry in the queue to
         // find the listen socket.
         listener.accept_queue[listener.accept_count++] = child_idx;
-        // SYN-ACK back to the client.
+        // SYN-ACK back to the client (same net_ns so loopback reaches the peer).
         drivers::misaka_mail_send_tcp(child.remote_ip, child.local_port,
                                       child.remote_port,
                                       kTcpSyn | kTcpAck, child.snd_iss,
                                       child.rcv_nxt,
-                                      antenna_rcv_window(child), nullptr, 0);
+                                      antenna_rcv_window(child), nullptr, 0,
+                                      child.net_ns);
         return true;
     }
 
@@ -952,6 +1175,7 @@ bool antenna_deliver_tcp(const uint8_t src_ip[4], uint16_t src_port,
                 tcp_drain_ooo(a);
                 tcp_send_ack(a);
                 delivered_data = (got > 0);
+                if (got > 0) a.last_rx_tick = last_order_ticks();
             } else if (seq > a.rcv_nxt) {
                 tcp_park_ooo(a, seq, payload, plen);
                 tcp_send_ack(a); // duplicate ACK signals the hole

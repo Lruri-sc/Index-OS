@@ -38,8 +38,15 @@ uint32_t get_fg_pgrp();
 // VINTR character (default Ctrl-C = 0x03). Updated whenever userland's
 // TCSETS lands.
 void set_console_isig(bool on, char vintr);
+void set_console_vsusp(char vsusp); // republish c_cc[VSUSP] (Ctrl-Z) on TCSETS
 bool console_isig();
 char console_vintr();
+
+// evdev mirror (/dev/input/event0): console keystrokes appear as Linux input_event
+// records. evdev_read drains up to `cap` bytes (24-byte events); evdev_avail is the
+// pending event count for non-blocking-read / poll readiness.
+int evdev_read(void *dst, int cap);
+int evdev_avail();
 
 // Allow the console to take its SMP spinlock. Called by kmain AFTER the MMU is
 // on (exclusive load/store needs the MMU); before that the console is lock-free

@@ -2,6 +2,8 @@
 
 #include <stdint.h>
 
+#include "index/anti_skill.hpp"
+
 namespace index {
 
 // SisterRelay: a Pty pair (master + slave) in kernel memory.
@@ -31,6 +33,13 @@ struct SisterRelay {
     // slave -> master: master reads from here
     uint8_t s2m[kRelayRingBytes] = {};
     uint32_t s2m_head = 0, s2m_tail = 0, s2m_avail = 0;
+    // Serializes the head/tail index RMW + the free/avail space snapshot in
+    // put()/get() so a pty fd shared by fork()/SCM_RIGHTS (>1 holder on the same
+    // ring end) can't tear an index or double-read/overrun the ring. Held ONLY
+    // around the copy loop, never across a wake/park -> no nesting with
+    // g_esper_lock. Uncontended (single-cycle) on the 1-master/1-slave SSH hot
+    // path. lock=0 default-init is a valid free AntiSkill.
+    AntiSkill ring_lock{};
     // [WD] cumulative byte counters for the pty-output-forwarding diagnosis:
     // s2m_w = total bytes the shell wrote (slave_write); s2m_r = total bytes the
     // master side (sshd) actually read out. s2m_w>0 && s2m_r==0 == shell

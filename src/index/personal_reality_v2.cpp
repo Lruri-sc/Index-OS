@@ -6,6 +6,7 @@
 #include "index/esper.hpp"
 #include "index/imaginary_number_district.hpp"
 #include "index/lateran.hpp"
+#include "index/testament.hpp"
 #include "index/teleport.hpp"
 #include "index/tree_diagram.hpp"
 
@@ -111,7 +112,177 @@ uint64_t ref_index(uint64_t pa) {
 // inc/dec gives release-ordered publication of the page's content to
 // future readers and acquire on the "reached zero" observation so the
 // freer sees all prior writes.
+// /dev/fb0 framebuffer pages live in reserved BSS -- tracked by the refcount
+// array's PA span but never allocated from the heap. They must never be
+// ref'd/unref'd: a stray unref-to-zero would tree_diagram_free_page() a reserved
+// page into the heap allocator. ramfb sets this range; default empty -> no-op.
+uint64_t g_devfb_lo = 0, g_devfb_hi = 0;
+static inline bool is_devfb_pa(uint64_t pa) {
+    return g_devfb_hi > g_devfb_lo && pa >= g_devfb_lo && pa < g_devfb_hi;
+}
+
+// ---- Shared-memory pool (SysV shm + MAP_SHARED). A contiguous RAM region
+// carved into segments. Like the framebuffer, these pages are NEVER refcounted
+// or freed by per-process unmap (is_shm_pa skips page_ref/unref) -- the segment
+// owns them; a process's exit/unmap just drops its PTE. Segments map a contiguous
+// pool sub-range, so a Shared VMA is Device-like (file_off = base PA).
+constexpr uint32_t kShmPoolPages = 2048; // 8 MiB shared-memory pool
+alignas(4096) uint8_t g_shm_pool[kShmPoolPages * 4096];
+uint64_t g_shm_lo = 0, g_shm_hi = 0;
+bool g_shm_used_pg[kShmPoolPages] = {};
+static inline bool is_shm_pa(uint64_t pa) {
+    return g_shm_hi > g_shm_lo && pa >= g_shm_lo && pa < g_shm_hi;
+}
+constexpr uint32_t kShmMaxSegs = 32;
+// `anon` marks a MAP_SHARED|MAP_ANONYMOUS segment (no key): unlike a SysV segment
+// it has no independent lifetime, so it is freed as soon as the last Shared VMA
+// mapping it goes away (nattach hits 0) -- mirroring Linux, where an anonymous
+// shared mapping dies with its last unmap. SysV segments (anon=false) persist
+// until an explicit shmctl(IPC_RMID). `nattach` counts Shared VMAs referencing
+// the segment across ALL address spaces (bumped by mmap-anon/shmat/fork, dropped
+// by munmap/shmdt/exit) -- g_shm_lock keeps it atomic across cores.
+struct ShmSeg { bool used; int32_t key; int32_t ipc_ns; uint32_t first_page; uint32_t n_pages; uint32_t nattach; bool rmid; bool anon; };
+ShmSeg g_shm_segs[kShmMaxSegs] = {};
+AntiSkill g_shm_lock; // leaf lock (takes no other lock) -> ordered after g_pt_lock
+
+// ---- File page cache (file-backed MAP_SHARED). A pool of RAM pages keyed by
+// (inode, file page offset): EVERY process mapping the same file region at the
+// same offset maps the SAME pool page, so their writes are mutually visible.
+// Dirty content is written back to the file on msync and when the last mapper
+// unmaps. Like the shm pool, these pages are never refcounted by page_ref/unref
+// (is_fcache_pa skips them); pr2_fcache_map/unmap keep their own per-page refs.
+// g_fcache_lock is ordered under g_pt_lock and above the FS lock (it reads/writes
+// the file while held). Coherence caveat: read()/write() syscalls still hit ext2
+// directly, so mixing them with an active MAP_SHARED mapping of the same file is
+// not coherent (the common mmap-only pattern is).
+constexpr uint32_t kFCachePages = 512; // 2 MiB file page cache
+alignas(4096) uint8_t g_fcache_pool[kFCachePages * 4096];
+uint64_t g_fcache_lo = 0, g_fcache_hi = 0;
+struct FCacheEnt { bool used; uint32_t ino; uint64_t off; uint32_t pageidx; uint32_t refs; uint32_t wb_len; char path[96]; };
+FCacheEnt g_fcache[kFCachePages] = {};
+bool g_fcache_used_pg[kFCachePages] = {};
+AntiSkill g_fcache_lock;
+static inline bool is_fcache_pa(uint64_t pa) {
+    return g_fcache_hi > g_fcache_lo && pa >= g_fcache_lo && pa < g_fcache_hi;
+}
+void fcache_init() {
+    if (g_fcache_lo != 0) return;
+    anti_skill_init(g_fcache_lock);
+    g_fcache_lo = reinterpret_cast<uint64_t>(g_fcache_pool) & ~kHighHalfBase;
+    g_fcache_hi = g_fcache_lo + sizeof(g_fcache_pool);
+}
+// Resolve a path to a page-cache key inode: a real ext2 inode (< 2^31), OR a
+// tmpfs node inode with the high bit set (so the ext2 and tmpfs inode spaces
+// never collide in the shared cache), OR 0 if uncacheable. Tagging tmpfs lets a
+// MAP_SHARED tmpfs file (e.g. a POSIX sem_open/shm_open object under /dev/shm)
+// share one cache page across processes just like an ext2 file. (Definition is
+// pr2_fcache_key_ino, moved just past this anonymous namespace so linux_abi.cpp's
+// mmap can resolve the key at map time -- see below.)
+// Fault-in the shared cache page for (ino, off_page) of file `path`, reading its
+// contents from the file on first use. Bumps the page's refcount; returns its PA
+// (0 = uncacheable / pool or table full -> caller falls back to a private copy).
+uint64_t pr2_fcache_map(uint32_t ino, const char *path, uint64_t off_page) {
+    if (ino == 0) return 0; // only ext2 files with a stable inode are shareable
+    fcache_init();
+    const uint64_t f = anti_skill_lock_irqsave(g_fcache_lock);
+    int freeslot = -1;
+    for (uint32_t i = 0; i < kFCachePages; ++i) {
+        if (!g_fcache[i].used) { if (freeslot < 0) freeslot = static_cast<int>(i); continue; }
+        if (g_fcache[i].ino == ino && g_fcache[i].off == off_page) {
+            g_fcache[i].refs++;
+            const uint64_t pa = g_fcache_lo + static_cast<uint64_t>(g_fcache[i].pageidx) * 4096;
+            anti_skill_unlock_irqrestore(g_fcache_lock, f);
+            return pa;
+        }
+    }
+    if (freeslot < 0) { anti_skill_unlock_irqrestore(g_fcache_lock, f); return 0; } // table full
+    int pg = -1;
+    for (uint32_t i = 0; i < kFCachePages; ++i) if (!g_fcache_used_pg[i]) { pg = static_cast<int>(i); break; }
+    if (pg < 0) { anti_skill_unlock_irqrestore(g_fcache_lock, f); return 0; } // pool full
+    g_fcache_used_pg[pg] = true;
+    const uint64_t pa = g_fcache_lo + static_cast<uint64_t>(pg) * 4096;
+    auto *dst = reinterpret_cast<char *>(teleport_high_alias(pa));
+    for (uint32_t b = 0; b < 4096; ++b) dst[b] = 0;
+    // Both keys read BY INODE -- immune to the mapped file being renamed/unlinked
+    // while still mapped (musl sem_open write()s a temp, mmaps it, link()s to the
+    // final name, then unlink()s the temp before the first fault). tmpfs high-bit
+    // key -> tmpfs node table; ext2 key -> ext2 inode.
+    const int64_t nr = (ino & 0x80000000u)
+        ? tmpfs_pread_ino(ino & 0x7fffffffu, off_page, dst, 4096)
+        : lateran_pread_ino(ino, off_page, dst, 4096);
+    FCacheEnt &e = g_fcache[freeslot];
+    e.used = true; e.ino = ino; e.off = off_page; e.pageidx = static_cast<uint32_t>(pg);
+    e.refs = 1; e.wb_len = (nr > 0) ? static_cast<uint32_t>(nr) : 0;
+    uint32_t n = 0; while (path && path[n] && n < 95) { e.path[n] = path[n]; ++n; } e.path[n] = 0;
+    anti_skill_unlock_irqrestore(g_fcache_lock, f);
+    return pa;
+}
+// Flush a cache page back to its file given only its pool PA (msync walks PTEs).
+void pr2_fcache_writeback_pa(uint64_t pa) {
+    if (!is_fcache_pa(pa)) return;
+    const uint32_t pageidx = static_cast<uint32_t>((pa - g_fcache_lo) / 4096);
+    const uint64_t f = anti_skill_lock_irqsave(g_fcache_lock);
+    for (uint32_t i = 0; i < kFCachePages; ++i) {
+        if (g_fcache[i].used && g_fcache[i].pageidx == pageidx) {
+            if (g_fcache[i].wb_len > 0) {
+                const auto *src = reinterpret_cast<const char *>(teleport_high_alias(pa));
+                if (g_fcache[i].ino & 0x80000000u)
+                    tmpfs_pwrite_ino(g_fcache[i].ino & 0x7fffffffu, g_fcache[i].off, src, g_fcache[i].wb_len);
+                else
+                    lateran_pwrite(g_fcache[i].path, g_fcache[i].off, src, g_fcache[i].wb_len);
+            }
+            break;
+        }
+    }
+    anti_skill_unlock_irqrestore(g_fcache_lock, f);
+}
+
+// Drop a mapper's reference given only the pool PA (the leaf-page teardown walks
+// PTEs and knows the PA, not the (ino,off) key). Same last-ref writeback+free.
+void pr2_fcache_unmap_pa(uint64_t pa) {
+    if (!is_fcache_pa(pa)) return;
+    const uint32_t pageidx = static_cast<uint32_t>((pa - g_fcache_lo) / 4096);
+    const uint64_t f = anti_skill_lock_irqsave(g_fcache_lock);
+    for (uint32_t i = 0; i < kFCachePages; ++i) {
+        if (g_fcache[i].used && g_fcache[i].pageidx == pageidx) {
+            if (g_fcache[i].refs > 0) g_fcache[i].refs--;
+            if (g_fcache[i].refs == 0) {
+                if (g_fcache[i].wb_len > 0) {
+                    const auto *src = reinterpret_cast<const char *>(teleport_high_alias(pa));
+                    if (g_fcache[i].ino & 0x80000000u)
+                        tmpfs_pwrite_ino(g_fcache[i].ino & 0x7fffffffu, g_fcache[i].off, src, g_fcache[i].wb_len);
+                    else
+                        lateran_pwrite(g_fcache[i].path, g_fcache[i].off, src, g_fcache[i].wb_len);
+                }
+                g_fcache_used_pg[pageidx] = false;
+                g_fcache[i].used = false;
+            }
+            break;
+        }
+    }
+    anti_skill_unlock_irqrestore(g_fcache_lock, f);
+}
+void shm_pool_init() {
+    if (g_shm_lo != 0) return;
+    anti_skill_init(g_shm_lock);
+    g_shm_lo = reinterpret_cast<uint64_t>(g_shm_pool) & ~kHighHalfBase;
+    g_shm_hi = g_shm_lo + sizeof(g_shm_pool);
+}
+int shm_pool_alloc(uint32_t n) { // first-fit contiguous run -> first page index, or -1
+    if (n == 0 || n > kShmPoolPages) return -1;
+    for (uint32_t i = 0; i + n <= kShmPoolPages; ++i) {
+        bool ok = true;
+        for (uint32_t j = 0; j < n; ++j) if (g_shm_used_pg[i + j]) { ok = false; i += j; break; }
+        if (ok) { for (uint32_t j = 0; j < n; ++j) g_shm_used_pg[i + j] = true; return static_cast<int>(i); }
+    }
+    return -1;
+}
+void shm_pool_free(uint32_t first, uint32_t n) {
+    for (uint32_t j = 0; j < n && first + j < kShmPoolPages; ++j) g_shm_used_pg[first + j] = false;
+}
+
 void page_ref(uint64_t pa) {
+    if (is_devfb_pa(pa) || is_shm_pa(pa) || is_fcache_pa(pa)) return; // fb/shm/fcache never refcounted here
     const uint64_t i = ref_index(pa);
     if (i < kRefSpanPages) {
         __atomic_fetch_add(&g_page_refs[i], 1, __ATOMIC_ACQ_REL);
@@ -129,6 +300,7 @@ uint16_t page_refcount(uint64_t pa) {
 // CAS loop preserves the "> 0" guard the legacy single-core version had
 // (silently no-op on underflow instead of corrupting the counter).
 void page_unref(uint64_t pa) {
+    if (is_devfb_pa(pa) || is_shm_pa(pa) || is_fcache_pa(pa)) return; // fb/shm/fcache not heap-freed here
     const uint64_t i = ref_index(pa);
     if (i >= kRefSpanPages) {
         return; // untracked page: leave it alone
@@ -300,6 +472,19 @@ struct Pr2Guard {
 
 } // namespace
 
+// Resolve a file's page-cache key inode (ext2 inode, or tmpfs inode | 0x80000000,
+// 0 = uncacheable). External linkage so linux_abi.cpp's mmap can stamp the key at
+// map time -- musl sem_open unlinks its temp before the first fault, so resolving
+// lazily by path at fault time would fail. See the comment in the anon namespace.
+uint32_t pr2_fcache_key_ino(const char *path) {
+    if (path == nullptr || path[0] == '\0') return 0;
+    const uint32_t e = lateran_resolve_disk_ino(path);
+    if (e != 0 && e < 0x80000000u) return e; // ext2
+    LateranEntry st;
+    if (tmpfs_stat(path, &st) && st.ino != 0) return st.ino | 0x80000000u; // tmpfs
+    return 0;
+}
+
 // ---- PersonalReality (address space / mm) pool + refcount -----------------
 // The Index analogue of Linux mm_struct allocation. 2*kMaxEspers slots cover
 // the transient fork/exec window where a process briefly references two address
@@ -366,10 +551,31 @@ void reality_ref(PersonalReality *mm) {
     anti_skill_unlock_irqrestore(g_esper_lock, flags);
 }
 
+void pr2_shm_detach_mm(PersonalReality *mm); // defined below (shm section)
+
 void reality_unref(Esper *e) {
     if (e == nullptr || e->mm == nullptr) return;
-    PersonalReality *mm = e->mm;
-    e->mm = nullptr; // drop e's reference regardless of who frees the space
+    // [SkillOut] Strip e->mm UNDER g_esper_lock: the fatal-kill capture
+    // (skill_out_capture_locked) strips the same fields under this lock from
+    // another CPU, and the old unlocked read-then-null pair here could let
+    // BOTH sides walk away holding the same reference -- a double unref that
+    // frees a CLONE_VM-shared space while a live sibling still runs in it.
+    // Whoever takes the lock first owns the reference; the loser sees nullptr.
+    PersonalReality *mm;
+    {
+        const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+        mm = e->mm;
+        e->mm = nullptr; // drop e's reference regardless of who frees the space
+        anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    }
+    reality_unref_mm(mm);
+}
+
+// [SkillOut] Same drop/destroy as reality_unref, but on a raw mm pointer whose
+// owning Esper field was already cleared (the fatal-kill capture). See the
+// header note; the body below is the original reality_unref tail, unchanged.
+void reality_unref_mm(PersonalReality *mm) {
+    if (mm == nullptr) return;
     bool destroy = false;
     {
         const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
@@ -420,6 +626,11 @@ void reality_unref(Esper *e) {
             }
         }
     }
+    // Drop this address space's Shared-segment references before the VMA list is
+    // gone: reclaims anonymous MAP_SHARED segments (the leak) and keeps SysV
+    // nattach accurate. Safe here -- the SMP barrier above guarantees no other
+    // core still runs on this mm, so mm->vmas is stable.
+    pr2_shm_detach_mm(mm);
     pr2_destroy(mm); // frees page tables + leaf pages; sets mm->ttbr0 = 0
     const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
     mm->in_use = false;
@@ -430,6 +641,149 @@ uint32_t reality_active_count() {
     uint32_t n = 0;
     for (auto &r : g_realities) if (r.in_use) ++n;
     return n;
+}
+
+void pr2_set_vma_ino(Esper *e, uint64_t va, uint32_t ino) {
+    if (e == nullptr || e->mm == nullptr) return;
+    PersonalReality *mm = e->mm; // single-field set right after pr2_add_vma (mmap)
+    for (uint32_t i = 0; i < mm->vma_count; ++i) {
+        Vma &v = mm->vmas[i];
+        if (v.kind != VmaKind::Free && va >= v.start && va < v.end) { v.file_ino = ino; return; }
+    }
+}
+
+// Register the /dev/fb0 framebuffer's physical range (g_devfb_lo/hi live in the
+// anonymous namespace above; the implicit using-directive makes them reachable
+// here in the same TU). page_ref/unref skip this range so the reserved BSS
+// framebuffer pages are never freed into the heap.
+void pr2_set_devfb_range(uint64_t pa, uint64_t size) {
+    g_devfb_lo = pa;
+    g_devfb_hi = pa + size;
+}
+
+// ---- Shared-memory segment API (SysV shm + MAP_SHARED). External linkage so
+// linux_abi.cpp's shmget/shmat/shmctl/shmdt + mmap(MAP_SHARED) can drive it.
+// These access the anon-namespace shm pool/table above (same TU).
+int pr2_shm_get(int key, uint64_t size, bool create, int ipc_ns, bool anon) {
+    shm_pool_init();
+    if (key != 0 /*IPC_PRIVATE*/) {
+        // Key lookup is scoped to the caller's IPC namespace (CLONE_NEWIPC): the
+        // same key in a different ipc_ns is a different segment.
+        for (uint32_t i = 0; i < kShmMaxSegs; ++i)
+            if (g_shm_segs[i].used && !g_shm_segs[i].rmid &&
+                g_shm_segs[i].key == key && g_shm_segs[i].ipc_ns == ipc_ns)
+                return static_cast<int>(i);
+    }
+    if (!create) return -1;
+    int slot = -1;
+    for (uint32_t i = 0; i < kShmMaxSegs; ++i) if (!g_shm_segs[i].used) { slot = static_cast<int>(i); break; }
+    if (slot < 0) return -1;
+    const uint32_t n = static_cast<uint32_t>((size + 4095) / 4096);
+    if (n == 0) return -1;
+    const int fp = shm_pool_alloc(n);
+    if (fp < 0) return -1;
+    uint8_t *base = g_shm_pool + static_cast<uint32_t>(fp) * 4096;
+    for (uint32_t b = 0; b < n * 4096; ++b) base[b] = 0; // segments start zero-filled
+    g_shm_segs[slot] = ShmSeg{ true, static_cast<int32_t>(key), static_cast<int32_t>(ipc_ns), static_cast<uint32_t>(fp), n, 0, false, anon };
+    return slot;
+}
+uint64_t pr2_shm_base_pa(int segid) {
+    if (segid < 0 || segid >= static_cast<int>(kShmMaxSegs) || !g_shm_segs[segid].used) return 0;
+    shm_pool_init();
+    return g_shm_lo + static_cast<uint64_t>(g_shm_segs[segid].first_page) * 4096;
+}
+uint64_t pr2_shm_size(int segid) {
+    if (segid < 0 || segid >= static_cast<int>(kShmMaxSegs) || !g_shm_segs[segid].used) return 0;
+    return static_cast<uint64_t>(g_shm_segs[segid].n_pages) * 4096;
+}
+void pr2_shm_attach(int segid) {
+    if (segid < 0 || segid >= static_cast<int>(kShmMaxSegs)) return;
+    const uint64_t f = anti_skill_lock_irqsave(g_shm_lock);
+    if (g_shm_segs[segid].used) g_shm_segs[segid].nattach++;
+    anti_skill_unlock_irqrestore(g_shm_lock, f);
+}
+void pr2_shm_detach(int segid) {
+    if (segid < 0 || segid >= static_cast<int>(kShmMaxSegs)) return;
+    const uint64_t f = anti_skill_lock_irqsave(g_shm_lock);
+    ShmSeg &s = g_shm_segs[segid];
+    if (s.used) {
+        if (s.nattach > 0) s.nattach--;
+        // Free when no VMA maps it AND it has no independent lifetime: an anonymous
+        // MAP_SHARED segment (anon) or a SysV segment already marked for removal
+        // (rmid). SysV segments with rmid=false linger until shmctl(IPC_RMID).
+        if ((s.rmid || s.anon) && s.nattach == 0) { shm_pool_free(s.first_page, s.n_pages); s.used = false; }
+    }
+    anti_skill_unlock_irqrestore(g_shm_lock, f);
+}
+void pr2_shm_rmid(int segid) {
+    if (segid < 0 || segid >= static_cast<int>(kShmMaxSegs)) return;
+    const uint64_t f = anti_skill_lock_irqsave(g_shm_lock);
+    ShmSeg &s = g_shm_segs[segid];
+    if (s.used) {
+        s.rmid = true;
+        if (s.nattach == 0) { shm_pool_free(s.first_page, s.n_pages); s.used = false; }
+    }
+    anti_skill_unlock_irqrestore(g_shm_lock, f);
+}
+// Add one Shared-VMA reference to the segment with base PA `base_pa`. Used when a
+// fork copies a Shared VMA into the child: the child now maps the same segment,
+// so nattach must count it (else the parent's exit would free a segment the child
+// still maps -> use-after-free). Atomic under g_shm_lock.
+void shm_attach_base_pa(uint64_t base_pa) {
+    if (base_pa == 0) return;
+    const uint64_t f = anti_skill_lock_irqsave(g_shm_lock);
+    for (uint32_t s = 0; s < kShmMaxSegs; ++s) {
+        ShmSeg &sg = g_shm_segs[s];
+        if (!sg.used) continue;
+        const uint64_t seg_base = g_shm_lo + static_cast<uint64_t>(sg.first_page) * 4096;
+        if (seg_base == base_pa) { sg.nattach++; break; }
+    }
+    anti_skill_unlock_irqrestore(g_shm_lock, f);
+}
+
+// Drop one Shared-VMA reference to whichever segment has base PA `base_pa` (a
+// Shared VMA stores it in file_off). Find + decrement + maybe-free are one atomic
+// critical section so a concurrent detach on another core can't double-free.
+// This is THE detach chokepoint: every Shared VMA removal (munmap/shmdt full
+// unmap, and process teardown) funnels through here, so nattach stays == the
+// number of Shared VMAs mapping the segment.
+void shm_detach_base_pa(uint64_t base_pa) {
+    if (base_pa == 0) return;
+    const uint64_t f = anti_skill_lock_irqsave(g_shm_lock);
+    for (uint32_t s = 0; s < kShmMaxSegs; ++s) {
+        ShmSeg &sg = g_shm_segs[s];
+        if (!sg.used) continue;
+        const uint64_t seg_base = g_shm_lo + static_cast<uint64_t>(sg.first_page) * 4096;
+        if (seg_base != base_pa) continue;
+        if (sg.nattach > 0) sg.nattach--;
+        if ((sg.rmid || sg.anon) && sg.nattach == 0) { shm_pool_free(sg.first_page, sg.n_pages); sg.used = false; }
+        break;
+    }
+    anti_skill_unlock_irqrestore(g_shm_lock, f);
+}
+
+// Detach every Shared segment mapped by a dying address space (process exit or
+// execve replacing the image). Called from reality_unref for the last sharer,
+// while mm->vmas is still intact -- this is the exit-side of the attach done at
+// mmap-anon/shmat/fork, so anonymous segments are reclaimed instead of leaking.
+void pr2_shm_detach_mm(PersonalReality *mm) {
+    if (mm == nullptr) return;
+    for (uint32_t i = 0; i < mm->vma_count; ++i)
+        if (mm->vmas[i].kind == VmaKind::Shared) shm_detach_base_pa(mm->vmas[i].file_off);
+}
+
+// shmdt(addr): find the Shared VMA covering `va` and remove it; the removal path
+// (pr2_remove_vma_range) detaches the segment via shm_detach_base_pa.
+void pr2_shm_detach_at(Esper *e, uint64_t va) {
+    if (e == nullptr || e->mm == nullptr) return;
+    PersonalReality *mm = e->mm;
+    for (uint32_t i = 0; i < mm->vma_count; ++i) {
+        Vma &v = mm->vmas[i];
+        if (v.kind != VmaKind::Shared || va < v.start || va >= v.end) continue;
+        const uint64_t start = v.start, end = v.end;
+        pr2_remove_vma_range(e, start, end);
+        return;
+    }
 }
 
 bool pr2_create_addr_space(Esper *e) {
@@ -504,6 +858,14 @@ bool pr2_add_vma(Esper *e, uint64_t start, uint64_t end, uint8_t prot,
     } else {
         v.file_path[0] = '\0';
     }
+    // Resolve + cache the ext2 inode NOW, at VMA creation (the file was just
+    // open()ed by the caller, so the directory walk is in a calm state). Page
+    // faults then read by this stable inode instead of re-walking file_path,
+    // which races with concurrent directory writes (a sibling dpkg unpack) and
+    // transiently fails -> a zero code page got mapped -> waitpid@plt SIGILL.
+    // 0 for resident (file_src) ELF segments and tmpfs/9p (kept on the path).
+    v.file_ino = (file_src == nullptr && v.file_path[0] != '\0')
+                     ? lateran_resolve_disk_ino(v.file_path) : 0;
     return true;
 }
 
@@ -522,14 +884,56 @@ static uint8_t *user_byte_ptr(Esper *e, uint64_t va) {
     return reinterpret_cast<uint8_t *>(teleport_high_alias(pa));
 }
 
+// Force-break copy-on-write for a page the kernel is about to write on the
+// tracee's behalf (ptrace POKE). pr2_handle_fault only breaks CoW for WRITABLE
+// VMAs (an EL0 write there faults); but ptrace POKETEXT writes a breakpoint into
+// the RO .text VMA, and after fork that page is CoW-shared refcount>1 -- writing
+// it directly via the kernel alias would mutate the sibling's code. Copy it into
+// a private page first (preserving the page's existing, possibly-RO, EL0 perms).
+// No-op if the page is absent (caller faults it) or already private/shared-by-
+// design (shm/fb/file-cache pages are intentionally shared, never CoW).
+static bool break_cow_for_write(Esper *e, uint64_t va) {
+    const uint64_t page_va = va & ~kPageMask;
+    uint64_t *l3e = ensure_l3_entry(e->ttbr0, page_va);
+    if (l3e == nullptr || (*l3e & 0b11ULL) != kPage) return true;
+    const uint64_t pa = *l3e & 0x0000FFFFFFFFF000ULL;
+    if (is_shm_pa(pa) || is_devfb_pa(pa) || is_fcache_pa(pa)) return true;
+    if (page_refcount(pa) <= 1) return true; // already private
+    const uint64_t npa = alloc_page_zeroed();
+    if (npa == 0) return false;
+    const uint8_t *src = reinterpret_cast<const uint8_t *>(teleport_high_alias(pa));
+    uint8_t *dst = reinterpret_cast<uint8_t *>(teleport_high_alias(npa));
+    for (uint64_t b = 0; b < kPageSize; ++b) dst[b] = src[b];
+    page_unref(pa);
+    page_ref(npa);
+    const uint64_t attrs = *l3e & ~0x0000FFFFFFFFF000ULL; // preserve perm/attr bits
+    *l3e = npa | attrs;
+    make_exec_coherent(npa); // I-cache invalidate: a POKETEXT breakpoint must be seen
+    asm volatile("dsb ish" ::: "memory");
+    asm volatile("tlbi vaae1is, %0" ::"r"(page_va >> 12));
+    asm volatile("dsb ish; isb" ::: "memory");
+    return true;
+}
+
 bool pr2_write_user(Esper *e, uint64_t va, const void *src, uint64_t n) {
     if (e == nullptr) {
         return false;
     }
     Pr2Guard _g; // hold across the whole multi-byte/multi-page write
     const auto *s = static_cast<const uint8_t *>(src);
+    uint64_t cur_page = ~0ULL;
     for (uint64_t i = 0; i < n; ++i) {
-        uint8_t *dst = user_byte_ptr(e, va + i);
+        const uint64_t byte_va = va + i;
+        const uint64_t page_va = byte_va & ~kPageMask;
+        // Once per page: fault it in, then break CoW so the write lands on a
+        // PRIVATE copy (ptrace POKE into a fork-shared RO .text must not mutate
+        // the sibling). user_byte_ptr below then re-derives dst from the new PA.
+        if (page_va != cur_page) {
+            if (!pr2_handle_fault(e, byte_va)) return false;
+            if (!break_cow_for_write(e, byte_va)) return false;
+            cur_page = page_va;
+        }
+        uint8_t *dst = user_byte_ptr(e, byte_va);
         if (dst == nullptr) {
             return false;
         }
@@ -608,6 +1012,18 @@ bool pr2_fork(Esper *parent, Esper *child) {
             for (uint32_t i = 0; i < pm->vma_count && ok; ++i) {
                 Vma &pv = pm->vmas[i];
                 if (pv.kind == VmaKind::Free) continue;
+                // Shared memory (SysV shm / MAP_SHARED) is NOT copy-on-write: leave
+                // the parent's pages writable and let the child fault the same shm
+                // pool pages in on demand -> both address spaces share them writable.
+                // The child's copied VMA is a new reference to the segment, so bump
+                // nattach (the child's exit will detach it) -- otherwise freeing on
+                // the parent's exit would pull the pages from under the child.
+                if (pv.kind == VmaKind::Shared) { shm_attach_base_pa(pv.file_off); continue; }
+                // File-backed MAP_SHARED is NOT copy-on-write either: the child
+                // re-faults each page through the page cache and shares the same
+                // pool page (its per-page fcache refcount is bumped on that fault),
+                // so parent and child see each other's writes.
+                if (pv.kind == VmaKind::FileShared) continue;
                 for (uint64_t va = pv.start; va < pv.end; va += kPageSize) {
                     uint64_t *pe = ensure_l3_entry(parent->ttbr0, va);
                     if (pe == nullptr || (*pe & 0b11ULL) != kPage) {
@@ -669,7 +1085,12 @@ void pr2_destroy(PersonalReality *mm) {
             uint64_t *l3 = table_at(l3_pa);
             for (uint32_t k = 0; k < kEntriesPerTable; ++k) {
                 if ((l3[k] & 0b11ULL) == kPage) {
-                    page_unref(l3[k] & kAddrMask); // free leaf when last sharer drops
+                    const uint64_t lpa = l3[k] & kAddrMask;
+                    // File page-cache page: drop this address space's reference (last
+                    // one writes the page back to the file + frees it). page_unref
+                    // then no-ops on it (is_fcache_pa skips the heap allocator).
+                    if (is_fcache_pa(lpa)) pr2_fcache_unmap_pa(lpa);
+                    page_unref(lpa); // free leaf when last sharer drops
                 }
             }
             tree_diagram_free_page(l3_pa); // per-process L3 table page
@@ -703,7 +1124,11 @@ void pr2_remove_vma_range(Esper *e, uint64_t lo, uint64_t hi) {
             continue;
         }
         if (lo <= v.start && v.end <= hi) {
-            // Completely covered: free the slot.
+            // Completely covered: free the slot. A Shared VMA drops its reference
+            // to the backing segment here (file_off holds the segment base PA) --
+            // the truncate/split branches keep at least one Shared VMA on the
+            // segment, so they must NOT detach.
+            if (v.kind == VmaKind::Shared) shm_detach_base_pa(v.file_off);
             v.kind = VmaKind::Free;
             v.start = v.end = 0;
             v.file_src = nullptr;
@@ -767,11 +1192,27 @@ void pr2_remove_vma_range(Esper *e, uint64_t lo, uint64_t hi) {
         if (l3e == nullptr) continue;
         const uint64_t pa = *l3e & 0x0000FFFFFFFFF000ULL;
         *l3e = 0;
+        if (is_fcache_pa(pa)) pr2_fcache_unmap_pa(pa); // MAP_SHARED file page: deref + writeback
         page_unref(pa);
         asm volatile("dsb ish" ::: "memory");
         asm volatile("tlbi vaae1is, %0" ::"r"(p >> 12));
     }
     asm volatile("dsb ish; isb" ::: "memory");
+}
+
+// msync(addr, len): flush any file-backed MAP_SHARED (FileShared) pages in the
+// range back to their files without unmapping them. Non-cache pages are no-ops.
+void pr2_msync(Esper *e, uint64_t addr, uint64_t len) {
+    if (e == nullptr || e->mm == nullptr || len == 0) return;
+    Pr2Guard _g;
+    const uint64_t lo = addr & ~kPageMask;
+    const uint64_t hi = (addr + len + kPageMask) & ~kPageMask;
+    for (uint64_t p = lo; p < hi; p += kPageSize) {
+        const uint64_t pe = lookup_l3(e->ttbr0, p);
+        if ((pe & 0b11ULL) != kPage) continue;
+        const uint64_t pa = pe & 0x0000FFFFFFFFF000ULL;
+        if (is_fcache_pa(pa)) pr2_fcache_writeback_pa(pa);
+    }
 }
 
 void pr2_mprotect(Esper *e, uint64_t va, uint64_t len, uint8_t prot) {
@@ -842,10 +1283,21 @@ void pr2_mprotect(Esper *e, uint64_t va, uint64_t len, uint8_t prot) {
         const uint64_t pa = pe & 0x0000FFFFFFFFF000ULL;
         uint64_t *l3e = ensure_l3_entry(e->ttbr0, p);
         if (l3e == nullptr) continue;
-        *l3e = pa | kPage | page_attrs(prot);
+        // Do NOT grant direct write to a shared CoW page (refcount>1, left RO by
+        // fork): mapping it writable in place lets this process mutate the page the
+        // OTHER address space still shares -> cross-process corruption, breaking
+        // fork isolation. Keep such a page RO so the first write faults into
+        // pr2_handle_fault's CoW path, which copies it into a private page. The VMA
+        // prot is already writable (set above), so that copy is authorised.
+        // (shm/device pages report refcount<=1, so they stay writable+shared.)
+        uint8_t pte_prot = prot;
+        if ((prot & kVmaProtW) && page_refcount(pa) > 1) {
+            pte_prot = static_cast<uint8_t>(prot & ~static_cast<uint8_t>(kVmaProtW));
+        }
+        *l3e = pa | kPage | page_attrs(pte_prot);
         asm volatile("dsb ish" ::: "memory");
         asm volatile("tlbi vaae1is, %0" ::"r"(p >> 12));
-        if (prot & kVmaProtX) {
+        if (pte_prot & kVmaProtX) {
             make_exec_coherent(pa); // broadcast I-cache invalidate (SMP)
         }
     }
@@ -925,6 +1377,9 @@ bool pr2_handle_fault(Esper *e, uint64_t far) {
         const uint64_t pa = *l3e & 0x0000FFFFFFFFF000ULL;
         const bool want_write = (v->prot & kVmaProtW) != 0;
         if (want_write && page_refcount(pa) > 1) {
+            // The CoW copy is a brand-new RSS page -- charge it to the cgroup, and
+            // deny (fault the process) if that would exceed memory.max.
+            if (!cgroup_charge_page(e)) return false;
             const uint64_t npa = alloc_page_zeroed();
             if (npa == 0) {
                 return false;
@@ -946,6 +1401,62 @@ bool pr2_handle_fault(Esper *e, uint64_t far) {
         asm volatile("dsb ish; isb" ::: "memory");
         return true;
     }
+    // Device-backed VMA (/dev/fb0): map straight to the framebuffer's physical
+    // memory (base PA in v->file_off) -- no allocation, no refcount (page_ref/
+    // unref skip this PA range). Lets EL0 draw to the screen via mmap. Attrs come
+    // from the VMA prot (RW for a MAP_SHARED fb0), so there's no later write fault.
+    if (v->kind == VmaKind::Device) {
+        const uint64_t dev_pa = v->file_off + (page_va - v->start);
+        // SECURITY (CRITICAL): a Device VMA must only ever map the registered
+        // framebuffer's own physical pages. v->file_off = fb_pa + the raw user mmap
+        // offset, which is unbounded -- without this guard, mmap(/dev/fb0, ..., big
+        // offset/len) would install an EL0-readable/writable PTE over ARBITRARY
+        // kernel RAM (page tables, kernel .text/.data) = EL0->EL1 privilege
+        // escalation + kernel info leak. Reject any page outside [g_devfb_lo,
+        // g_devfb_hi): fault the process instead of mapping out-of-range memory.
+        if (!is_devfb_pa(dev_pa)) return false;
+        *l3e = dev_pa | kPage | page_attrs(v->prot);
+        asm volatile("dsb ish; isb" ::: "memory");
+        return true;
+    }
+    // Shared memory (SysV shm / MAP_SHARED): map straight to the segment's pool
+    // page (base PA in v->file_off). Real RAM, mapped writable + SHARED across
+    // every attaching process + across fork -- no zero-fill (the segment keeps
+    // its contents), no refcount (is_shm_pa skips it), so writes are visible to
+    // all sharers. Like Device but the backing is the shm pool.
+    if (v->kind == VmaKind::Shared) {
+        const uint64_t shm_pa = v->file_off + (page_va - v->start);
+        *l3e = shm_pa | kPage | page_attrs(v->prot);
+        asm volatile("dsb ish; isb" ::: "memory");
+        return true;
+    }
+    // File-backed MAP_SHARED: fault the page in from the shared file page cache,
+    // so every mapper of this (inode, file offset) maps ONE physical page --
+    // writes are mutually visible and flushed to the file on msync / last-unmap.
+    // Falls through to a private demand-paged copy if the cache is exhausted
+    // (still functional, just unshared for that page).
+    if (v->kind == VmaKind::FileShared) {
+        uint32_t fino = v->file_ino;
+        if (fino == 0 && v->file_path[0] != '\0') {
+            fino = pr2_fcache_key_ino(v->file_path); // ext2 inode, or tmpfs inode | high bit
+            if (fino != 0) const_cast<Vma *>(v)->file_ino = fino;
+        }
+        const uint64_t seg_va = v->start + v->seg_pad;
+        const uint64_t off_page = v->file_off + (page_va - seg_va);
+        const uint64_t cpa = pr2_fcache_map(fino, v->file_path, off_page);
+        if (cpa != 0) {
+            *l3e = cpa | kPage | page_attrs(v->prot);
+            asm volatile("dsb ish" ::: "memory");
+            asm volatile("tlbi vaae1is, %0" ::"r"(page_va >> 12));
+            asm volatile("dsb ish; isb" ::: "memory");
+            return true;
+        }
+        // else: cache full -> fall through to the generic private file page below.
+    }
+    // cgroup v2 memory controller: charge this RSS page; if it would exceed the
+    // cgroup's memory.max, deny the fault (the over-limit process faults). Non-
+    // cgroup processes return immediately (one field check).
+    if (!cgroup_charge_page(e)) return false;
     const uint64_t page_pa = alloc_page_zeroed();
     if (page_pa == 0) {
         return false;
@@ -956,7 +1467,8 @@ bool pr2_handle_fault(Esper *e, uint64_t far) {
     // with this 4 KiB page and memcpy just that slice; everything else in the
     // page stays zero (the .bss tail and any pre-segment padding from
     // page-aligning v->start down).
-    if (v->kind == VmaKind::File && (v->file_src != nullptr || v->file_path[0] != '\0')) {
+    if ((v->kind == VmaKind::File || v->kind == VmaKind::FileShared) &&
+        (v->file_src != nullptr || v->file_path[0] != '\0')) {
         const uint64_t seg_va = v->start + v->seg_pad;
         const uint64_t seg_end = seg_va + v->file_size;
         const uint64_t pg_lo = page_va;
@@ -975,8 +1487,34 @@ bool pr2_handle_fault(Esper *e, uint64_t far) {
                 // Demand-paged file mmap: read this page's slice straight from the
                 // filesystem (no whole-file kernel buffer). Bytes not read stay
                 // zero from alloc_page_zeroed (.bss tail / short read at EOF).
-                lateran_pread(v->file_path, src_off,
-                              reinterpret_cast<char *>(dst + dst_off), static_cast<uint32_t>(copy));
+                // Read by a CACHED ext2 inode rather than re-walking file_path
+                // every fault. Re-resolution races with concurrent directory
+                // writes (a sibling dpkg unpack) and transiently fails -> a zero
+                // page was mapped -> SIGILL. Lazily resolve the inode on the first
+                // fault for this VMA (process startup, no churn) and cache it; all
+                // later faults (incl. the late waitpid page, faulted mid-unpack)
+                // read by inode and are immune. file_ino stays 0 for tmpfs/9p.
+                uint32_t fino = v->file_ino;
+                if (fino == 0 && v->file_path[0] != '\0') {
+                    fino = lateran_resolve_disk_ino(v->file_path);
+                    if (fino != 0) const_cast<Vma *>(v)->file_ino = fino; // cache
+                }
+                const int64_t nr = (fino != 0)
+                    ? lateran_pread_ino(fino, src_off,
+                          reinterpret_cast<char *>(dst + dst_off), static_cast<uint32_t>(copy))
+                    : lateran_pread(v->file_path, src_off,
+                          reinterpret_cast<char *>(dst + dst_off), static_cast<uint32_t>(copy));
+                // A transient read failure (-1) must NOT leave a zero page
+                // mapped: an executable page of zeros decodes to an undefined
+                // instruction. The inode is normally cached at VMA creation (calm
+                // state), so this only fires if BOTH that and the lazy re-resolve
+                // failed. Fail the fault ONLY for executable pages (where zeros are
+                // lethal); for data pages a short/zero read is harmless and failing
+                // would needlessly kill the process.
+                if (nr < 0 && (v->prot & kVmaProtX)) {
+                    tree_diagram_free_page(page_pa);
+                    return false;
+                }
             }
         }
         // Executable page just written via the data side: make it coherent for
@@ -1021,6 +1559,17 @@ void pr2_dump_walk(uint64_t l1_pa, uint64_t va) {
     if (!in_ram(l3_pa)) { d::writeln(" (L3 PA out of RAM!)"); return; }
     const uint64_t l3e = table_at(l3_pa)[l3_index(va)];
     d::write(" | L3["); d::dec(l3_index(va)); d::write("]="); d::hex(l3e);
+    if ((l3e & 0b11ULL) == kPage) {
+        const uint64_t leaf_pa = l3e & 0x0000FFFFFFFFF000ULL;
+        if (in_ram(leaf_pa)) {
+            const uint32_t *p = reinterpret_cast<const uint32_t *>(
+                teleport_high_alias(leaf_pa) + (va & 0xFFFu));
+            d::write(" pa="); d::hex(leaf_pa);
+            d::write(" insn@far="); d::hex(p[0]);
+            d::write(","); d::hex(p[1]);
+            d::write(" rc="); d::dec(page_refcount(leaf_pa));
+        }
+    }
     d::writeln("");
 }
 

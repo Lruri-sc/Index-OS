@@ -1,4 +1,5 @@
 #include "index/lateran.hpp"
+#include "index/imaginary_number_district.hpp"
 
 #include "arch/aarch64/cpu.hpp" // arch::this_cpu_id for the re-entrant FsGuard
 #include "drivers/stiyl_magnus.hpp"
@@ -526,6 +527,26 @@ int64_t lateran_pread(const char *name, uint64_t offset, char *buf, uint32_t len
     return -1;
 }
 
+// Read a demand-paged mmap by its cached ext2 inode (set at mmap time), bypassing
+// path resolution -- immune to concurrent directory churn. Only valid for plain
+// ext2-backed mmaps (file_ino==0 means "use the path", e.g. tmpfs/9p).
+int64_t lateran_pread_ino(uint32_t ino, uint64_t offset, char *buf, uint32_t len) {
+    FsGuard _g;
+    if (g_backend == Backend::ext2) return ext2_pread_ino(ino, offset, buf, len);
+    return -1;
+}
+
+// Resolve an mmap path to a STABLE ext2 inode for the per-VMA cache. Returns 0
+// for tmpfs / 9p / proc / non-ext2 paths (their fault path keeps using the path).
+uint32_t lateran_resolve_disk_ino(const char *path) {
+    FsGuard _g;
+    if (tmpfs_owns_path(path)) return 0;
+    if (strip_host_prefix(path) != nullptr) return 0;
+    if (procfs_owns_path(path)) return 0;
+    if (g_backend == Backend::ext2) return ext2_resolve_ino(path);
+    return 0;
+}
+
 int64_t lateran_pwrite(const char *name, uint64_t off, const char *buf, uint32_t len) {
     FsGuard _g;
     // Incremental (offset-based) write so the caller never falls back to the
@@ -716,6 +737,14 @@ bool lateran_stat(const char *path, LateranEntry *out) {
         // all open and read these via fopen, which fstats first.
         if (out == nullptr) return false;
         *out = LateranEntry{};
+        if (procfs_is_fd_link(path)) {
+            // /proc/<pid>/fd/<N>: a symlink to the open file. Report S_IFLNK so
+            // lstat (ls /proc/self/fd) sees a link instead of ENOENT; the target
+            // is resolved by linux_abi.cpp readlinkat.
+            out->mode = 0xA000u | 0777u; // S_IFLNK
+            out->nlink = 1;
+            return true;
+        }
         out->is_dir = procfs_is_dir(path);
         const int64_t sz = out->is_dir ? 0 : procfs_file_size(path);
         if (!out->is_dir && sz < 0) return false; // missing /proc leaf
@@ -793,7 +822,10 @@ bool lateran_chown(const char *path, uint32_t uid, uint32_t gid) {
 
 bool lateran_link(const char *target, const char *link_path) {
     FsGuard _g;
-    if (tmpfs_owns_path(link_path) || tmpfs_owns_path(target)) return false; // tmpfs: no hard links
+    const bool t_tmp = tmpfs_owns_path(target);
+    const bool l_tmp = tmpfs_owns_path(link_path);
+    if (t_tmp && l_tmp) return tmpfs_link(target, link_path); // both in tmpfs (musl sem_open under /dev/shm)
+    if (t_tmp || l_tmp) return false;                         // cross-backend hard link unsupported
     if (g_backend == Backend::ext2) return ext2_link(target, link_path);
     return false;
 }

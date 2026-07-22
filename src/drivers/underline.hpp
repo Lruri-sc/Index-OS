@@ -37,10 +37,14 @@ const Underline &underline_status();
 bool underline_read(const Underline &disk, uint64_t sector, void *buffer,
                     uint32_t bytes = kUnderlineSectorSize);
 
-// Write one 512-byte sector from `buffer` to the disk. Returns false on
-// error/timeout. The buffer must be a full sector; partial updates are
-// read-modify-write at the caller.
-bool underline_write(const Underline &disk, uint64_t sector, const void *buffer);
+// Write `bytes` (a multiple of 512; default one sector) from `buffer` starting
+// at `sector`, in ONE virtio request -- symmetric with underline_read. Writing
+// a whole ext2 block (or a staged run of blocks) as a single request instead of
+// per-sector requests is what makes guest writes (dpkg/tar/apt extraction)
+// fast: each request costs a doorbell + busy-poll round-trip. `buffer` must be
+// physically contiguous over the whole length (kernel static buffers are).
+bool underline_write(const Underline &disk, uint64_t sector, const void *buffer,
+                     uint32_t bytes = kUnderlineSectorSize);
 
 // Arm the virtio-MMIO completion IRQ. Call only AFTER the high-half teleport +
 // scheduler bring-up (enabling it during early boot / across the teleport hung).

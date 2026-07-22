@@ -16,6 +16,7 @@ bool procfs_owns_path(const char *path); // true iff path starts with /proc
 
 int64_t procfs_read_file(const char *path, char *buf, uint32_t cap);
 bool procfs_is_dir(const char *path);
+bool procfs_is_fd_link(const char *path); // /proc/<pid>/fd/<N> -> report S_IFLNK
 uint32_t procfs_list_dir(const char *path, LateranEntry *out, uint32_t max);
 int64_t procfs_file_size(const char *path);
 

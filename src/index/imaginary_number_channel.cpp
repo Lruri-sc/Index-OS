@@ -1,5 +1,6 @@
 #include "index/imaginary_number_channel.hpp"
 
+#include "index/anti_skill.hpp"
 #include "index/esper.hpp"
 #include "index/imaginary_number_district.hpp"
 #include "index/last_order.hpp"
@@ -12,6 +13,19 @@ namespace district = index::imaginary_number_district;
 namespace {
 
 INChannel g_channels[kMaxChannels];
+
+// Per-SLOT ring lock (parallel array, NOT an INChannel field): a shared AF_UNIX fd
+// across fork()/SCM_RIGHTS means two Espers can drive the same ring's producer or
+// consumer end on two CPUs, and rx_head/rx_tail/rx_total are plain (non-atomic)
+// RMWs -> torn indices / lost or duplicated bytes / torn dgram framing. rx_avail is
+// already atomic; the head/tail/total RMWs are not. Keyed to the fixed slot so
+// producer and consumer of one ring take the SAME lock (a sender locks the PEER's
+// slot; a reader locks its own). Kept out of INChannel so the wholesale
+// `c = INChannel{}` reset at alloc/free can never clobber a lock another core is
+// spinning on. BSS-zero == unlocked; no init call needed. NEVER held across
+// linux_ipc_wake (which takes g_esper_lock) and never taken by inc_poll (which runs
+// UNDER g_esper_lock as a park readiness probe): the two locks are never nested.
+AntiSkill g_chan_lock[kMaxChannels];
 
 bool valid(int idx) {
     return idx >= 0 && static_cast<uint32_t>(idx) < kMaxChannels &&
@@ -75,20 +89,21 @@ void rx_put(INChannel &c, uint8_t b) {
     rxa_add(c, 1);
 }
 
+// Write a byte to the ring WITHOUT publishing it (no rxa_add). Used to stage a
+// whole datagram, which is then published atomically with one rxa_add(total) --
+// so the receiver never wakes on a partially-written frame and over-reads it
+// (which underflows rx_avail -> permanent-readable + cross-dgram infoleak).
+void rx_put_staged(INChannel &c, uint8_t b) {
+    c.rx_buf[c.rx_tail] = b;
+    c.rx_tail = (c.rx_tail + 1) % kChannelRxBytes;
+    ++c.rx_total;
+}
+
 uint8_t rx_get(INChannel &c) {
     const uint8_t b = c.rx_buf[c.rx_head];
     c.rx_head = (c.rx_head + 1) % kChannelRxBytes;
     rxa_sub(c, 1);
     return b;
-}
-
-void free_slot(int idx) {
-    INChannel &c = g_channels[idx];
-    // Drop any in-flight SCM_RIGHTS fds that were never received -- each still
-    // holds a backend reference. Mirrors Linux unix_release freeing scm_fp_list.
-    for (uint32_t i = 0; i < c.scm_count; ++i) linux_release_fd_backend(c.scm_pending[i]);
-    c.scm_count = 0;
-    c = INChannel{};
 }
 
 void copy_path(INChannel &c, const char *src, uint32_t plen) {
@@ -165,10 +180,14 @@ int64_t inc_try_recv(int idx, uint8_t *buf, uint32_t cap, bool *peer_gone) {
     INChannel &c = g_channels[idx];
     if (c.kind != ChannelKind::Stream) return -1;
     if (peer_gone) *peer_gone = (c.state == ChannelState::PeerGone);
+    // Lock this slot around the rxa_load + rx_get drain so two readers sharing this
+    // fd (fork/SCM_RIGHTS) can't tear rx_head / double-read a byte.
+    const uint64_t lk = anti_skill_lock_irqsave(g_chan_lock[idx]);
     const uint32_t avail = rxa_load(c); // ACQUIRE: see the sender's published bytes
-    if (avail == 0) return 0;
+    if (avail == 0) { anti_skill_unlock_irqrestore(g_chan_lock[idx], lk); return 0; }
     const uint32_t n = cap > avail ? avail : cap;
     for (uint32_t i = 0; i < n; ++i) buf[i] = rx_get(c);
+    anti_skill_unlock_irqrestore(g_chan_lock[idx], lk);
     return static_cast<int64_t>(n);
 }
 
@@ -252,12 +271,26 @@ int64_t inc_send(int idx, const uint8_t *buf, uint32_t len) {
     if (c.kind != ChannelKind::Stream) return -107; // -ENOTCONN-ish
     if (c.state != ChannelState::Connected) return -32; // -EPIPE
     if (c.peer_idx < 0 || !valid(c.peer_idx)) return -32;
-    INChannel &peer = g_channels[c.peer_idx];
+    const int peer_idx = c.peer_idx;
+    INChannel &peer = g_channels[peer_idx];
+    // Lock the PEER's slot around the space-check + rx_put loop so two writers
+    // sharing this fd can't tear peer.rx_tail/rx_total. Drop BEFORE the wakes
+    // (linux_ipc_wake takes g_esper_lock; the ring lock is a strict leaf).
+    const uint64_t lk = anti_skill_lock_irqsave(g_chan_lock[peer_idx]);
+    // Re-validate the peer UNDER the lock: it may have been closed (kind cleared
+    // to Free) or closed+recycled into an unrelated channel (peer_idx no longer
+    // points back at us) between the capture above and taking the lock. Writing
+    // into a recycled slot would inject bytes into a different channel's ring.
+    if (peer.kind != ChannelKind::Stream || peer.peer_idx != idx) {
+        anti_skill_unlock_irqrestore(g_chan_lock[peer_idx], lk);
+        return -32; // -EPIPE: peer gone
+    }
     const uint32_t free = kChannelRxBytes - rxa_load(peer);
     uint32_t n = len > free ? free : len;
     for (uint32_t i = 0; i < n; ++i) rx_put(peer, buf[i]);
+    anti_skill_unlock_irqrestore(g_chan_lock[peer_idx], lk);
     if (n > 0) {
-        linux_ipc_wake(Esper::IpcWaitKind::ChannelRecv, c.peer_idx);
+        linux_ipc_wake(Esper::IpcWaitKind::ChannelRecv, peer_idx);
         // Also wake pollers: a peer blocked in ppoll/select on this socketpair
         // (e.g. the OpenSSH privsep monitor) parks on PollWait, NOT ChannelRecv.
         // The 100 Hz tick that would otherwise re-poll it is suppressed at idle
@@ -297,14 +330,34 @@ int64_t inc_sendto(int idx, const char *dst_path, uint32_t dst_plen,
     if (target < 0) return -111; // -ECONNREFUSED
     INChannel &peer = g_channels[target];
     const uint32_t need = 4 + c.path_len + len;
-    if (need > kChannelRxBytes - rxa_load(peer)) return -90;
-    // Header: src_path_len(u16) payload_len(u16) src_path[plen] payload[len]
-    rx_put(peer, static_cast<uint8_t>(c.path_len >> 8));
-    rx_put(peer, static_cast<uint8_t>(c.path_len & 0xff));
-    rx_put(peer, static_cast<uint8_t>(len >> 8));
-    rx_put(peer, static_cast<uint8_t>(len & 0xff));
-    for (uint32_t i = 0; i < c.path_len; ++i) rx_put(peer, static_cast<uint8_t>(c.path[i]));
-    for (uint32_t i = 0; i < len; ++i) rx_put(peer, buf[i]);
+    // Lock the target slot around need-check + all staging + the publishing
+    // rxa_add: this makes the WHOLE frame atomic against a SECOND concurrent sender
+    // to the same target (their staged bytes would otherwise interleave in rx_buf
+    // even though each publishes with its own rxa_add). Drop BEFORE the wakes.
+    const uint64_t lk = anti_skill_lock_irqsave(g_chan_lock[target]);
+    // Re-validate under the lock: the target may have been closed+recycled between
+    // find_bound_any_state and taking the lock (a Free/recycled slot must not get
+    // a datagram staged into its ring).
+    if (peer.kind != ChannelKind::Dgram) {
+        anti_skill_unlock_irqrestore(g_chan_lock[target], lk);
+        return -111; // -ECONNREFUSED: target gone
+    }
+    if (need > kChannelRxBytes - rxa_load(peer)) {
+        anti_skill_unlock_irqrestore(g_chan_lock[target], lk);
+        return -90;
+    }
+    // Header: src_path_len(u16) payload_len(u16) src_path[plen] payload[len].
+    // Stage the WHOLE frame unpublished, then publish `need` bytes in one atomic
+    // rxa_add -- so a receiver never wakes on a half-written frame and over-reads
+    // it (which underflows rx_avail -> permanent-readable + cross-dgram infoleak).
+    rx_put_staged(peer, static_cast<uint8_t>(c.path_len >> 8));
+    rx_put_staged(peer, static_cast<uint8_t>(c.path_len & 0xff));
+    rx_put_staged(peer, static_cast<uint8_t>(len >> 8));
+    rx_put_staged(peer, static_cast<uint8_t>(len & 0xff));
+    for (uint32_t i = 0; i < c.path_len; ++i) rx_put_staged(peer, static_cast<uint8_t>(c.path[i]));
+    for (uint32_t i = 0; i < len; ++i) rx_put_staged(peer, buf[i]);
+    rxa_add(peer, need); // single release-add publishes the complete datagram
+    anti_skill_unlock_irqrestore(g_chan_lock[target], lk); // drop BEFORE wakes
     linux_ipc_wake(Esper::IpcWaitKind::ChannelRecv, target);
     linux_ipc_wake(Esper::IpcWaitKind::PollWait, -1); // wake ppoll/select waiters too
     return static_cast<int64_t>(len);
@@ -320,11 +373,33 @@ int64_t inc_recvfrom(int idx, uint8_t *buf, uint32_t cap,
     while (rxa_load(c) == 0 && last_order_ticks() < deadline) {
         asm volatile("yield");
     }
-    if (rxa_load(c) == 0) return 0;
+    // Lock this slot AFTER the bounded yield loop (which must not spin holding a
+    // lock), around the whole header+body drain, so a second concurrent recvfrom on
+    // the same shared fd can't also pass the header check and rx_get the same bytes
+    // (torn rx_head / rx_avail desync). Unlock on every return path.
+    const uint64_t lk = anti_skill_lock_irqsave(g_chan_lock[idx]);
+    if (rxa_load(c) == 0) { anti_skill_unlock_irqrestore(g_chan_lock[idx], lk); return 0; }
 
-    // Read header.
-    const uint16_t plen = (rx_get(c) << 8) | rx_get(c);
-    const uint16_t dlen = (rx_get(c) << 8) | rx_get(c);
+    // Require the full 4-byte header before consuming it. inc_sendto publishes each
+    // datagram atomically (one rxa_add for the whole frame), so a present frame is
+    // always complete -- this is belt-and-suspenders against any producer desync so
+    // a torn/partial frame can never make rx_get underflow rx_avail (~4e9 =
+    // permanently-readable socket + cross-datagram infoleak).
+    if (rxa_load(c) < 4) { anti_skill_unlock_irqrestore(g_chan_lock[idx], lk); return 0; }
+    // Read header bytes in a defined order: each rx_get has a side effect, so the
+    // old `(rx_get<<8)|rx_get` left the high/low byte order unspecified.
+    const uint8_t ph = rx_get(c), pl = rx_get(c);
+    const uint8_t dh = rx_get(c), dl = rx_get(c);
+    const uint16_t plen = static_cast<uint16_t>((ph << 8) | pl);
+    const uint16_t dlen = static_cast<uint16_t>((dh << 8) | dl);
+    // The body (path + payload) must be fully present too; otherwise drain what's
+    // actually buffered instead of over-reading past the ring's published bytes.
+    if (rxa_load(c) < static_cast<uint32_t>(plen) + dlen) {
+        const uint32_t rem = rxa_load(c);
+        for (uint32_t i = 0; i < rem; ++i) (void)rx_get(c);
+        anti_skill_unlock_irqrestore(g_chan_lock[idx], lk);
+        return 0;
+    }
     if (src_path_out != nullptr) {
         const uint32_t take = plen > kChannelPathCap ? kChannelPathCap : plen;
         for (uint32_t i = 0; i < take; ++i) src_path_out[i] = static_cast<char>(rx_get(c));
@@ -338,6 +413,7 @@ int64_t inc_recvfrom(int idx, uint8_t *buf, uint32_t cap,
     uint32_t n = dlen > cap ? cap : dlen;
     for (uint32_t i = 0; i < n; ++i) buf[i] = rx_get(c);
     for (uint32_t i = n; i < dlen; ++i) (void)rx_get(c); // discard tail of truncated dgram
+    anti_skill_unlock_irqrestore(g_chan_lock[idx], lk);
     return static_cast<int64_t>(n);
 }
 
@@ -363,15 +439,31 @@ void inc_close(int idx) {
     if (chan_ref_dec(c.refs) > 0) return;
     // Last reference: notify the peer (if stream) and free the slot.
     if (c.kind == ChannelKind::Stream && c.peer_idx >= 0 && valid(c.peer_idx)) {
-        INChannel &peer = g_channels[c.peer_idx];
+        const int pidx = c.peer_idx;
+        INChannel &peer = g_channels[pidx];
+        // Mutate the peer's link fields under ITS ring lock so a concurrent
+        // inc_send/inc_recv on the peer observes a consistent PeerGone/-1 rather
+        // than a torn intermediate.
+        const uint64_t pk = anti_skill_lock_irqsave(g_chan_lock[pidx]);
         peer.state = ChannelState::PeerGone;
         peer.peer_idx = -1;
+        anti_skill_unlock_irqrestore(g_chan_lock[pidx], pk);
         // Wake the peer: a blocking recv sees EOF, a poller sees POLLHUP. The
         // tickless idle timer won't re-poll it, so wake explicitly.
-        linux_ipc_wake(Esper::IpcWaitKind::ChannelRecv, c.peer_idx);
+        linux_ipc_wake(Esper::IpcWaitKind::ChannelRecv, pidx);
         linux_ipc_wake(Esper::IpcWaitKind::PollWait, -1);
     }
-    free_slot(idx);
+    // Free the slot with the ring zeroed under ITS OWN lock, so a sender that
+    // captured this idx as its peer and is inside its rx_put loop can't race the
+    // struct-clear (cross-channel corruption once the slot is recycled). The SCM
+    // fd release runs FIRST and OUTSIDE the ring lock: linux_release_fd_backend
+    // can recurse into inc_close for a passed unix socket, and holding a ring lock
+    // across that would risk a nested/out-of-order channel-lock acquisition.
+    for (uint32_t i = 0; i < c.scm_count; ++i) linux_release_fd_backend(c.scm_pending[i]);
+    c.scm_count = 0;
+    const uint64_t lk = anti_skill_lock_irqsave(g_chan_lock[idx]);
+    c = INChannel{};
+    anti_skill_unlock_irqrestore(g_chan_lock[idx], lk);
 }
 
 void inc_inc_ref(int idx) {

@@ -46,7 +46,7 @@ constexpr uint64_t kInterruptStatus = 0x060;
 constexpr uint64_t kInterruptAck = 0x064;
 constexpr uint64_t kConfig = 0x100;
 constexpr uint32_t kVirtMmioIntidBase = 48; // virt: virtio-mmio slot i -> INTID 48+i
-constexpr uint8_t kBlkIrqPriority = 0x80;
+[[maybe_unused]] constexpr uint8_t kBlkIrqPriority = 0x80;
 volatile uint32_t g_blk_irq_count = 0;
 uint64_t g_blk_irq_base = 0;
 uint32_t g_blk_irq_intid = 0;
@@ -433,7 +433,8 @@ bool underline_read(const Underline &disk, uint64_t sector, void *buffer,
     return false; // timed out
 }
 
-bool underline_write(const Underline &disk, uint64_t sector, const void *buffer) {
+bool underline_write(const Underline &disk, uint64_t sector, const void *buffer,
+                     uint32_t bytes) {
     if (!disk.present) {
         return false;
     }
@@ -450,7 +451,7 @@ bool underline_write(const Underline &disk, uint64_t sector, const void *buffer)
 
     // Data descriptor: device-readable (no kDescWrite), unlike the read path.
     g_desc[1].addr = phys(const_cast<void *>(buffer));
-    g_desc[1].len = kUnderlineSectorSize;
+    g_desc[1].len = bytes; // multi-sector: device writes bytes/512 sectors at once
     g_desc[1].flags = kDescNext;
     g_desc[1].next = 2;
 

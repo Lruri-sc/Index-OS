@@ -1,5 +1,6 @@
 #include "index/procfs.hpp"
 
+#include "drivers/misaka_mail.hpp" // NIC MAC for /sys/class/net/eth0/address
 #include "drivers/stiyl_magnus.hpp"
 #include "drivers/underline.hpp" // virtio-blk completion IRQ count for /proc/interrupts
 #include "index/dark_matter.hpp"
@@ -58,6 +59,12 @@ uint32_t append_hex64(char *buf, uint32_t cap, uint32_t off, uint64_t v) {
     if (v == 0) { tmp[n++] = '0'; }
     else { while (v && n < sizeof(tmp)) { tmp[n++] = kHex[v & 0xf]; v >>= 4; } }
     while (n-- && off < cap) buf[off++] = tmp[n];
+    return off;
+}
+// Zero-padded to 16 hex digits -- the /proc/<pid>/status SigPnd/SigBlk format.
+uint32_t append_hex64_pad16(char *buf, uint32_t cap, uint32_t off, uint64_t v) {
+    static const char *kHex = "0123456789abcdef";
+    for (int sh = 60; sh >= 0 && off < cap; sh -= 4) buf[off++] = kHex[(v >> sh) & 0xf];
     return off;
 }
 
@@ -186,13 +193,32 @@ uint32_t gen_kmsg(char *buf, uint32_t cap) {
     return district::kmsg_read(buf, cap);
 }
 
-// Walk Espers and return the one matching pid, or nullptr.
+// The pid namespace of the process currently reading /proc (0 = initial). A
+// reader inside a pid-ns sees ns-local pids and only its own namespace's procs.
+static int proc_reader_ns() {
+    const int rs = esper_running_index();
+    Esper *r = rs >= 0 ? esper_at(static_cast<uint32_t>(rs)) : nullptr;
+    return r != nullptr ? r->pid_ns : 0;
+}
+
+// The pid of `target` as visible to the current reader: ns-local if both share a
+// pid-ns, else the global pid. Drives /proc/<pid>/stat field 1 and the ppid.
+uint32_t visible_pid(const Esper *target) {
+    if (target == nullptr) return 0;
+    const int ns = proc_reader_ns();
+    return (ns > 0 && target->pid_ns == ns) ? target->ns_pid : target->pid;
+}
+
+// Walk Espers and return the one matching pid, or nullptr. In a pid-ns the
+// caller's `pid` is ns-local (so cat /proc/2/stat inside a container hits the
+// container's pid 2); the initial namespace matches global pids.
 Esper *esper_by_pid(uint32_t pid) {
+    const int ns = proc_reader_ns();
     for (uint32_t i = 0; i < kMaxEspers; ++i) {
         Esper *e = esper_at(i);
-        if (e != nullptr && e->pid == pid && e->state != EsperState::free) {
-            return e;
-        }
+        if (e == nullptr || e->state == EsperState::free) continue;
+        if (ns > 0) { if (e->pid_ns == ns && e->ns_pid == pid) return e; }
+        else        { if (e->pid == pid) return e; }
     }
     return nullptr;
 }
@@ -218,10 +244,10 @@ uint32_t gen_pid_status(Esper *me, char *buf, uint32_t cap) {
     o = append(buf, cap, o, "\nState:\t");
     o = append(buf, cap, o, me != nullptr ? state_letter(me->state) : "?");
     o = append(buf, cap, o, "\nPid:\t");
-    o = append_u64(buf, cap, o, me != nullptr ? me->pid : 0);
+    o = append_u64(buf, cap, o, visible_pid(me));
     o = append(buf, cap, o, "\nPPid:\t");
     o = append_u64(buf, cap, o, (me != nullptr && me->parent >= 0)
-                                    ? esper_at(static_cast<uint32_t>(me->parent))->pid : 0);
+                                    ? visible_pid(esper_at(static_cast<uint32_t>(me->parent))) : 0);
     o = append(buf, cap, o, "\nUid:\t");
     o = append_u64(buf, cap, o, me != nullptr ? me->uid : 0);
     o = append(buf, cap, o, "\t");
@@ -235,6 +261,28 @@ uint32_t gen_pid_status(Esper *me, char *buf, uint32_t cap) {
     o = append(buf, cap, o, "\t");
     o = append_u64(buf, cap, o, me != nullptr ? me->sgid : 0);
     o = append(buf, cap, o, "\t0\nThreads:\t1\n");
+    // Vm* fields (kB) -- htop/ps RSS columns and memory debuggers read these.
+    // VmRSS overestimates (counts the whole VMA, like /proc/<pid>/stat field 24).
+    uint64_t vsize = 0, vdata = 0, vstk = 0;
+    if (me != nullptr && me->mm != nullptr) {
+        for (uint32_t i = 0; i < me->mm->vma_count; ++i) {
+            const Vma &v = me->mm->vmas[i];
+            if (v.kind == VmaKind::Free) continue;
+            const uint64_t sz = v.end - v.start;
+            vsize += sz;
+            if (v.kind == VmaKind::Brk || v.kind == VmaKind::Anon) vdata += sz;
+            else if (v.kind == VmaKind::Stack) vstk += sz;
+        }
+    }
+    o = append(buf, cap, o, "VmPeak:\t");  o = append_u64(buf, cap, o, vsize / 1024); o = append(buf, cap, o, " kB\n");
+    o = append(buf, cap, o, "VmSize:\t");  o = append_u64(buf, cap, o, vsize / 1024); o = append(buf, cap, o, " kB\n");
+    o = append(buf, cap, o, "VmRSS:\t");   o = append_u64(buf, cap, o, vsize / 1024); o = append(buf, cap, o, " kB\n");
+    o = append(buf, cap, o, "VmData:\t");  o = append_u64(buf, cap, o, vdata / 1024); o = append(buf, cap, o, " kB\n");
+    o = append(buf, cap, o, "VmStk:\t");   o = append_u64(buf, cap, o, vstk  / 1024); o = append(buf, cap, o, " kB\n");
+    // Signal masks (16-hex-digit), the format glibc/strace/gdb parse.
+    o = append(buf, cap, o, "SigPnd:\t");  o = append_hex64_pad16(buf, cap, o, me != nullptr ? me->sig_pending : 0); o = append(buf, cap, o, "\n");
+    o = append(buf, cap, o, "SigBlk:\t");  o = append_hex64_pad16(buf, cap, o, me != nullptr ? me->sig_mask : 0);    o = append(buf, cap, o, "\n");
+    o = append(buf, cap, o, "SigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n");
     return o;
 }
 
@@ -290,6 +338,41 @@ uint32_t gen_pid_cwd(Esper *me, char *buf, uint32_t cap) {
     return append(buf, cap, 0, me->cwd[0] ? me->cwd : "/");
 }
 
+// /proc/<pid>/limits -- the RLIMIT_* table `ulimit -a`, systemd, and glibc read.
+uint32_t gen_pid_limits(Esper *me, char *buf, uint32_t cap) {
+    static const char *kName[16] = {
+        "Max cpu time", "Max file size", "Max data size", "Max stack size",
+        "Max core file size", "Max resident set", "Max processes", "Max open files",
+        "Max locked memory", "Max address space", "Max file locks", "Max pending signals",
+        "Max msgqueue size", "Max nice priority", "Max realtime priority", "Max realtime timeout"};
+    uint32_t o = append(buf, cap, 0, "Limit                     Soft Limit           Hard Limit\n");
+    if (me == nullptr) return o;
+    for (int i = 0; i < 16; ++i) {
+        o = append(buf, cap, o, kName[i]);
+        if (o < cap) buf[o++] = '\t';
+        const uint64_t c = me->rlimits[i].cur, m = me->rlimits[i].max;
+        if (c == ~0ULL) o = append(buf, cap, o, "unlimited"); else o = append_u64(buf, cap, o, c);
+        if (o < cap) buf[o++] = '\t';
+        if (m == ~0ULL) o = append(buf, cap, o, "unlimited"); else o = append_u64(buf, cap, o, m);
+        if (o < cap) buf[o++] = '\n';
+    }
+    return o;
+}
+
+// /proc/<pid>/cgroup -- cgroup v2 single line "0::<path>". cgroup-aware tools
+// (systemd, container runtimes) read this to find a process's cgroup.
+uint32_t gen_pid_cgroup(Esper *me, char *buf, uint32_t cap) {
+    uint32_t o = append(buf, cap, 0, "0::");
+    const char *p = (me != nullptr) ? cgroup_path_for(me->cgroup_id) : "/";
+    // Strip the "/sys/fs/cgroup" mount prefix -> the cgroup-root-relative path.
+    const char *pfx = "/sys/fs/cgroup";
+    uint32_t k = 0; while (pfx[k] && p[k] == pfx[k]) ++k;
+    const char *rel = (pfx[k] == 0) ? p + k : p; // matched whole prefix?
+    o = append(buf, cap, o, (rel[0] != 0) ? rel : "/");
+    if (o < cap) buf[o++] = '\n';
+    return o;
+}
+
 // /proc/<pid>/stat -- the single-line format busybox ps and top parse. Linux
 // has ~52 fields; we fill the leading ones with real values and zero-pad the
 // rest so positional parsers (kernel macro PROC_PID_STAT) stay happy.
@@ -305,7 +388,7 @@ uint32_t gen_pid_cwd(Esper *me, char *buf, uint32_t cap) {
 uint32_t gen_pid_stat(Esper *me, char *buf, uint32_t cap) {
     if (me == nullptr) return 0;
     uint32_t o = 0;
-    o = append_u64(buf, cap, o, me->pid);                            // 1 pid
+    o = append_u64(buf, cap, o, visible_pid(me));                    // 1 pid (ns-local)
     o = append(buf, cap, o, " (");
     o = append(buf, cap, o, me->name[0] ? me->name : "?");
     o = append(buf, cap, o, ") ");
@@ -321,12 +404,14 @@ uint32_t gen_pid_stat(Esper *me, char *buf, uint32_t cap) {
     if (o < cap) buf[o++] = st;                                      // 3 state
     if (o < cap) buf[o++] = ' ';
     const uint32_t ppid = (me->parent >= 0)
-        ? esper_at(static_cast<uint32_t>(me->parent))->pid : 0;
+        ? visible_pid(esper_at(static_cast<uint32_t>(me->parent))) : 0;
     o = append_u64(buf, cap, o, ppid);                               // 4 ppid
     // fields 5..13: nine zeros (pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt)
     for (int i = 0; i < 9; ++i) o = append(buf, cap, o, " 0");
     // field 14 utime, 15 stime, 16 cutime, 17 cstime, 18 priority(20), 19 nice
-    o = append(buf, cap, o, " 0 0 0 0 20 0");
+    o = append(buf, cap, o, " ");
+    o = append_u64(buf, cap, o, me->cpu_ticks); // 14 utime (100Hz ticks) -> top %CPU
+    o = append(buf, cap, o, " 0 0 0 20 0");
     // field 20 num_threads
     o = append(buf, cap, o, " 1");
     // field 21 itrealvalue, 22 starttime
@@ -426,12 +511,73 @@ Esper *self_esper() {
     return (idx >= 0) ? esper_at(static_cast<uint32_t>(idx)) : nullptr;
 }
 
+// /proc/<pid>/fd and /proc/self/fd are directories whose entries are one
+// symlink per open file descriptor. Programs enumerate them to "close all fds"
+// (the closefrom idiom) or to map an fd back to its path (lsof, ttyname).
+// Returns the owning Esper for such a path, else nullptr. (Per-fd READLINK of
+// /proc/.../fd/<N> is resolved separately in linux_abi.cpp readlinkat.)
+int32_t parse_pid_path(const char *path, uint32_t *out_pid, const char **out_leaf); // fwd
+Esper *fd_dir_esper(const char *path) {
+    if (path == nullptr) return nullptr;
+    if (str_eq(path, "/proc/self/fd")) return self_esper();
+    uint32_t pid = 0;
+    const char *leaf = nullptr;
+    if (parse_pid_path(path, &pid, &leaf) == 0 && leaf != nullptr && str_eq(leaf, "fd")) {
+        return esper_by_pid(pid);
+    }
+    return nullptr;
+}
+
 uint32_t gen_self_status(char *buf, uint32_t cap) { return gen_pid_status(self_esper(), buf, cap); }
 uint32_t gen_self_maps(char *buf, uint32_t cap)   { return gen_pid_maps(self_esper(), buf, cap); }
 uint32_t gen_self_cmdline(char *buf, uint32_t cap) { return gen_pid_cmdline(self_esper(), buf, cap); }
 uint32_t gen_self_exe(char *buf, uint32_t cap)    { return gen_pid_exe(self_esper(), buf, cap); }
 uint32_t gen_self_cwd(char *buf, uint32_t cap)    { return gen_pid_cwd(self_esper(), buf, cap); }
 uint32_t gen_self_stat(char *buf, uint32_t cap)   { return gen_pid_stat(self_esper(), buf, cap); }
+uint32_t gen_self_limits(char *buf, uint32_t cap) { return gen_pid_limits(self_esper(), buf, cap); }
+uint32_t gen_self_cgroup(char *buf, uint32_t cap) { return gen_pid_cgroup(self_esper(), buf, cap); }
+
+// ---- /sys (sysfs) ----------------------------------------------------------
+// Minimal synthetic sysfs, riding the same table-driven mechanism as /proc: the
+// handful of files real software actually reads. glibc/libuv fall back to
+// cpu/online for the core count, HotSpot parses transparent_hugepage/enabled,
+// `ip`-style tools enumerate /sys/class/net. NOT owned here: /sys/fs/* (the
+// cgroup v2 tmpfs mount -- tmpfs is checked before procfs in every lateran
+// dispatch anyway) and the /sys root itself.
+
+// "0-N" (or "0" for one cpu): the cpulist format of online/possible/present.
+uint32_t gen_sys_cpu_range(char *buf, uint32_t cap) {
+    const uint32_t cores = misaka_network_online_cpus();
+    uint32_t o = append(buf, cap, 0, "0");
+    if (cores > 1) {
+        o = append(buf, cap, o, "-");
+        o = append_u64(buf, cap, o, cores - 1);
+    }
+    return append(buf, cap, o, "\n");
+}
+// No THP support; the bracketed token is the active mode (what HotSpot parses).
+uint32_t gen_sys_thp_enabled(char *buf, uint32_t cap) {
+    return append(buf, cap, 0, "always madvise [never]\n");
+}
+uint32_t gen_sys_eth0_address(char *buf, uint32_t cap) {
+    const auto &m = drivers::misaka_mail_status();
+    static const char hexd[] = "0123456789abcdef";
+    char s[18];
+    for (uint32_t i = 0; i < 6; ++i) {
+        s[i * 3] = hexd[m.mac[i] >> 4];
+        s[i * 3 + 1] = hexd[m.mac[i] & 0xf];
+        s[i * 3 + 2] = (i < 5) ? ':' : '\0';
+    }
+    uint32_t o = append(buf, cap, 0, s);
+    return append(buf, cap, o, "\n");
+}
+uint32_t gen_sys_lo_address(char *buf, uint32_t cap) { return append(buf, cap, 0, "00:00:00:00:00:00\n"); }
+uint32_t gen_sys_eth0_mtu(char *buf, uint32_t cap) { return append(buf, cap, 0, "1500\n"); }
+uint32_t gen_sys_lo_mtu(char *buf, uint32_t cap) { return append(buf, cap, 0, "65536\n"); }
+uint32_t gen_sys_eth0_operstate(char *buf, uint32_t cap) {
+    return append(buf, cap, 0, drivers::misaka_mail_status().present ? "up\n" : "down\n");
+}
+uint32_t gen_sys_lo_operstate(char *buf, uint32_t cap) { return append(buf, cap, 0, "unknown\n"); }
 
 // ---- dispatch ----
 
@@ -455,6 +601,7 @@ const Entry kEntries[] = {
     {"/proc/stat",       false, gen_stat},
     {"/proc/loadavg",    false, gen_loadavg},
     {"/proc/mounts",     false, gen_mounts},
+    {"/proc/self/mounts", false, gen_mounts}, // df/mount/libmount read the per-process view
     {"/proc/self",       true,  nullptr},
     {"/proc/self/status", false, gen_self_status},
     {"/proc/self/stat",  false, gen_self_stat},   // HotSpot reads this for the primordial stack
@@ -462,6 +609,29 @@ const Entry kEntries[] = {
     {"/proc/self/cmdline", false, gen_self_cmdline},
     {"/proc/self/exe",   false, gen_self_exe},
     {"/proc/self/cwd",   false, gen_self_cwd},
+    {"/proc/self/limits", false, gen_self_limits},
+    {"/proc/self/cgroup", false, gen_self_cgroup},
+    // /sys synthetic subtrees (see the sysfs block above).
+    {"/sys/devices",     true,  nullptr},
+    {"/sys/devices/system", true, nullptr},
+    {"/sys/devices/system/cpu", true, nullptr},
+    {"/sys/devices/system/cpu/online",   false, gen_sys_cpu_range},
+    {"/sys/devices/system/cpu/possible", false, gen_sys_cpu_range},
+    {"/sys/devices/system/cpu/present",  false, gen_sys_cpu_range},
+    {"/sys/kernel",      true,  nullptr},
+    {"/sys/kernel/mm",   true,  nullptr},
+    {"/sys/kernel/mm/transparent_hugepage", true, nullptr},
+    {"/sys/kernel/mm/transparent_hugepage/enabled", false, gen_sys_thp_enabled},
+    {"/sys/class",       true,  nullptr},
+    {"/sys/class/net",   true,  nullptr},
+    {"/sys/class/net/eth0", true, nullptr},
+    {"/sys/class/net/eth0/address",   false, gen_sys_eth0_address},
+    {"/sys/class/net/eth0/mtu",       false, gen_sys_eth0_mtu},
+    {"/sys/class/net/eth0/operstate", false, gen_sys_eth0_operstate},
+    {"/sys/class/net/lo", true, nullptr},
+    {"/sys/class/net/lo/address",   false, gen_sys_lo_address},
+    {"/sys/class/net/lo/mtu",       false, gen_sys_lo_mtu},
+    {"/sys/class/net/lo/operstate", false, gen_sys_lo_operstate},
 };
 constexpr uint32_t kNumEntries = sizeof(kEntries) / sizeof(kEntries[0]);
 
@@ -485,6 +655,8 @@ const PidLeaf kPidLeaves[] = {
     {"cmdline", gen_pid_cmdline},
     {"exe",     gen_pid_exe},
     {"cwd",     gen_pid_cwd},
+    {"limits",  gen_pid_limits},
+    {"cgroup",  gen_pid_cgroup},
 };
 constexpr uint32_t kNumPidLeaves = sizeof(kPidLeaves) / sizeof(kPidLeaves[0]);
 
@@ -509,7 +681,13 @@ int32_t parse_pid_path(const char *path, uint32_t *out_pid, const char **out_lea
 
 bool procfs_owns_path(const char *path) {
     if (path == nullptr) return false;
-    return starts_with(path, "/proc");
+    if (starts_with(path, "/proc")) return true;
+    // Synthetic /sys subtrees (same table mechanism). Deliberately NOT /sys/fs
+    // (the cgroup v2 tmpfs mount; tmpfs is checked before procfs at every
+    // lateran dispatch anyway) and NOT the bare /sys root -- anything else
+    // under /sys keeps falling through to ext2/ENOENT exactly as before.
+    return starts_with(path, "/sys/devices") || starts_with(path, "/sys/kernel") ||
+           starts_with(path, "/sys/class");
 }
 
 int64_t procfs_read_file(const char *path, char *buf, uint32_t cap) {
@@ -538,8 +716,35 @@ bool procfs_is_dir(const char *path) {
         // /proc/<pid> itself: directory if the process exists.
         return esper_by_pid(pid) != nullptr;
     }
+    if (fd_dir_esper(path) != nullptr) return true; // /proc/<pid>/fd, /proc/self/fd
     const Entry *e = find_entry(path);
     return e != nullptr && e->is_dir;
+}
+
+bool procfs_is_fd_link(const char *path) {
+    // True iff path is /proc/<pid>/fd/<N> or /proc/self/fd/<N> for an OPEN fd N.
+    // These are the per-fd symlinks; lateran_stat reports them S_IFLNK so lstat
+    // (ls) doesn't ENOENT, while linux_abi.cpp readlinkat resolves the target.
+    if (path == nullptr) return false;
+    uint32_t len = 0;
+    while (path[len]) ++len;
+    int slash = -1;
+    for (int i = static_cast<int>(len) - 1; i >= 0; --i) {
+        if (path[i] == '/') { slash = i; break; }
+    }
+    if (slash <= 0) return false;
+    const char *tail = path + slash + 1;
+    if (*tail < '0' || *tail > '9') return false;
+    uint32_t n = 0;
+    const char *t = tail;
+    while (*t >= '0' && *t <= '9') { n = n * 10 + static_cast<uint32_t>(*t - '0'); ++t; }
+    if (*t != 0) return false; // the leaf must be a pure number
+    char head[80];
+    if (slash >= static_cast<int>(sizeof(head))) return false;
+    for (int i = 0; i < slash; ++i) head[i] = path[i];
+    head[slash] = 0;
+    Esper *fe = fd_dir_esper(head);
+    return fe != nullptr && n < kMaxFds && fe->fds[n].kind != FdKind::closed;
 }
 
 int64_t procfs_file_size(const char *path) {
@@ -576,6 +781,21 @@ void u64_to_dec(uint64_t v, char *out) {
 uint32_t procfs_list_dir(const char *path, LateranEntry *out, uint32_t max) {
     if (path == nullptr) return 0;
 
+    // /proc/<pid>/fd or /proc/self/fd: one entry per open fd, named by its
+    // decimal number and typed as a symlink (getdents d_type = DT_LNK), matching
+    // Linux. The owning Esper's fd table is the source of truth.
+    if (Esper *fe = fd_dir_esper(path)) {
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < kMaxFds && count < max; ++i) {
+            if (fe->fds[i].kind == FdKind::closed) continue;
+            char nb[16];
+            u64_to_dec(i, nb);
+            count = emit_entry(out, count, max, nb, false);
+            if (count > 0) out[count - 1].mode = 0xA000u | 0777u; // S_IFLNK
+        }
+        return count;
+    }
+
     // /proc/<pid> directory: list the per-process leaves.
     uint32_t pid = 0;
     const char *leaf = nullptr;
@@ -585,14 +805,20 @@ uint32_t procfs_list_dir(const char *path, LateranEntry *out, uint32_t max) {
         for (uint32_t i = 0; i < kNumPidLeaves; ++i) {
             count = emit_entry(out, count, max, kPidLeaves[i].name, false);
         }
+        count = emit_entry(out, count, max, "fd", true); // the fd/ subdirectory
         return count;
     }
 
-    const char *prefix = nullptr;
+    // Any kEntries directory can be listed: its children are the entries one
+    // path level below it. Behaviour for /proc and /proc/self is identical to
+    // the old hardcoded prefixes; this also serves the /sys synthetic dirs.
+    const Entry *de = find_entry(path);
+    if (de == nullptr || !de->is_dir) return 0;
+    char prefix[96];
     uint32_t plen = 0;
-    if (str_eq(path, "/proc")) { prefix = "/proc/"; plen = 6; }
-    else if (str_eq(path, "/proc/self")) { prefix = "/proc/self/"; plen = 11; }
-    else return 0;
+    while (path[plen] != 0 && plen < sizeof(prefix) - 2) { prefix[plen] = path[plen]; ++plen; }
+    prefix[plen++] = '/';
+    prefix[plen] = 0;
 
     uint32_t count = 0;
     for (uint32_t i = 0; i < kNumEntries && count < max; ++i) {
@@ -611,13 +837,20 @@ uint32_t procfs_list_dir(const char *path, LateranEntry *out, uint32_t max) {
         count = emit_entry(out, count, max, rest, kEntries[i].is_dir);
     }
 
+    // /proc/self also has the fd/ subdirectory (not in the static kEntries).
+    if (str_eq(path, "/proc/self")) {
+        count = emit_entry(out, count, max, "fd", true);
+    }
+
     // /proc root: also enumerate live process directories.
     if (str_eq(path, "/proc")) {
+        const int ns = proc_reader_ns();
         for (uint32_t i = 0; i < kMaxEspers && count < max; ++i) {
             Esper *e = esper_at(i);
             if (e == nullptr || e->state == EsperState::free) continue;
+            if (ns > 0 && e->pid_ns != ns) continue; // pid-ns: hide other namespaces
             char buf[16];
-            u64_to_dec(e->pid, buf);
+            u64_to_dec(ns > 0 ? e->ns_pid : e->pid, buf); // ns-local pid in a container
             count = emit_entry(out, count, max, buf, true);
         }
     }

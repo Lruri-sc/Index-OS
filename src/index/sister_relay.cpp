@@ -117,9 +117,14 @@ bool sr_unlock(int idx) {
 int64_t sr_master_write(int idx, const uint8_t *buf, uint32_t len) {
     if (!valid(idx)) return -9; // -EBADF
     SisterRelay &r = g_relays[idx];
+    // Serialize the free-snapshot + tail RMW so a shared master fd (fork/SCM_RIGHTS)
+    // can't tear m2s_tail or overrun; drop BEFORE the wake (ring_lock is a leaf,
+    // never held across linux_ipc_wake which takes g_esper_lock).
+    const uint64_t f = anti_skill_lock_irqsave(r.ring_lock);
     const uint32_t free = kRelayRingBytes - avail_load(r.m2s_avail);
     uint32_t n = len > free ? free : len;
     for (uint32_t i = 0; i < n; ++i) put(r.m2s, r.m2s_head, r.m2s_tail, r.m2s_avail, buf[i]);
+    anti_skill_unlock_irqrestore(r.ring_lock, f);
     if (n > 0) linux_ipc_wake(Esper::IpcWaitKind::PtySlaveRead, idx);
     return n;
 }
@@ -134,6 +139,9 @@ int64_t sr_slave_write(int idx, const uint8_t *buf, uint32_t len) {
     // Mirrors Linux n_tty do_output_char(). c_oflag is the 2nd u32 of termios.
     const uint32_t oflag = *reinterpret_cast<const uint32_t *>(r.termios + 4);
     const bool onlcr = (oflag & 0x1u /*OPOST*/) != 0 && (oflag & 0x4u /*ONLCR*/) != 0;
+    // Serialize the free-snapshot + ONLCR expansion tail RMW against a second
+    // shared-fd writer; drop BEFORE the wake.
+    const uint64_t f = anti_skill_lock_irqsave(r.ring_lock);
     uint32_t free = kRelayRingBytes - avail_load(r.s2m_avail);
     uint32_t consumed = 0; // input bytes accepted (the write() return value)
     uint32_t produced = 0; // ring bytes emitted (incl. inserted CR; keeps the
@@ -153,6 +161,7 @@ int64_t sr_slave_write(int idx, const uint8_t *buf, uint32_t len) {
         ++consumed;
     }
     r.s2m_w += produced; // [WD] total shell output written (ring bytes)
+    anti_skill_unlock_irqrestore(r.ring_lock, f);
     if (produced > 0) linux_ipc_wake(Esper::IpcWaitKind::PtyMasterRead, idx);
     return consumed;
 }
@@ -163,24 +172,32 @@ int64_t sr_master_try_read(int idx, uint8_t *buf, uint32_t cap, bool *peer_gone)
     // EOF only after a slave was actually opened *and* then fully closed;
     // before the first open we keep blocking so the slave still has a chance
     // to wire up (parent reading immediately after fork+exec).
-    const uint32_t av = avail_load(r.s2m_avail);
+    // peer_gone is a best-effort atomic-load hint -> stays outside the lock.
     if (peer_gone) *peer_gone = (r.slave_ever_opened && ref_load(r.slave_refs) == 0 &&
-                                  av == 0);
-    if (av == 0) return 0;
+                                  avail_load(r.s2m_avail) == 0);
+    // Serialize the av-snapshot + head RMW so two shared masters can't tear
+    // s2m_head / double-read a byte.
+    const uint64_t f = anti_skill_lock_irqsave(r.ring_lock);
+    const uint32_t av = avail_load(r.s2m_avail);
+    if (av == 0) { anti_skill_unlock_irqrestore(r.ring_lock, f); return 0; }
     uint32_t n = cap > av ? av : cap;
     for (uint32_t i = 0; i < n; ++i) buf[i] = get(r.s2m, r.s2m_head, r.s2m_tail, r.s2m_avail);
     r.s2m_r += n; // [WD] total shell output the master side (sshd) read out
+    anti_skill_unlock_irqrestore(r.ring_lock, f);
     return static_cast<int64_t>(n);
 }
 
 int64_t sr_slave_try_read(int idx, uint8_t *buf, uint32_t cap, bool *peer_gone) {
     if (!valid(idx)) return -9;
     SisterRelay &r = g_relays[idx];
+    if (peer_gone) *peer_gone = (ref_load(r.master_refs) == 0 && avail_load(r.m2s_avail) == 0);
+    // Serialize the av-snapshot + head RMW against a second shared-slave reader.
+    const uint64_t f = anti_skill_lock_irqsave(r.ring_lock);
     const uint32_t av = avail_load(r.m2s_avail);
-    if (peer_gone) *peer_gone = (ref_load(r.master_refs) == 0 && av == 0);
-    if (av == 0) return 0;
+    if (av == 0) { anti_skill_unlock_irqrestore(r.ring_lock, f); return 0; }
     uint32_t n = cap > av ? av : cap;
     for (uint32_t i = 0; i < n; ++i) buf[i] = get(r.m2s, r.m2s_head, r.m2s_tail, r.m2s_avail);
+    anti_skill_unlock_irqrestore(r.ring_lock, f);
     return static_cast<int64_t>(n);
 }
 

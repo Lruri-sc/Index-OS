@@ -1,6 +1,7 @@
 #include "index/imaginary_number_district.hpp"
 
 #include "drivers/aleister.hpp"
+#include "drivers/ramfb.hpp" // canvas_putc: mirror the console onto the framebuffer
 #include "index/anti_skill.hpp"
 #include "index/esper.hpp"
 #include "index/fortis931.hpp"
@@ -24,6 +25,7 @@ bool g_rx_irq_on = false;
 uint32_t g_fg_pgrp = 0; // 0 = none (job control off / pre-tcsetpgrp)
 bool g_isig = true;     // matches default termios (ISIG on)
 char g_vintr = 3;       // Ctrl-C
+char g_vsusp = 26;      // Ctrl-Z (VSUSP) -> SIGTSTP (job-control stop)
 
 // Serializes whole output items (a string, a number) so concurrent prints from
 // multiple cores cannot interleave mid-token into garbage. Lines from different
@@ -75,11 +77,12 @@ char hex_digit(uint8_t value) {
 void emit_char(char c) {
     drivers::electro_master_putc(g_line, c);
     kmsg_put(c);
+    drivers::canvas_putc(c); // mirror to the framebuffer console (no-op until enabled)
 }
 
 void emit_str(const char *s) {
     drivers::electro_master_write(g_line, s);
-    while (*s) kmsg_put(*s++);
+    for (const char *p = s; *p; ++p) { kmsg_put(*p); drivers::canvas_putc(*p); }
 }
 
 void emit_hex(uint64_t value) {
@@ -192,6 +195,23 @@ uint32_t g_input_tail = 0;
 uint32_t g_input_size = 0;
 AntiSkill g_input_lock;
 
+// ---- evdev mirror: /dev/input/event0 sees every console keystroke as a Linux
+// input_event stream (EV_KEY press + release + EV_SYN report). A serial console
+// gives ASCII bytes, not scancodes, so the key `code` carries the ASCII value --
+// a structurally-valid evdev keyboard backed by the real console input. Shares
+// g_input_lock (both the byte ring and this queue are filled under it from the
+// PL011 RX IRQ and drained from the read/ioctl syscall path).
+struct EvdevEv { uint64_t sec, usec; uint16_t type, code; int32_t value; }; // 24B, matches struct input_event
+constexpr int kEvdevCap = 256;
+EvdevEv g_evdev_q[kEvdevCap];
+int g_ev_head = 0, g_ev_tail = 0, g_ev_size = 0;
+static void ev_push_locked(uint16_t type, uint16_t code, int32_t value) {
+    if (g_ev_size >= kEvdevCap) { g_ev_tail = (g_ev_tail + 1) % kEvdevCap; --g_ev_size; }
+    g_evdev_q[g_ev_head] = EvdevEv{0, 0, type, code, value};
+    g_ev_head = (g_ev_head + 1) % kEvdevCap;
+    ++g_ev_size;
+}
+
 void input_push(char c) {
     const uint64_t f = anti_skill_lock_irqsave(g_input_lock);
     if (g_input_size >= kInputRingSize) {
@@ -203,6 +223,10 @@ void input_push(char c) {
     g_input_ring[g_input_head] = c;
     g_input_head = (g_input_head + 1) % kInputRingSize;
     ++g_input_size;
+    // Mirror to the evdev queue (under the same lock): press, release, SYN_REPORT.
+    ev_push_locked(1 /*EV_KEY*/, static_cast<uint16_t>(static_cast<unsigned char>(c)), 1);
+    ev_push_locked(1 /*EV_KEY*/, static_cast<uint16_t>(static_cast<unsigned char>(c)), 0);
+    ev_push_locked(0 /*EV_SYN*/, 0, 0);
     anti_skill_unlock_irqrestore(g_input_lock, f);
 }
 
@@ -220,6 +244,35 @@ int input_pop() {
 }
 
 } // namespace
+
+// Drain up to `cap` bytes of queued input_events into dst (24 bytes each); returns
+// the byte count (0 if empty). External (called by /dev/input/event0 read) -- the
+// anon-namespace queue/lock above are in this same TU so still reachable.
+int evdev_read(void *dst, int cap) {
+    auto *d = static_cast<uint8_t *>(dst);
+    const uint64_t f = anti_skill_lock_irqsave(g_input_lock);
+    int n = 0;
+    while (g_ev_size > 0 && n + 24 <= cap) {
+        const EvdevEv e = g_evdev_q[g_ev_tail];
+        g_ev_tail = (g_ev_tail + 1) % kEvdevCap; --g_ev_size;
+        for (int i = 0; i < 8; ++i) d[n + i] = (e.sec >> (i * 8)) & 0xff;
+        for (int i = 0; i < 8; ++i) d[n + 8 + i] = (e.usec >> (i * 8)) & 0xff;
+        d[n + 16] = e.type & 0xff; d[n + 17] = (e.type >> 8) & 0xff;
+        d[n + 18] = e.code & 0xff; d[n + 19] = (e.code >> 8) & 0xff;
+        for (int i = 0; i < 4; ++i) d[n + 20 + i] = (static_cast<uint32_t>(e.value) >> (i * 8)) & 0xff;
+        n += 24;
+    }
+    anti_skill_unlock_irqrestore(g_input_lock, f);
+    return n;
+}
+
+// Pending queued input_event count (for non-blocking read / poll readiness).
+int evdev_avail() {
+    const uint64_t f = anti_skill_lock_irqsave(g_input_lock);
+    const int s = g_ev_size;
+    anti_skill_unlock_irqrestore(g_input_lock, f);
+    return s;
+}
 
 int try_read() {
     if (!g_ready) {
@@ -275,6 +328,11 @@ void pl011_rx_irq(void *) {
             delivered = true;
             continue; // consume the byte; never let userland read it
         }
+        if (g_isig && c == g_vsusp && g_fg_pgrp != 0) {
+            fortis931_kill_pgrp(g_fg_pgrp, /*SIGTSTP*/20); // Ctrl-Z stops the fg job
+            delivered = true;
+            continue;
+        }
         input_push(c);
     }
     drivers::electro_master_clear_rx_irq(g_line);
@@ -303,6 +361,7 @@ void enable_rx_irq() {
 void set_fg_pgrp(uint32_t pgrp) { g_fg_pgrp = pgrp; }
 uint32_t get_fg_pgrp() { return g_fg_pgrp; }
 void set_console_isig(bool on, char vintr) { g_isig = on; g_vintr = vintr; }
+void set_console_vsusp(char vsusp) { g_vsusp = vsusp; }
 bool console_isig() { return g_isig; }
 char console_vintr() { return g_vintr; }
 

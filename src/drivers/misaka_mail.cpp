@@ -264,16 +264,33 @@ void net_tx(const uint8_t *frame, uint32_t len) {
 bool net_rx_poll(uint8_t *out, uint32_t cap, uint32_t *len, uint64_t timeout) {
     const uint64_t start = last_order_ticks();
     const uint64_t deadline = start + timeout;
-    // Bound the spin in case the ticks counter is frozen (svc with IRQs masked):
-    // ~50M iterations is roughly the same wall-clock budget as the tick deadline
-    // on TCG.
+    // Bound the wait by CNTPCT (real time), NOT last_order_ticks(): when this runs
+    // inside a syscall with IRQs masked, g_ticks is frozen, so the g_ticks deadline
+    // never arrives and only the huge spin-cap breaks the loop -- ~1s per pump on
+    // TCG. That made antenna_tcp_close's tcp_pump_until spin ~10s per close and
+    // deadlocked a smp=1 close whose peer needs the core (the veth cross-ns close).
+    // CNTPCT advances regardless of interrupt masking, so a real-time deadline is
+    // honoured. `timeout` is in 100 Hz ticks (10 ms each). (See read_cntpct's note.)
+    (void)deadline;
+    uint64_t cnt_now = 0, cnt_freq = 0;
+    asm volatile("mrs %0, cntpct_el0" : "=r"(cnt_now));
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(cnt_freq));
+    const uint64_t cnt_deadline = cnt_now + (cnt_freq / 100) * timeout;
+    // Bound the spin in case CNTPCT is somehow unavailable: ~50M iterations is
+    // roughly the same wall-clock budget as the tick deadline on TCG.
     uint64_t spins = 0;
     constexpr uint64_t kSpinCap = 50ULL * 1000 * 1000;
-    while (last_order_ticks() <= deadline && spins < kSpinCap * (timeout + 1)) {
+    while (spins < kSpinCap * (timeout + 1)) {
         asm volatile("yield" ::: "memory"); // hint to QEMU's TCG vCPU scheduler
         asm volatile("dsb sy" ::: "memory");
         ++spins;
         if (g_rx.used.idx == g_rx_last) {
+            // Ring empty: honor the real-time (CNTPCT) deadline. g_ticks would be
+            // frozen here inside an IRQs-masked syscall, so only CNTPCT can end the
+            // wait when no packet arrives.
+            uint64_t cnt = 0;
+            asm volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+            if (cnt >= cnt_deadline) break;
             continue;
         }
         // Acquire after observing the advanced used.idx, before reading the
@@ -773,6 +790,12 @@ void misaka_mail_set_ip(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
     g_gw_known = false;
 }
 
+bool misaka_mail_get_ip(uint8_t out[4]) {
+    for (int i = 0; i < 4; ++i) out[i] = g_mail.ip[i];
+    // 0.0.0.0 means DHCP hasn't assigned an address yet -> report "no address".
+    return g_mail.ip[0] != 0 || g_mail.ip[1] != 0 || g_mail.ip[2] != 0 || g_mail.ip[3] != 0;
+}
+
 void misaka_mail_ping(const uint8_t ip[4]) {
     if (!g_mail.present) {
         district::writeln("net: no NIC.");
@@ -832,6 +855,48 @@ void misaka_mail_ping(const uint8_t ip[4]) {
     district::writeln("net: no reply (timeout).");
 }
 
+// Raw-socket ICMP send: resolve dst MAC via ARP, build an echo request with the
+// caller's id/seq/payload, queue it. Returns false if no NIC or ARP times out.
+// Backs an EL0 SOCK_RAW/IPPROTO_ICMP socket (userspace `ping`).
+bool misaka_mail_send_icmp(const uint8_t dst_ip[4], uint16_t id, uint16_t seq,
+                           const uint8_t *payload, uint32_t plen) {
+    if (!g_mail.present) return false;
+    const uint8_t *nexthop = same_subnet(dst_ip) ? dst_ip : g_mail.gateway;
+    uint8_t mac[6];
+    if (!arp_resolve(nexthop, mac)) return false;
+    uint8_t out[1600];
+    if (plen > sizeof(out) - 42) plen = sizeof(out) - 42;
+    const uint32_t n = build_icmp(out, mac, dst_ip, 8, id, seq, payload, plen);
+    net_tx(out, n);
+    return true;
+}
+
+// Raw-socket ICMP receive: poll the NIC for an echo REPLY (icmp type 0), writing
+// the IP header + ICMP to `out` (what a SOCK_RAW recvfrom returns) and returning
+// the length, or 0 on timeout. Non-matching frames go through handle_inbound so
+// ARP/inbound pings still work. Writes the reply's source IP to src_ip if non-null.
+int32_t misaka_mail_recv_icmp(uint8_t *out, uint32_t cap, uint8_t *src_ip,
+                              uint32_t timeout_tries) {
+    uint8_t frame[1600];
+    uint32_t flen = 0;
+    for (uint32_t tries = 0; tries < timeout_tries; ++tries) {
+        if (!net_rx_poll(frame, sizeof(frame), &flen, 100)) continue;
+        if (flen >= 34 && rbe16(frame + 12) == kEtherIpv4) {
+            const uint8_t *ipp = frame + 14;
+            const uint32_t ihl = (ipp[0] & 0x0f) * 4;
+            if (ipp[9] == kProtoIcmp && flen >= 14 + ihl + 8 && ipp[ihl] == 0 /*echo reply*/) {
+                const uint32_t iplen = flen - 14;
+                const uint32_t w = iplen < cap ? iplen : cap;
+                for (uint32_t i = 0; i < w; ++i) out[i] = ipp[i];
+                if (src_ip) for (uint32_t i = 0; i < 4; ++i) src_ip[i] = ipp[12 + i];
+                return static_cast<int32_t>(w);
+            }
+        }
+        handle_inbound(frame, flen);
+    }
+    return 0; // timeout
+}
+
 void misaka_mail_serve() {
     if (!g_mail.present) {
         district::writeln("net: no NIC.");
@@ -859,17 +924,19 @@ void misaka_mail_serve() {
 }
 
 bool misaka_mail_send_udp(const uint8_t dst_ip[4], uint16_t src_port,
-                          uint16_t dst_port, const uint8_t *payload, uint32_t plen) {
+                          uint16_t dst_port, const uint8_t *payload, uint32_t plen,
+                          int net_ns) {
     if (!g_mail.present || dst_ip == nullptr) return false;
     if (plen > 1500 - 20 - 8) return false; // single-frame MTU
     // Loopback: route packets to 127.x.x.x or our own address back to the
     // matching Antenna without touching the NIC. Lets the guest run a server
-    // and client in the same kernel.
+    // and client in the same kernel. Delivered within the sender's net_ns so a
+    // fresh network namespace has its own isolated loopback.
     if (dst_ip[0] == 127 ||
         (dst_ip[0] == g_mail.ip[0] && dst_ip[1] == g_mail.ip[1] &&
          dst_ip[2] == g_mail.ip[2] && dst_ip[3] == g_mail.ip[3])) {
         const uint8_t src_ip[4] = {127, 0, 0, 1};
-        return antenna_deliver_udp(src_ip, src_port, dst_port, payload, plen);
+        return antenna_deliver_udp(src_ip, src_port, dst_port, payload, plen, net_ns);
     }
     // Resolve the link-layer next hop: directly to dst on-link, gateway off.
     uint8_t mac[6];
@@ -923,17 +990,29 @@ MisakaUdpCallback misaka_mail_subscribe_udp(uint16_t port, MisakaUdpCallback cb,
 bool misaka_mail_send_tcp(const uint8_t dst_ip[4], uint16_t src_port,
                           uint16_t dst_port, uint8_t flags, uint32_t seq,
                           uint32_t ack, uint16_t window,
-                          const uint8_t *payload, uint32_t plen) {
+                          const uint8_t *payload, uint32_t plen, int net_ns) {
     if (!g_mail.present || dst_ip == nullptr) return false;
     if (plen > 1500 - 20 - 20) return false; // single-frame MSS
-    // Loopback fast-path (see misaka_mail_send_udp for the rationale).
+    // Loopback fast-path (see misaka_mail_send_udp for the rationale). Delivered
+    // within the sender's net_ns so each network namespace has its own lo.
     if (dst_ip[0] == 127 ||
         (dst_ip[0] == g_mail.ip[0] && dst_ip[1] == g_mail.ip[1] &&
          dst_ip[2] == g_mail.ip[2] && dst_ip[3] == g_mail.ip[3])) {
         const uint8_t src_ip[4] = {127, 0, 0, 1};
         antenna_deliver_tcp(src_ip, src_port, dst_port, flags, seq, ack,
-                            payload, plen);
+                            payload, plen, net_ns);
         return true;
+    }
+    // veth TCP forwarding: route dst -> peer's netns like the UDP path. Isolated
+    // to veth IPs (non-veth returns -1 -> SLIRP unchanged).
+    {
+        uint8_t vsrc[4];
+        const int vns = index::antenna_veth_route(dst_ip, net_ns, vsrc);
+        if (vns >= 0) {
+            index::antenna_deliver_tcp(vsrc, src_port, dst_port, flags, seq, ack,
+                                       payload, plen, vns);
+            return true;
+        }
     }
     uint8_t mac[6];
     const uint8_t *target = same_subnet(dst_ip) ? dst_ip : g_mail.gateway;

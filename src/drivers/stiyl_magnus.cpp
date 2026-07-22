@@ -40,7 +40,7 @@ constexpr uint64_t kQueueDriverLow = 0x090;
 constexpr uint64_t kQueueDriverHigh = 0x094;
 constexpr uint64_t kQueueDeviceLow = 0x0a0;
 constexpr uint64_t kQueueDeviceHigh = 0x0a4;
-constexpr uint64_t kConfig = 0x100;
+[[maybe_unused]] constexpr uint64_t kConfig = 0x100;
 
 constexpr uint32_t kStatusAck = 1;
 constexpr uint32_t kStatusDriver = 2;
@@ -172,7 +172,7 @@ uint32_t txn(uint32_t txlen, uint32_t rxcap) {
 // --- 9P2000.L message construction helpers. ---------------------------------
 // Wire format: little-endian u8/u16/u32/u64 + (u16 len, char[len]) strings.
 
-void wr8(uint32_t &o, uint8_t v)  { g_tx[o++] = v; }
+[[maybe_unused]] void wr8(uint32_t &o, uint8_t v)  { g_tx[o++] = v; }
 void wr16(uint32_t &o, uint16_t v) { g_tx[o++] = v & 0xff; g_tx[o++] = v >> 8; }
 void wr32(uint32_t &o, uint32_t v) { wr16(o, v); wr16(o, v >> 16); }
 void wr64(uint32_t &o, uint64_t v) { wr32(o, static_cast<uint32_t>(v));
@@ -197,7 +197,7 @@ uint16_t rd16(uint32_t &o) { uint16_t a = g_rx[o++]; a |= uint16_t(g_rx[o++]) <<
 uint32_t rd32(uint32_t &o) { uint32_t a = rd16(o); a |= uint32_t(rd16(o)) << 16; return a; }
 uint64_t rd64(uint32_t &o) { uint64_t a = rd32(o); a |= uint64_t(rd32(o)) << 32; return a; }
 
-constexpr uint8_t kRlerror   = 7;
+[[maybe_unused]] constexpr uint8_t kRlerror = 7;
 constexpr uint8_t kTlopen    = 12, kRlopen   = 13;
 constexpr uint8_t kTlcreate  = 14, kRlcreate = 15;
 constexpr uint8_t kTgetattr  = 24, kRgetattr = 25;
@@ -208,13 +208,13 @@ constexpr uint8_t kTattach   = 104, kRattach = 105;
 constexpr uint8_t kTwalk     = 110, kRwalk   = 111;
 constexpr uint8_t kTread     = 116, kRread   = 117;
 constexpr uint8_t kTwrite    = 118, kRwrite  = 119;
-constexpr uint8_t kTclunk    = 120, kRclunk  = 121;
+[[maybe_unused]] constexpr uint8_t kTclunk = 120, kRclunk = 121;
 constexpr uint8_t kTremove   = 122, kRremove = 123;
 
 // L_OPEN flags subset we use (Linux open(2) flags forwarded over 9P2000.L).
 constexpr uint32_t kLOpenRdonly = 0;
 constexpr uint32_t kLOpenWronly = 1;
-constexpr uint32_t kLOpenRdwr   = 2;
+[[maybe_unused]] constexpr uint32_t kLOpenRdwr = 2; // completeness of the L_OPEN flag set
 constexpr uint32_t kLOpenCreat  = 0x40;
 constexpr uint32_t kLOpenTrunc  = 0x200;
 
@@ -363,7 +363,14 @@ int64_t do_read(uint32_t fid, uint64_t offset, void *buf, uint32_t count) {
     const uint32_t r = txn(o, kBufSize);
     if (r < 11 || g_rx[4] != kRread) return -1;
     uint32_t ro = 7;
-    const uint32_t got = rd32(ro);
+    uint32_t got = rd32(ro);
+    // Clamp the server-reported byte count to what the response actually carries
+    // (r - 11 data bytes after the 11-byte Rread header, ro now = 11) AND to the
+    // caller's buffer capacity (count). A malicious/buggy 9p server could otherwise
+    // report a huge count and OOB-read g_rx (past the received data) + OOB-write the
+    // destination buffer. (r >= 11 was checked above, so r - 11 does not underflow.)
+    if (got > r - 11) got = r - 11;
+    if (got > count) got = count;
     auto *out = static_cast<uint8_t *>(buf);
     for (uint32_t i = 0; i < got; ++i) out[i] = g_rx[ro + i];
     return got;
