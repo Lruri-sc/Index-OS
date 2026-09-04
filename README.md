@@ -111,7 +111,7 @@ make run-qemu-ext2-share SHARE_DIR=/path/on/host LLVM_PREFIX=/opt/homebrew/opt/l
 
 ---
 
-## 子系统命名（《魔法禁书目录》）
+## 子系统命名
 
 | 子系统 | 角色 |
 | --- | --- |
