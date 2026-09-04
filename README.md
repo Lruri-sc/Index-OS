@@ -3,7 +3,7 @@
 `Index`(代号 *Index Librorum Prohibitorum*）是一个从零写起的 **ARM64 freestanding C++ 操作系统内核**，
 在 **UTM / QEMU `virt` 机器**上启动，并能直接运行**未经修改的 Linux aarch64 二进制**——包括完整的
 **OpenJDK 26（`java` + `javac`）**、**OpenSSH（真机 HVF 上可登录）**、busybox、以及静态/动态链接的 musl 与
-glibc 程序。内核是 C++20 freestanding，子系统沿用《魔法禁书目录》词条命名，硬件事实写在注释里。
+glibc 程序。内核是 C++20 freestanding。
 
 > **运行平台必须用 UTM 的 QEMU 后端**（Apple Silicon 上可开 **HVF** 加速，跑得很快；其它 Mac 用 TCG 仿真）。
 > **不要用 Apple Virtualization 后端**——它的串口是 virtio-console 而非 `virt` 机器的 **PL011**，本内核只驱动
