@@ -65,6 +65,40 @@ static int try_exec(const char *path, uint8_t *buf, uint32_t flen) {
     return (WIFEXITED(st) && WEXITSTATUS(st) == 77) ? 0 : -1;
 }
 
+
+// (D) A *Linux-ABI* ELF (ET_EXEC, so sniff_abi routes it to the Linux loader,
+// not the Index one) whose PT_INTERP names an interpreter that does not exist.
+// This fails LATE -- after the kernel has already committed the new address
+// space -- which is exactly the window where execve used to release the caller's
+// OLD address space before it was sure of success. Pre-fix the child does not
+// come back from execve: it resumes on a freed mm with TTBR0 on the kernel table
+// and dies in a fault loop, so exit(77) never happens.
+static void build_interp_elf(uint8_t *buf, uint32_t flen) {
+    memset(buf, 0, flen);
+    buf[0] = 0x7f; buf[1] = 'E'; buf[2] = 'L'; buf[3] = 'F';
+    buf[4] = 2; buf[5] = 1; buf[6] = 1; buf[7] = 0;
+    w16(buf + 16, 2);          // e_type = ET_EXEC  -> Abi::Linux
+    w16(buf + 18, 183);        // EM_AARCH64
+    w32(buf + 20, 1);
+    w64(buf + 24, 0x400000);   // e_entry
+    w64(buf + 32, 64);         // e_phoff
+    w16(buf + 52, 64);
+    w16(buf + 54, 56);
+    w16(buf + 56, 2);          // 2 phdrs: PT_LOAD + PT_INTERP
+    const uint32_t interp_off = 64 + 56 * 2;
+    const char *ip = "/lib/no-such-interpreter.so";
+    uint32_t iplen = 0; while (ip[iplen]) ++iplen; ++iplen; // include NUL
+    for (uint32_t i = 0; i < iplen; ++i) buf[interp_off + i] = (uint8_t)ip[i];
+    uint8_t *ph = buf + 64;                 // PT_LOAD
+    w32(ph + 0, 1); w32(ph + 4, 5);
+    w64(ph + 8, 0); w64(ph + 16, 0x400000); w64(ph + 24, 0x400000);
+    w64(ph + 32, flen); w64(ph + 40, flen); w64(ph + 48, 0x1000);
+    uint8_t *pi = buf + 64 + 56;            // PT_INTERP
+    w32(pi + 0, 3); w32(pi + 4, 4);
+    w64(pi + 8, interp_off); w64(pi + 16, 0); w64(pi + 24, 0);
+    w64(pi + 32, iplen); w64(pi + 40, iplen); w64(pi + 48, 1);
+}
+
 int main(void) {
     static uint8_t buf[0x10000];
 
@@ -81,12 +115,17 @@ int main(void) {
     build_elf(buf, sizeof buf, 64, 1, 0xfffffff0ULL, 0x1000, 0x100, 0x100);
     if (try_exec("/tmp/badC", buf, sizeof buf) != 0) { printf("ELFGUARD FAIL C (wild p_offset not rejected)\n"); return 1; }
 
+    // (D) Late failure: valid Linux ELF, missing PT_INTERP interpreter. The
+    // caller must survive with execve merely returning an error.
+    build_interp_elf(buf, 0x2000);
+    if (try_exec("/tmp/badD", buf, 0x2000) != 0) { printf("ELFGUARD FAIL D (exec failing AFTER the point of no return killed the caller)\n"); return 1; }
+
     // Sanity: the kernel is still alive and can fork/exec a real program.
     pid_t c = fork();
     if (c == 0) { char *a[] = { (char *)"/bin/true", NULL }; execve("/bin/true", a, (char *[]){ NULL }); _exit(5); }
     int st = 0; waitpid(c, &st, 0);
 
-    unlink("/tmp/badA"); unlink("/tmp/badB"); unlink("/tmp/badC");
+    unlink("/tmp/badA"); unlink("/tmp/badB"); unlink("/tmp/badC"); unlink("/tmp/badD");
     printf("ELFGUARD PASS (crafted ELFs rejected cleanly; kernel intact)\n");
     return 0;
 }

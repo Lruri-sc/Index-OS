@@ -4,8 +4,9 @@ ENTRY(_start)
  * Higher-half link. The kernel is loaded at physical 0x40080000 (UTM/QEMU
  * `virt` RAM 0x40000000 + the ARM64 Image text_offset 0x80000), but it is
  * LINKED at a high virtual address so it runs in the kernel half of the address
- * space. Teleport maps this high range via TTBR1 onto the same physical RAM,
- * and keeps an identity alias via TTBR0 for device MMIO and the boot DTB.
+ * space. Teleport maps this high range via TTBR1 onto the same physical RAM.
+ * (The start needs the same RAM at its physical address as well, via TTBR0, until
+ * each core has reached the high half: teleport_go_high, teleport_settle.)
  *
  * Because a 39-bit translation region only looks at VA[38:0], the high VA's low
  * 39 bits equal the physical address (0x...40080000), so one page table serves
@@ -54,6 +55,10 @@ SECTIONS
         *(.data .data.*)
         *(.got .got.* .got.plt)
     }
+
+    /* Nobody runs constructors here: what a global object says of itself has to be true from the start (constinit). */
+    .init_array : { *(.init_array .init_array.* .ctors .ctors.*) }
+    ASSERT(SIZEOF(.init_array) == 0, "a global object wants a constructor to be run, and nobody does that: make it constinit")
 
     .bss (NOLOAD) : ALIGN(16) {
         __bss_start = .;

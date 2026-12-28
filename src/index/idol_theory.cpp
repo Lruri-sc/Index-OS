@@ -1,5 +1,6 @@
 #include "index/idol_theory.hpp"
 
+#include "arch/aarch64/cpu.hpp"
 #include "index/imaginary_number_district.hpp"
 #include "index/mmio.hpp"
 
@@ -16,7 +17,7 @@ namespace {
 constexpr uint64_t kPl031Base = 0x09010000;
 constexpr uint64_t kPl031Dr = 0x00; // RTC data register (u32 seconds)
 
-// Anchor: we read the RTC once and remember the CNTPCT value at the moment of
+// Anchor: we read the RTC once and remember the CNTVCT value at the moment of
 // that read. Subsequent epoch queries add (now_cntpct - anchor_cntpct) / freq.
 uint64_t g_anchor_seconds = 0;
 uint64_t g_anchor_cntpct = 0;
@@ -24,9 +25,7 @@ uint64_t g_cntfrq = 0;
 bool g_ready = false;
 
 uint64_t read_cntpct() {
-    uint64_t v = 0;
-    asm volatile("mrs %0, cntpct_el0" : "=r"(v));
-    return v;
+    return arch::counter();
 }
 
 uint64_t read_cntfrq() {

@@ -24,6 +24,12 @@ void misaka_network_bring_up_secondaries(const ArtificialHeaven &heaven,
 // Number of cores currently online in the network (>= 1).
 uint32_t misaka_network_online_cpus();
 
+// Every one of these CPUs has made a memory barrier when this comes back, whatever it was doing (and synchronised its
+// instructions, if it goes on with a program). No lock may be held: one of them may be waiting for that with its interrupts masked.
+void misaka_network_barrier(uint32_t cpus);
+// The machine stands still for good: this CPU, and all others at their next interrupt. No lock is held.
+[[noreturn]] void misaka_network_halts();
+
 // Print the per-core roster: each online core's id, MPIDR, and current Sister.
 void misaka_network_smp_report();
 
@@ -73,8 +79,8 @@ uint64_t misaka_network_shared_counter();
 uint64_t misaka_network_level_upper_count();
 
 // While set, timer ticks preempt EL0 user processes (via `hook`) instead of
-// switching Sisters. usermode registers the hook and toggles the mode.
-void misaka_network_set_user_tick(void (*hook)(uint64_t *frame));
+// switching Sisters. Only a regular timer tick charges a scheduling slice.
+void misaka_network_set_user_tick(void (*hook)(uint64_t *frame, bool charge));
 void misaka_network_set_user_mode(bool active);
 bool misaka_network_user_mode_active();
 

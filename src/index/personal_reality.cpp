@@ -1,18 +1,16 @@
 #include "index/personal_reality.hpp"
 
 #include "index/esper.hpp"
+#include "index/personal_reality_v2.hpp"
 #include "index/teleport.hpp"
+#include "index/tree_diagram.hpp"
 
 namespace index {
 
 namespace {
 
-constexpr uint64_t kPageSize = 4096;
-constexpr uint32_t kEntriesPerTable = 512;
-constexpr uint32_t kPagesPerProc = 14; // L1 + L2 + L3 + up to 8 code + 4 stack
-constexpr uint32_t kTableBase = 3;     // pool pages 0,1,2 are L1,L2,L3
-constexpr uint32_t kMaxCodePages = 7;
-constexpr uint32_t kStackPages = 4;
+constexpr uint64_t kPageSize = 4096, kAddress = 0x0000FFFFFFFFF000ULL;
+constexpr uint32_t kMaxCodePages = 7, kStackPages = 4;
 
 // Descriptor bits (4 KiB granule), matching Teleport's MAIR (index 1 = Normal).
 constexpr uint64_t kTable = 0b11ULL;
@@ -26,149 +24,99 @@ constexpr uint64_t kUxn = 1ULL << 54;
 
 // EL0 code: read/write/execute at EL0 (kernel loads it, EL0 runs it); EL1 cannot
 // execute it. EL0 stack: read/write, never execute.
-constexpr uint64_t kUserCodeAttr = kAttrNormal | kApRwBoth | kShInner | kAf | kPxn;
+constexpr uint64_t kUserCodeAttr = kAttrNormal | kApRwBoth | kShInner | kAf | kPxn | kNotGlobal;
 constexpr uint64_t kUserStackAttr = kUserCodeAttr | kUxn;
 
-// One 4 KiB-aligned page pool, partitioned per Esper slot. Pool pages live in
-// kernel .bss: the kernel writes them via their (high-half) VA, while the
-// process sees them at low VAs through its private TTBR0.
-alignas(4096) uint8_t g_pool[kMaxEspers * kPagesPerProc][kPageSize];
+void *seen(uint64_t pa) { return reinterpret_cast<void *>(teleport_high_alias(pa)); }
+uint64_t *table(uint64_t pa) { return static_cast<uint64_t *>(seen(pa)); }
+// The last of the three tables: it says what is at each of the lowest 512 pages.
+uint64_t *lowest(uint64_t ttbr0) { return table(table(table(ttbr0)[0] & kAddress)[0] & kAddress); }
 
-uint8_t *pool_va(uint32_t slot, uint32_t page) {
-    return g_pool[slot * kPagesPerProc + page];
+uint64_t blank() { // 0: there is no memory
+    const uint64_t pa = tree_diagram_alloc_page();
+    if (pa != 0) __builtin_memset(seen(pa), 0, kPageSize);
+    return pa;
 }
 
-uint64_t to_phys(const void *va) {
-    return reinterpret_cast<uint64_t>(va) & ~kHighHalfBase;
-}
-
-uint64_t *as_table(uint8_t *page) {
-    return reinterpret_cast<uint64_t *>(page);
-}
-
-void zero_page(uint8_t *p) {
-    for (uint32_t i = 0; i < kPageSize; ++i) {
-        p[i] = 0;
+// One with nothing in it. false: there is no memory, or no number.
+bool open(uint64_t *ttbr0, uint32_t *space) {
+    uint64_t pages[3];
+    bool all = true;
+    for (uint64_t &p : pages) all = (p = blank()) != 0 && all;
+    const uint32_t number = all ? pr2_take_number() : 0;
+    if (number == 0) {
+        for (const uint64_t p : pages) if (p != 0) tree_diagram_free_page(p);
+        return false;
     }
+    table(pages[0])[0] = pages[1] | kTable;
+    table(pages[1])[0] = pages[2] | kTable;
+    *ttbr0 = pages[0];
+    *space = number;
+    return true;
 }
 
 } // namespace
 
-PersonalRealityV1 personal_reality_build(uint32_t slot, const uint8_t *image,
-                                       uint64_t image_size) {
-    PersonalRealityV1 pr;
-    if (slot >= kMaxEspers) {
-        return pr;
-    }
-    const uint32_t code_pages =
-        static_cast<uint32_t>((image_size + kPageSize - 1) / kPageSize);
-    if (code_pages > kMaxCodePages) {
-        return pr; // image too large for a slot
-    }
-
-    uint8_t *l1 = pool_va(slot, 0);
-    uint8_t *l2 = pool_va(slot, 1);
-    uint8_t *l3 = pool_va(slot, 2);
-    zero_page(l2);
-    zero_page(l3);
-    // Inherit the kernel's mappings (so the kernel's own low-VA stack/data stay
-    // valid at EL1 while this TTBR0 is active), then override entry 0 with this
-    // process's private low 1 GiB. Kernel entries are EL1-only, so EL0 cannot
-    // reach them -- the process is still isolated.
-    const uint64_t *kl1 = teleport_kernel_l1();
-    for (uint32_t i = 0; i < kEntriesPerTable; ++i) {
-        as_table(l1)[i] = kl1[i];
-    }
-    as_table(l1)[0] = to_phys(l2) | kTable; // VA 0..1GiB -> private L2
-    as_table(l2)[0] = to_phys(l3) | kTable; // VA 0..2MiB -> L3
-
-    // Map the program image at kUserCodeBase, copying it into private pages.
-    for (uint32_t i = 0; i < code_pages; ++i) {
-        uint8_t *page = pool_va(slot, kTableBase + i);
-        zero_page(page);
-        const uint64_t off = static_cast<uint64_t>(i) * kPageSize;
-        for (uint64_t b = 0; b < kPageSize && off + b < image_size; ++b) {
-            page[b] = image[off + b];
+bool personal_reality_build(Esper &e, const uint8_t *image, uint64_t size) {
+    const uint64_t code = (size + kPageSize - 1) / kPageSize;
+    uint64_t ttbr0 = 0;
+    uint32_t space = 0;
+    if (code > kMaxCodePages || !open(&ttbr0, &space)) return false;
+    for (uint64_t i = 0; i < code + kStackPages; ++i) {
+        const bool stack = i >= code;
+        const uint64_t page = blank();
+        if (page == 0) {
+            personal_reality_drop(ttbr0, space);
+            return false;
         }
-        const uint64_t va = kUserCodeBase + off;
-        as_table(l3)[(va >> 12) & 0x1ff] = to_phys(page) | kPage | kUserCodeAttr;
-        if (i == 0) {
-            pr.code_phys = to_phys(page);
-        }
+        const uint64_t va = stack ? kUserStackTop - (code + kStackPages - i) * kPageSize : kUserCodeBase + i * kPageSize;
+        lowest(ttbr0)[va / kPageSize] = page | kPage | (stack ? kUserStackAttr : kUserCodeAttr);
+        if (stack) continue;
+        const uint64_t off = i * kPageSize;
+        __builtin_memcpy(seen(page), image + off, size - off < kPageSize ? size - off : kPageSize);
+        pr2_make_exec_coherent(page);
     }
-
-    // Map the stack just below kUserStackTop.
-    for (uint32_t i = 0; i < kStackPages; ++i) {
-        uint8_t *page = pool_va(slot, kTableBase + code_pages + i);
-        zero_page(page);
-        const uint64_t va = kUserStackTop - static_cast<uint64_t>(kStackPages - i) * kPageSize;
-        as_table(l3)[(va >> 12) & 0x1ff] = to_phys(page) | kPage | kUserStackAttr;
-    }
-
-    // The code pages were written through the data side; make them executable.
-    asm volatile("dsb ish" ::: "memory");
-    asm volatile("ic iallu" ::: "memory");
-    asm volatile("dsb ish; isb" ::: "memory");
-
-    pr.ttbr0 = to_phys(l1);
-    pr.code_pages = code_pages;
-    pr.valid = true;
-    return pr;
+    personal_reality_drop(e.ttbr0, e.space); // (of the program before)
+    e.ttbr0 = ttbr0;
+    e.space = space;
+    return true;
 }
 
-PersonalRealityV1 personal_reality_fork(uint32_t parent_slot, uint32_t child_slot,
-                                      uint32_t code_pages) {
-    PersonalRealityV1 pr;
-    if (parent_slot >= kMaxEspers || child_slot >= kMaxEspers ||
-        code_pages > kMaxCodePages) {
-        return pr;
+bool personal_reality_fork(const Esper &parent, Esper &child) {
+    if (!open(&child.ttbr0, &child.space)) return false;
+    const uint64_t *const from = lowest(parent.ttbr0);
+    uint64_t *const to = lowest(child.ttbr0);
+    for (uint32_t i = 0; i < 512; ++i) {
+        if (from[i] == 0) continue;
+        const uint64_t page = tree_diagram_alloc_page();
+        if (page == 0) return false;
+        __builtin_memcpy(seen(page), seen(from[i] & kAddress), kPageSize);
+        if ((from[i] & kUxn) == 0) pr2_make_exec_coherent(page);
+        to[i] = (from[i] & ~kAddress) | page;
     }
+    return true;
+}
 
-    uint8_t *l1 = pool_va(child_slot, 0);
-    uint8_t *l2 = pool_va(child_slot, 1);
-    uint8_t *l3 = pool_va(child_slot, 2);
-    zero_page(l2);
-    zero_page(l3);
-    const uint64_t *kl1 = teleport_kernel_l1();
-    for (uint32_t i = 0; i < kEntriesPerTable; ++i) {
-        as_table(l1)[i] = kl1[i];
-    }
-    as_table(l1)[0] = to_phys(l2) | kTable;
-    as_table(l2)[0] = to_phys(l3) | kTable;
+uint64_t personal_reality_at(const Esper &e, uint64_t va) {
+    if (e.space == 0 || va >= 512 * kPageSize) return 0;
+    const uint64_t entry = lowest(e.ttbr0)[va / kPageSize];
+    return entry != 0 ? (entry & kAddress) | (va & (kPageSize - 1)) : 0;
+}
 
-    // Copy the parent's code pages into the child's, mapped at the same VAs.
-    for (uint32_t i = 0; i < code_pages; ++i) {
-        uint8_t *src = pool_va(parent_slot, kTableBase + i);
-        uint8_t *dst = pool_va(child_slot, kTableBase + i);
-        for (uint32_t b = 0; b < kPageSize; ++b) {
-            dst[b] = src[b];
-        }
-        const uint64_t va = kUserCodeBase + static_cast<uint64_t>(i) * kPageSize;
-        as_table(l3)[(va >> 12) & 0x1ff] = to_phys(dst) | kPage | kUserCodeAttr;
-        if (i == 0) {
-            pr.code_phys = to_phys(dst);
-        }
-    }
-
-    // Copy the parent's stack pages the same way.
-    for (uint32_t i = 0; i < kStackPages; ++i) {
-        uint8_t *src = pool_va(parent_slot, kTableBase + code_pages + i);
-        uint8_t *dst = pool_va(child_slot, kTableBase + code_pages + i);
-        for (uint32_t b = 0; b < kPageSize; ++b) {
-            dst[b] = src[b];
-        }
-        const uint64_t va = kUserStackTop - static_cast<uint64_t>(kStackPages - i) * kPageSize;
-        as_table(l3)[(va >> 12) & 0x1ff] = to_phys(dst) | kPage | kUserStackAttr;
-    }
-
-    asm volatile("dsb ish" ::: "memory");
-    asm volatile("ic iallu" ::: "memory");
-    asm volatile("dsb ish; isb" ::: "memory");
-
-    pr.ttbr0 = to_phys(l1);
-    pr.code_pages = code_pages;
-    pr.valid = true;
-    return pr;
+void personal_reality_drop(uint64_t ttbr0, uint32_t space) {
+    if (space == 0) return;
+    uint64_t live;
+    asm volatile("mrs %0, ttbr0_el1" : "=r"(live));
+    if ((live & kAddress) == ttbr0) teleport_enter(teleport_nobody()); // (this CPU is in it, if its program calls exec())
+    teleport_forget(space);
+    uint64_t *const last = lowest(ttbr0);
+    for (uint32_t i = 0; i < 512; ++i)
+        if (last[i] != 0) tree_diagram_free_page(last[i] & kAddress);
+    const uint64_t second = table(ttbr0)[0] & kAddress;
+    tree_diagram_free_page(table(second)[0] & kAddress);
+    tree_diagram_free_page(second);
+    tree_diagram_free_page(ttbr0);
+    pr2_give_number(space);
 }
 
 } // namespace index

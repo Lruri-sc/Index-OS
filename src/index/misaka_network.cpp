@@ -1,3 +1,4 @@
+#include "index/book_of_the_law.hpp"
 #include "index/misaka_network.hpp"
 
 #include "arch/aarch64/cpu.hpp"
@@ -6,11 +7,12 @@
 #include "drivers/othinus.hpp"
 #include "index/aiwass.hpp"                   // [WD] aiwass_report
 #include "index/anti_skill.hpp"
-#include "index/antenna.hpp"                  // [WD] antenna_report
+#include "index/railgun.hpp"
 #include "index/esper.hpp"
 #include "index/imaginary_number_channel.hpp" // [WD] inc_report
 #include "index/imaginary_number_district.hpp"
 #include "index/imprimatur.hpp"
+#include "index/johanns_pen.hpp"
 #include "index/judgement.hpp"
 #include "index/last_order.hpp"
 #include "index/radio_noise.hpp"
@@ -92,7 +94,7 @@ AntiSkill g_sched_lock;
 
 alignas(16) uint8_t g_stacks[kMaxSisters][kStackSize];      // spawned Sister stacks
 alignas(16) uint8_t g_secondary_stacks[kMaxCpus][kSecondaryStackSize]; // secondaries' kernel stacks (run EL0 syscalls)
-Sister g_sisters[kMaxSisters];
+constinit Sister g_sisters[kMaxSisters] = {};
 PerCpu g_percpu[kMaxCpus];
 uint32_t g_count = 0;
 
@@ -204,26 +206,11 @@ void spawn(void (*entry)(void *), void *arg, const char *name, uint8_t level) {
     for (uint32_t i = 0; i < kCtxWords; ++i) {
         s.context[i] = 0;
     }
-    // Run every Sister entirely in the kernel high half (TTBR1): entry code, the
-    // trampoline return address, and the stack. spawn() is usually called while
-    // the boot core still executes kmain at LOW/identity VAs, so &entry,
-    // &sister_trampoline and &g_stacks[slot] come out as LOW aliases -- a Sister
-    // launched from them runs kernel code and pushes its kernel stack through
-    // TTBR0. When that Sister then runs an EL0 Esper (the idle Sisters call
-    // el0_try_run_one) and the Esper traps to EL1, TTBR0 is the Esper's page
-    // table, so the kernel's low code/stack VAs resolve through IT -> kernel
-    // return addresses get written into the Esper's user pages and kernel fetches
-    // go wild (the intermittent SMP EL0-bad-PC / cpu-N wild-jump corruption).
-    // Forcing the high aliases makes kernel execution independent of TTBR0,
-    // matching the secondaries (secondary_main) and mainstream kernels (the
-    // kernel lives in TTBR1; TTBR0 is purely the user address space). `arg` is
-    // left as-is: it is opaque data (often null / a non-pointer), not code.
-    s.context[kCtxX19] = teleport_high_alias(reinterpret_cast<uint64_t>(entry));
+    // (All of these are addresses in the high half, as everything of the kernel's is.)
+    s.context[kCtxX19] = reinterpret_cast<uint64_t>(entry);
     s.context[kCtxX20] = reinterpret_cast<uint64_t>(arg);
-    s.context[kCtxLr] = teleport_high_alias(reinterpret_cast<uint64_t>(&sister_trampoline));
-    const uint64_t top =
-        teleport_high_alias(reinterpret_cast<uint64_t>(g_stacks[slot] + kStackSize));
-    s.context[kCtxSp] = top & ~uint64_t(0xF);
+    s.context[kCtxLr] = reinterpret_cast<uint64_t>(&sister_trampoline);
+    s.context[kCtxSp] = reinterpret_cast<uint64_t>(g_stacks[slot] + kStackSize) & ~uint64_t(0xF);
     s.state = State::ready;
     s.base_level = level;
     s.level = level;
@@ -281,7 +268,7 @@ void resched() {
 // While EL0 user processes are running (only on the boot core), the timer must
 // preempt *Espers* (via the saved IRQ frame), not switch Sisters. usermode
 // registers that hook here.
-void (*g_user_tick)(uint64_t *frame) = nullptr;
+void (*g_user_tick)(uint64_t *frame, bool charge) = nullptr;
 bool g_user_mode = false;
 
 // Reschedule IPI (GICv3 SGI 0). The handler itself is a near no-op: the value
@@ -292,9 +279,26 @@ bool g_user_mode = false;
 // counter proving SGIs actually arrive on the target core.
 constexpr uint32_t kReschedSgi = 0;
 volatile uint64_t g_resched_ipi_count = 0;
-void resched_ipi_handler(void *) {
+bool resched_ipi_handler(void *) {
     __atomic_fetch_add(&g_resched_ipi_count, 1, __ATOMIC_RELAXED);
+    return true;
 }
+
+// How many have wanted a barrier of this CPU, and how many of them have it. A CPU makes them for others at every interrupt,
+// and while it waits for its own: two that want one of each other do not wait for ever.
+struct alignas(64) Barriers {
+    uint32_t wanted = 0, made = 0;
+};
+Barriers g_barriers[kMaxCpus];
+void make_barrier() {
+    Barriers &b = g_barriers[arch::this_cpu_id()];
+    const uint32_t wanted = __atomic_load_n(&b.wanted, __ATOMIC_ACQUIRE);
+    if (wanted == b.made) return; // (nobody else writes that)
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&b.made, wanted, __ATOMIC_RELEASE);
+}
+
+bool g_halted = false; // (misaka_network_halts())
 
 // The after-EOI hook: route the timer tick to the right scheduler. Boot core
 // drains virtio-net (vmnet single-core RX path). Any core preempts its running
@@ -302,11 +306,11 @@ void resched_ipi_handler(void *) {
 // frame is an EL1 (kernel/idle) interrupt, so calling it on an idle secondary
 // is a safe no-op; on a secondary running an Esper it round-robins to the next
 // runnable one for that cpu.
-// Defined in kernel.cpp's exception_report: once any core takes a fatal
-// exception we stop emitting [WD] so the crash backtrace is the last clean
-// thing on the console (instead of being buried under recurring [WD] blocks).
-extern "C" volatile bool g_panicked;
-void network_tick(uint64_t *frame) {
+void network_tick(uint64_t *frame, uint32_t intid) {
+    if (__atomic_load_n(&g_halted, __ATOMIC_RELAXED)) arch::halt();
+    make_barrier();
+    law_moment();
+    imaginary_number_district::flush();
     if (arch::this_cpu_id() == 0) {
         // Kernel-stack overflow guard: cheap canary scan every tick (~40 stacks
         // x 2 loads). A clobbered bottom canary means that stack overran -- log
@@ -327,99 +331,47 @@ void network_tick(uint64_t *frame) {
                 }
             }
         }
-        drivers::misaka_mail_drain();
-        // [SkillOut] Reclaim one signal-killed corpse whose space strip was
-        // deferred because a core still referenced it at kill time. No-op scan
-        // on ordinary ticks; never spins (only takes unreferenced corpses).
-        skill_out_sweep_one();
-        // Generic poll wakeup: a tick may have ingested socket data; even when
-        // it hasn't, parked ppoll/pselect waiters must re-check periodically
-        // (mirrors Linux poll() being driven by the scheduler + softirqs).
-        linux_ipc_wake(Esper::IpcWaitKind::PollWait, -1);
-        // Same for epoll_pwait: a timerfd registered in an epoll set becomes
-        // readable purely by CNTPCT advancing (no producer event, no IRQ), so a
-        // parked epoll waiter must be re-kicked every tick to re-scan + honour its
-        // timeout -- without this an epoll on a timerfd hangs forever (SMP=1 froze).
-        linux_ipc_wake(Esper::IpcWaitKind::EpollWait, -1);
-        // [WD] Hang diagnosis: while a TCP connection is live (not just the
-        // listen socket -- antenna_has_active_socket excludes Listen), snapshot
-        // every esper's wait state + the pty rings + sockets every ~2 s. The
-        // dump appearing at all also proves CPU0 is still ticking (vs a wedged
-        // core). Silent when no connection. Remove once the pty hang is fixed.
-        // Keep large downloads (apt) from stalling on HVF: while a TCP connection
-        // is live, re-ring the virtio-net RX doorbell each tick to force a vm-exit
-        // so qemu's main loop gets the BQL, runs SLIRP, and delivers pending RX.
-        // Without this a busy-spinning guest (apt http recv + doorbell-poll ext2
-        // write) starves qemu's main thread and the download stalls. This is the
-        // clean replacement for the old [WD] console-dump, which inadvertently
-        // supplied these vm-exit kicks -- disabling that dump made apt-get update
-        // stall at "Get:1 InRelease". (The verbose [WD] esper-state dump for the
-        // pty hang is gone; that hang is fixed.)
-        if (!g_panicked && antenna_has_active_socket()) {
-            // Re-ring the virtio-net RX doorbell each tick while a TCP socket is
-            // live: a vm-exit that lets qemu deliver any SLIRP-buffered RX into the
-            // ring (we drain it just above). Got apt-get update's download flowing
-            // from "Get:1" to ~97% of InRelease. (The remaining ~3% is the server
-            // truncating apt's connection -- busybox wget completes the same 270KB
-            // download over this same TCP stack, so it is NOT an Index TCP bug; see
-            // apt-chroot.md part8.)
-            drivers::misaka_mail_kick_rx();
-            // NOTE: the *tail* of a large real-mirror download (apt InRelease ~97%
-            // / "261KB" stall) is delivered unreliably while the reader is parked:
-            // virtio-net RX IRQ is gated off on HVF GICv3 (enabling SPI 35-38 hangs
-            // probe), so RX-during-park rides this single doorbell poll, which is
-            // enough for the bulk but not the trailing segments. An in-tick yield-
-            // spin "fix" worked once but was unreliable + heavy in the IRQ; the real
-            // fix needs the virtio RX IRQ (currently blocked). DNS + bulk download
-            // work; large-file completion on real mirrors is the remaining gap.
-        }
+        scan_load_tick();
+        net_beat(); // what the card has brought, what the network has put off until now
+        if (pen_stirs()) pen_beat(); // the same for the disk
+        // [SkillOut] What dead tasks had goes on the way back to user mode and in the idle
+        // loops; this is for the case that no CPU comes there soon.
+        (void)skill_out_reap();
     }
     if (g_user_mode && g_user_tick != nullptr) {
-        g_user_tick(frame);
+        // An IPI can make work runnable, but it is not another timeslice.
+        g_user_tick(frame, last_order_is_heartbeat(intid));
         return;
     }
     resched();
 }
 
-void idle_entry(void *) {
-    // SMP EL0 idle loop (IPI-driven). Each iteration tries to grab a runnable
-    // Esper for THIS cpu; if none, WFI until something wakes us. Two things
-    // make this not burn a core (unlike the earlier naive attempt):
-    //  1. A secondary's pick (pick_and_claim, cpu!=0) does NOT wake_sleepers,
-    //     so it never resurrects the busybox prompt-poll nanosleeper and never
-    //     livelocks running+resleeping it. Idle secondaries see only Espers
-    //     some other path made ready (clone/IPC/futex), so at true idle
-    //     el0_try_run_one returns false and we WFI.
-    //  2. Wakeups arrive as a reschedule SGI (esper_kick_secondaries) which is
-    //     pending at the GIC; WFI returns immediately if an IRQ is pending, so
-    //     there is no lost-wakeup window between the failed pick and the WFI.
-    // The 100 Hz timer also wakes us, but a no-work pick is O(kMaxEspers) under
-    // the lock -- cheap -- so periodic ticks don't heat the core.
+// A CPU without a task looks for one, and lies down if there is none.
+//
+// Interrupts are masked from before its last look until after the sleep: what calls it once it
+// has looked is still pending when it lies down, and ends the sleep at once. In between they are
+// let through: one that is never taken stays pending, and nobody would ever sleep again.
+// (leave_user() comes back to this loop with them masked, too.)
+//
+// Whose time has come only CPU 0 finds (wake_sleepers_locked()): if every idle CPU did, each of
+// them would get up for the sleepers of the others.
+[[noreturn]] void look_for_work() {
     for (;;) {
-        // CRITICAL: re-enable IRQs each iteration. Running an Esper that then
-        // parks returns here via leave_user, which does NOT restore DAIF -- so
-        // we arrive with IRQs masked (the EL0 syscall trap masked them). A
-        // masked WFI does not sleep on a pending-but-masked IRQ: it returns
-        // immediately, and because the timer IRQ is never taken its handler
-        // never re-arms, leaving it permanently pending -> 100% spin (measured
-        // 11M idle-loop iters/s). enable_irq lets the pending timer be taken
-        // and cleared, then WFI genuinely sleeps until the next IRQ / SGI.
+        arch::disable_irq();
+        if (pen_news()) pen_tells(); // (as in el0_return_to_user(): whom it has run last may have gone to sleep)
+        if (!el0_try_run_one()) {
+            // (Nobody's address space is in force here: leave_user saw to it.)
+            // PSCI standby suspend (not bare WFI): on Apple HVF a bare WFI on a
+            // secondary that has run EL0 does not reliably halt the backing vCPU
+            // thread, whereas CPU_SUSPEND parks it (same reason boot uses it).
+            drivers::othinus_cpu_suspend();
+            esper_rests(false);
+        }
         arch::enable_irq();
-        if (el0_try_run_one()) continue;
-        // Restore the kernel address space before idling. After running an EL0
-        // Esper this core's TTBR0 still points at that (possibly freed) per-
-        // process page table; leaving it installed across a deep idle made the
-        // HVF vCPU thread fail to halt (~100%/core post-multithread). Switch
-        // back to the kernel TTBR0 (TTBR1 always maps the kernel; TTBR0 should
-        // be benign) before suspend.
-        asm volatile("msr ttbr0_el1, %0" ::"r"(teleport_kernel_ttbr0()));
-        asm volatile("dsb ish; tlbi vmalle1is; dsb ish; isb" ::: "memory");
-        // PSCI standby suspend (not bare WFI): on Apple HVF a bare WFI on a
-        // secondary that has run EL0 does not reliably halt the backing vCPU
-        // thread, whereas CPU_SUSPEND parks it (same reason boot uses it).
-        drivers::othinus_cpu_suspend();
+        arch::isb(); // (what is pending is taken here)
     }
 }
+void idle_entry(void *) { look_for_work(); }
 
 void worker_entry(void *) {
     // current_sister() is this worker at first entry; capture it once -- the
@@ -631,26 +583,8 @@ const char *state_name(State s) {
     arch::dsb_ish(); // publish online + current before the boot core observes us
     anti_skill_unlock_irqrestore(g_sched_lock, flags);
 
-    arch::enable_irq(); // current is set, so a timer IRQ now reschedules safely
-    // SMP EL0 idle loop: same IPI-driven model as idle_entry. enable_irq each
-    // iteration because leave_user (after an Esper parks) returns with IRQs
-    // masked -- see idle_entry's comment; without it a masked WFI spins.
-    for (;;) {
-        arch::enable_irq();
-        if (el0_try_run_one()) continue;
-        // Restore the kernel address space before idling. After running an EL0
-        // Esper this core's TTBR0 still points at that (possibly freed) per-
-        // process page table; leaving it installed across a deep idle made the
-        // HVF vCPU thread fail to halt (~100%/core post-multithread). Switch
-        // back to the kernel TTBR0 (TTBR1 always maps the kernel; TTBR0 should
-        // be benign) before suspend.
-        asm volatile("msr ttbr0_el1, %0" ::"r"(teleport_kernel_ttbr0()));
-        asm volatile("dsb ish; tlbi vmalle1is; dsb ish; isb" ::: "memory");
-        // PSCI standby suspend (not bare WFI): on Apple HVF a bare WFI on a
-        // secondary that has run EL0 does not reliably halt the backing vCPU
-        // thread, whereas CPU_SUSPEND parks it (same reason boot uses it).
-        drivers::othinus_cpu_suspend();
-    }
+    // current is set: from here on a timer interrupt reschedules safely.
+    look_for_work();
 }
 
 } // namespace
@@ -677,21 +611,11 @@ extern "C" void misaka_network_trampoline_unlock() {
 
 // Entry for a freshly woken secondary core (called from boot.S secondary_entry,
 // MMU still off, on this core's own stack). Never returns.
-// The high-half continuation of secondary bringup. Reached via an explicit jump
-// to its high-half (TTBR1) alias so that from here on EVERY instruction fetch on
-// this secondary goes through TTBR1 -- like the boot core and mainstream kernels.
-// Previously secondaries ran the kernel (idle loop, syscall handlers) at LOW
-// identity VAs via TTBR0 = the live EL0 process's page table; when that table
-// was freed/reused under SMP the next kernel fetch hit garbage -> the cpu-N
-// PC-alignment wild-jump to 0x80000345. Running high-half makes kernel execution
-// independent of whatever TTBR0 holds.
-static void secondary_main_high() {
-    // Match the boot core: vectors at the higher-half alias.
+// The continuation in the high half: from here on every instruction fetch and every
+// access to the stack goes through TTBR1, whatever TTBR0 holds.
+static void secondary_main_high(uint64_t, uint64_t, uint64_t) {
     install_exception_vectors();
-    uint64_t vbar = 0;
-    asm volatile("mrs %0, vbar_el1" : "=r"(vbar));
-    vbar = teleport_high_alias(vbar);
-    asm volatile("msr vbar_el1, %0; isb" ::"r"(vbar) : "memory");
+    teleport_settle();
 
     // Find our logical id by matching the MPIDR the boot core published.
     const uint64_t mpidr = arch::read_mpidr();
@@ -702,7 +626,18 @@ static void secondary_main_high() {
             break;
         }
     }
+    // No slot claims us. Falling through with cpu == 0 used to make this core
+    // share the BOOT core's identity: the same g_percpu[0].current, and the same
+    // CPU_KCTX_PTR slot (g_user_kctx + tpidr*128), so one core's leave_user would
+    // restore the other's callee-saved registers and SP. The scan starts at i==1,
+    // so cpu==0 here can only ever mean "unknown", never a legitimate match.
+    // Park instead -- losing one core is vastly better than corrupting two.
+    if (cpu == 0) {
+        for (;;) { asm volatile("wfi" ::: "memory"); }
+    }
     arch::write_tpidr_el1(cpu);
+
+    (void)scan_now(Doing::kernel); // this CPU's clock starts here
 
     drivers::aleister_init_cpu_interface(); // this core's GICC
     last_order_arm_secondary();             // this core's preemption timer
@@ -712,36 +647,10 @@ static void secondary_main_high() {
 
 extern "C" void secondary_main() {
     teleport_enable_secondary(); // MMU on, sharing the boot core's page tables
-    // Re-base this core's stack pointer from the LOW/identity (TTBR0) address
-    // boot.S set out of the PSCI context_id to its high-half (TTBR1) alias. A
-    // kernel stack VA must NOT live in the TTBR0 range: once this core runs a
-    // user Esper (el0_try_run_one installs the Esper's page table in TTBR0),
-    // every EL1 stack push -- syscall/IRQ/fault handlers operating on SP_EL1 --
-    // would translate the low stack VA through the *Esper's* page table,
-    // colliding the secondary's kernel stack with user memory. That is the cpu-N
-    // wild jump (faulting PC == SP, both in the 0x44xxxxxx stack band) and the
-    // EL0 bad-PC SMP corruption. The high alias is the same physical stack mapped
-    // via TTBR1 -- always the kernel map -- so stack access no longer depends on
-    // whatever TTBR0 holds. 续13 moved kernel *code* to the high half but left the
-    // stack low; this completes it. (Linux keeps secondary kernel stacks in the
-    // kernel map for exactly this reason.) The switch is safe mid-function: the
-    // high and low aliases are the same physical RAM, so the live frame stays
-    // valid, and TTBR0 is still the kernel identity map here (no Esper yet).
-    {
-        uint64_t sp_now;
-        asm volatile("mov %0, sp" : "=r"(sp_now));
-        const uint64_t sp_high = teleport_high_alias(sp_now);
-        asm volatile("mov sp, %0" ::"r"(sp_high) : "memory");
-    }
-    // Jump to the high half (TTBR1) for the rest of this core's life. Taking the
-    // function's address at this LOW PC yields its low/physical VA (PC-relative);
-    // OR in the high-half base to get the TTBR1 alias, then call it -- the same
-    // trick the boot core uses to leave the identity map (see kernel.cpp). From
-    // there kernel instruction fetch no longer depends on TTBR0.
-    using Fn = void (*)();
-    Fn cont = reinterpret_cast<Fn>(
-        teleport_high_alias(reinterpret_cast<uint64_t>(&secondary_main_high)));
-    cont(); // never returns (secondary_main_high -> become_idle loops forever)
+    // Code and stack go to the high half, as the boot core's did (kmain): with either
+    // in the low one they would lie in whatever process this core runs. (They did once,
+    // and kernel return addresses were written into users' pages.)
+    teleport_go_high(&secondary_main_high, 0, 0, 0);
 }
 
 void misaka_network_init() {
@@ -769,7 +678,7 @@ void misaka_network_init() {
     g_online_cpus = 1;
 
     drivers::aleister_set_after_eoi(network_tick);
-    drivers::aleister_register(kReschedSgi, resched_ipi_handler, nullptr);
+    drivers::aleister_register(kReschedSgi, resched_ipi_handler, nullptr, "reschedule");
     spawn(idle_entry, nullptr, "idle0", kLevelIdle); // boot core's fallback idle
 }
 
@@ -781,6 +690,31 @@ void misaka_network_kick_cpu(uint32_t cpu) {
     if (cpu >= kMaxCpus || cpu == arch::this_cpu_id()) return;
     if (!g_percpu[cpu].online) return;
     drivers::aleister_send_sgi(g_percpu[cpu].mpidr, kReschedSgi);
+}
+
+void misaka_network_barrier(uint32_t cpus) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint32_t until[kMaxCpus] = {};
+    cpus &= ~(1u << arch::this_cpu_id());
+    for (uint32_t left = cpus; left != 0; left &= left - 1) {
+        const uint32_t c = static_cast<uint32_t>(__builtin_ctz(left));
+        until[c] = __atomic_add_fetch(&g_barriers[c].wanted, 1u, __ATOMIC_SEQ_CST);
+        misaka_network_kick_cpu(c);
+    }
+    for (uint32_t left = cpus; left != 0; left &= left - 1) {
+        const uint32_t c = static_cast<uint32_t>(__builtin_ctz(left));
+        while (static_cast<int32_t>(__atomic_load_n(&g_barriers[c].made, __ATOMIC_ACQUIRE) - until[c]) < 0) {
+            make_barrier();
+            asm volatile("yield");
+        }
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+[[noreturn]] void misaka_network_halts() {
+    __atomic_store_n(&g_halted, true, __ATOMIC_SEQ_CST);
+    for (uint32_t c = 0; c < kMaxCpus; ++c) misaka_network_kick_cpu(c);
+    arch::halt();
 }
 
 uint64_t misaka_network_resched_ipi_count() { return g_resched_ipi_count; }
@@ -819,9 +753,20 @@ void misaka_network_bring_up_secondaries(const ArtificialHeaven &heaven,
             }
             arch::dmb_ish();
         }
-        if (up) {
-            ++next_logical;
-        }
+        // Reserve this logical id REGARDLESS of whether the handshake landed.
+        // othinus_cpu_on already returned success, so the core IS starting and
+        // will eventually run secondary_main with the stack + g_percpu slot we
+        // just handed it. The old code only advanced next_logical on a completed
+        // handshake, so a core that was merely SLOW (the 200M-spin window is not
+        // generous under TCG) made the NEXT core reuse the same `cpu` index: two
+        // live cores sharing one 64 KiB kernel stack, pushing EL1 exception and
+        // syscall frames over each other, and g_percpu[cpu].mpidr overwritten so
+        // the slow core could no longer identify itself. Burning a slot on a core
+        // that never shows up costs nothing; aliasing a live one corrupts memory.
+        // (A firmware REFUSAL is different -- handled by the `continue` above,
+        // where the core provably never runs, so its slot is safe to reuse.)
+        ++next_logical;
+        (void)up;
     }
 
     // [P1.1 self-test] Verify the reschedule IPI path: send SGI 0 to every
@@ -846,12 +791,12 @@ void misaka_network_bring_up_secondaries(const ArtificialHeaven &heaven,
 
     // Register the reschedule-IPI hook + online CPU count with the EL0
     // scheduler so wake paths can pull secondaries out of WFI to run Espers
-    // in parallel (esper_kick_secondaries -> misaka_network_kick_cpu -> SGI).
+    // in parallel (esper_goes_on -> misaka_network_kick_cpu -> SGI).
     esper_set_kick(&misaka_network_kick_cpu);
     esper_set_online_cpus(g_online_cpus);
 }
 
-void misaka_network_set_user_tick(void (*hook)(uint64_t *frame)) {
+void misaka_network_set_user_tick(void (*hook)(uint64_t *frame, bool charge)) {
     g_user_tick = hook;
 }
 

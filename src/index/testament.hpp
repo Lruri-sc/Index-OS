@@ -2,57 +2,101 @@
 
 #include <stdint.h>
 
+#include "index/lateran.hpp" // LateranEntry, LateranHandle
+
 namespace index {
 
-struct LateranEntry; // index/lateran.hpp
+// Testament 学習装置, the machine that writes what somebody is to know straight into the
+// brain. Here: files that are nowhere but in memory, behind every tmpfs -- /tmp, /dev/shm,
+// `mount -t tmpfs`, memfd_create() -- and gone after a restart. Lateran sends the anchored
+// paths of a tmpfs ("//2:<node>...", lateran.hpp) here.
+//
+// Every tmpfs is a tree of its own; which mounts show it, or a part of it, is for
+// [Pilgrimage] to know. What is in a file are the pages of an object of Shahon's, the same
+// that everybody has who maps the file: there is no second copy of them. All of this is
+// under the file system's lock.
 
-// Testament: the series' memory-implant / learning device. Here it is the
-// in-memory (RAM-backed) filesystem behind tmpfs mounts -- /tmp, /dev/shm, and
-// any `mount -t tmpfs`. Contents live on the DarkMatter heap and are volatile
-// (gone on reboot), exactly like Linux tmpfs. Lateran routes paths under an
-// active tmpfs mount point here (tmpfs_owns_path) ahead of the on-disk ext2
-// backend. Mirrors the Lateran VFS op set so the syscall layer is unchanged.
+// How much a tmpfs may have, in pages and in inodes (each further name of a file counts as
+// one, as on Linux). 0: as much as there is memory.
+struct TestamentMost {
+    uint64_t pages = 0, inodes = 0;
+};
+TestamentMost testament_usual(); // what one gets that nobody says anything about: half of the memory
+struct TestamentUse {
+    TestamentMost most;
+    uint64_t pages = 0, inodes = 0;
+    uint32_t mode = 0, uid = 0, gid = 0; // of its root, when it was made
+};
 
-// Mount/unmount a tmpfs at `point` (absolute, e.g. "/tmp"). mount creates a
-// fresh empty root dir node; umount marks the mount inactive (nodes are left
-// for any open fds, reclaimed lazily). Returns false on table-full / bad args.
-bool testament_mount(const char *point);
-bool testament_umount(const char *point);
-// Copy every mount of namespace `from_ns` into `to_ns` (sharing roots). Used by
-// unshare(CLONE_NEWNS) so a new mount namespace inherits the parent's mounts.
-void testament_clone_ns(int from_ns, int to_ns);
+// A new, empty one with one mount: the handle of its root directory. 0: no memory.
+// `groups`: it is the tree of the control groups.
+uint32_t testament_new(uint32_t mode, uint32_t uid, uint32_t gid, const TestamentMost &most, bool groups = false);
+// The one that `node` is in. False: there is no such node.
+bool testament_use(uint32_t node, TestamentUse *out);
+// It may have that much from now on. False: more is in use, or there has been no limit up to now.
+bool testament_limit(uint32_t node, const TestamentMost &most);
+// One mount more (`on`) or fewer shows what is in the tree of `node`. With the last one it
+// all goes, but for the files that are open: those stay until they are closed.
+void testament_mounted(uint32_t node, bool on);
+bool testament_last(uint32_t node); // one mount shows it, and a file in it is open or mapped
+// "/sys/fs/cgroup" and the way from there to `path`, if that is in the tree of the control
+// groups. False: it is not.
+bool testament_group(const char *path, char *name, uint32_t cap);
+// What is in the file `node`, without a reference for the caller. nullptr: there is no such
+// file, or it has no page yet and `made` does not ask for it to have some, or no memory.
+struct Shahon;
+Shahon *testament_bytes(uint32_t node, bool made);
 
-// True iff `path` falls under an active tmpfs mount point (so Lateran should
-// dispatch the op here instead of to ext2). Longest-prefix match.
 bool tmpfs_owns_path(const char *path);
 
-// VFS ops (subset Lateran routes). All paths are absolute + already normalized
-// by resolve_path. Return values match the Lateran equivalents.
+// What Lateran routes. The return values are those of the same functions there.
 bool     tmpfs_stat(const char *path, LateranEntry *out);
-bool     tmpfs_is_dir(const char *path);
-int64_t  tmpfs_read_file(const char *path, char *buf, uint32_t cap);
-int64_t  tmpfs_pread(const char *path, uint64_t offset, char *buf, uint32_t len); // demand-paging read
-int      find_node_by_ino(uint32_t ino);                                          // -1 if none (regular files only)
-int64_t  tmpfs_pread_ino(uint32_t ino, uint64_t offset, char *buf, uint32_t len);       // page-cache read by inode
-int64_t  tmpfs_pwrite_ino(uint32_t ino, uint64_t offset, const char *buf, uint32_t len); // page-cache writeback by inode
-bool     tmpfs_link(const char *old_path, const char *new_path);                  // hard link: share inode#, copy data
+bool     tmpfs_lookup(uint32_t dir, const char *name, LateranEntry *out); // a name in a directory
+bool     tmpfs_above(uint32_t dir, uint32_t *up);  // the directory it is in, or was in when it was removed
+bool     tmpfs_called(uint32_t dir, uint32_t what, char *name); // the name (256 bytes) of that in there
+uint32_t tmpfs_moved_to(uint32_t what);            // the directory that a rename() has put it into since it was opened. 0: none
+int64_t  tmpfs_link(const char *old_path, const char *new_path);
 int64_t  tmpfs_write_file(const char *path, const char *buf, uint32_t len); // create/overwrite
-int64_t  tmpfs_append_file(const char *path, const char *buf, uint32_t len, uint64_t off); // pwrite
-bool     tmpfs_create(const char *path);          // empty regular file (O_CREAT)
-bool     tmpfs_unlink(const char *path);
-bool     tmpfs_mkdir(const char *path);
-bool     tmpfs_rmdir(const char *path);
-bool     tmpfs_truncate(const char *path, uint64_t new_size);
-bool     tmpfs_rename(const char *old_path, const char *new_path);
-bool     tmpfs_symlink(const char *target, const char *path);
+int64_t  tmpfs_pwrite(const char *path, uint64_t off, const char *buf, uint32_t len);
+Outcome  tmpfs_unlink(const char *path);
+Outcome  tmpfs_mkdir(const char *path);
+int64_t  tmpfs_rename(LateranRename &move);
+Outcome  tmpfs_symlink(const char *target, const char *path);
+Outcome  tmpfs_mknod(const char *path, uint32_t type); // a FIFO, or the name of a socket
 int32_t  tmpfs_readlink(const char *path, char *out, uint32_t cap);
-bool     tmpfs_chmod(const char *path, uint32_t mode);
-bool     tmpfs_chown(const char *path, uint32_t uid, uint32_t gid);
-bool     tmpfs_utime(const char *path, int64_t atime, int64_t mtime);
-uint32_t tmpfs_list_dir(const char *path, LateranEntry *out, uint32_t max);
+Outcome  tmpfs_chmod(const char *path, uint32_t mode);
+Outcome  tmpfs_chown(const char *path, uint32_t uid, uint32_t gid);
+Outcome  tmpfs_utime(const char *path, const LateranTime &atime, const LateranTime &mtime);
+uint32_t tmpfs_names(const char *path, uint64_t *at, LateranEntry *out, uint32_t max); // see lateran_names()
 
-// Append the active mounts to a /proc/mounts buffer (used by procfs gen_mounts).
-// Returns the new offset.
-uint32_t tmpfs_proc_mounts(char *buf, uint32_t cap, uint32_t off);
+// By handle: an open file or directory is the NODE, whatever its name is now (or if
+// it has none any more). tmpfs_pin / tmpfs_unpin count a node's users -- while there are
+// any, unlink(), rmdir() and rename()-over remove the name but keep the node, and the last
+// unpin frees it. A handle whose node is gone fails every call.
+int32_t  tmpfs_readlink_h(uint32_t id, char *out, uint32_t cap);
+bool     tmpfs_pin(uint32_t id);
+void     tmpfs_unpin(uint32_t id);
+uint32_t *tmpfs_writers(uint32_t id);              // of one that is pinned: how many may write it
+int64_t  tmpfs_pread_h(uint32_t id, uint64_t off, char *buf, uint32_t len);
+// How much was written, or why nothing: -28 it may have no more, -12 no memory, -27 too long, -1 it is sealed.
+int64_t  tmpfs_pwrite_h(uint32_t id, uint64_t off, const char *buf, uint32_t len);
+bool     tmpfs_size_h(uint32_t id, uint64_t *size);
+int64_t  tmpfs_truncate_h(uint32_t id, uint64_t new_size);
+// fallocate(): see lateran_handle_reserve() and lateran_handle_hole().
+int64_t  tmpfs_reserve_h(uint32_t id, uint64_t off, uint64_t len, bool keep);
+int64_t  tmpfs_hole_h(uint32_t id, uint64_t off, uint64_t len);
+// memfd_create() has made it: these seals it has from the beginning (0, or -12). (Any other has kSealSeal.)
+int64_t  tmpfs_sealed_h(uint32_t id, uint32_t seals);
+// F_GET_SEALS and F_ADD_SEALS. -22: that is no file; -1 (EPERM): nothing more can be sealed;
+// -16 (EBUSY): somebody who has it mapped may write it.
+int64_t  tmpfs_seals_h(uint32_t id);
+int64_t  tmpfs_seal_h(uint32_t id, uint32_t seals);
+// lseek(): the first byte from `off` on that has a page (`data`), or that has none. -1: there
+// is no data up to the end.
+int64_t  tmpfs_seek_h(uint32_t id, uint64_t off, bool data);
+bool     tmpfs_stat_h(uint32_t id, LateranEntry *out);
+Outcome  tmpfs_chmod_h(uint32_t id, uint32_t mode);
+Outcome  tmpfs_chown_h(uint32_t id, uint32_t uid, uint32_t gid);
+Outcome  tmpfs_utime_h(uint32_t id, const LateranTime &atime, const LateranTime &mtime);
 
 } // namespace index

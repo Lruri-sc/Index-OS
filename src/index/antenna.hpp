@@ -2,270 +2,238 @@
 
 #include <stdint.h>
 
+#include "index/queens_fleet.hpp"
+#include "index/railgun.hpp"
+
 namespace index {
 
-// Antenna: a network socket. Named for the Misaka clones' brainwave receivers
-// (the antennae) -- the user-facing receiver of network traffic, sibling to
-// MisakaMail (the link-layer letterbox). Each Antenna owns a small RX ring of
-// datagrams that MisakaMail's handle_inbound demultiplexes into.
+struct PollStamp;
+
+// Antenna: a network socket. Named for the Misaka clones' brainwave receivers. TCP's part of it
+// is the Ship (QueensFleet), which way things go is Railgun's business; here are the table, the
+// ports, UDP, ping and raw sockets, what poll() says, and (antenna_orders.cpp) the options.
 //
-// Phase Net-1 only supports IPv4 UDP. TCP needs its own state machine and is
-// deferred to a later wave.
+// Fd::sock_idx is its number. A socket is made when it is asked for; there may be as many as
+// there may be open file descriptions.
+constexpr uint32_t kAntennas = 16384;
 
-constexpr uint32_t kMaxAntennas = 16;
-// Per-socket RX ring. UDP encodes each datagram as [src_ip(4)][src_port(2)]
-// [len(2)][payload]; TCP just appends payload bytes (byte stream).
-constexpr uint32_t kAntennaRxBytes = 65536; // 64 KB rx ring (8x the wire window).
-// rx_buf lives OUT of the Antenna struct (g_rx_bufs[]/rxbuf() in antenna.cpp) so
-// the size doesn't bloat sizeof(Antenna) / the `Antenna{}` reset temporaries. NOTE:
-// a 256 KB ring (window pinned at the 65535 cap) did NOT change apt's 261 KB stall
-// -- the peer truncates apt's connection regardless of our window (busybox wget
-// completes the same 270 KB download over this stack); see apt-chroot.md part8.
-// TCP retransmit buffer: holds at most one MSS-sized chunk of unacked data so
-// we can resend on a timer. Larger sends are flushed in pieces by the caller.
-constexpr uint32_t kAntennaTxBytes = 2048;
+enum class AntennaKind : uint8_t { tcp, udp, ping, raw };
 
-enum class AntennaProto : uint8_t {
-    Free = 0,
-    Udp = 1,
-    Tcp = 2,
+struct Hook { // a place in a list of sockets
+    Antenna *next = nullptr, **at = nullptr;
+};
+// What is known of a datagram besides its bytes. It lies at the end of its letter.
+struct Slip {
+    Addr from, to;
+    uint64_t when;       // it came (CNTVCT)
+    uint32_t link;       // ... in here
+    uint16_t port;       // the sender's
+    uint8_t ttl, tos;
+};
+inline Slip &slip_of(Letter *l) { return *reinterpret_cast<Slip *>(l->bytes() + l->room - sizeof(Slip)); }
+// Why a datagram did not arrive. (struct sock_extended_err; for IP_RECVERR it lies before the slip,
+// and the letter has the datagram, whose receiver is slip.to, port.)
+struct Setback {
+    uint32_t error;
+    uint8_t origin, type, code; // 1 local, 2 ICMP, 3 ICMPv6
+    bool hard;                  // it is told although nobody has asked for such news
+    uint32_t info;              // the MTU
+    Addr offender;
+};
+constexpr uint32_t kLetterTail = sizeof(Slip) + sizeof(Setback); // room behind a datagram
+inline Setback &setback_of(Letter *l) { return *reinterpret_cast<Setback *>(l->bytes() + l->room - kLetterTail); }
+
+struct Audience { // a multicast group a socket is in
+    Audience *next;
+    Addr ip;
+    uint32_t link;       // 0: any
 };
 
-enum class TcpState : uint8_t {
-    Closed = 0,
-    Listen,       // passive open; routing incoming SYNs to fresh Antennas
-    SynSent,      // sent SYN, waiting for SYN-ACK
-    SynRcvd,      // got SYN, sent SYN-ACK; waiting for ACK
-    Established,  // handshake done, data flowing
-    FinWait1,     // we sent FIN, waiting for ACK (or FIN)
-    FinWait2,     // peer ACK'd our FIN, waiting for their FIN
-    CloseWait,    // peer sent FIN; we should send FIN to close
-    LastAck,      // sent FIN after CloseWait, waiting for ACK
-    Closing,      // simultaneous close
-    TimeWait,     // both FINs ACK'd; brief quiet period (we drop straight to Closed)
-    Reset,        // RST received; connection broken
-};
-
-// How many accepted-but-not-yet-accepted() connections a listen socket can
-// hold. Beyond this we drop the SYN (the client will retransmit).
-constexpr uint32_t kAntennaAcceptCap = 4;
-
-// Out-of-order segment cache: when bytes arrive ahead of rcv_nxt we park them
-// here and drain into rx_buf as the gap fills. Two slots covers the common
-// SLIRP path where packets occasionally reorder; more would just waste RAM.
-constexpr uint32_t kAntennaOooSlots = 2;
-constexpr uint32_t kAntennaOooSegBytes = 1460; // one Ethernet MSS
-
-struct OooSeg {
-    uint32_t seq = 0;
-    uint16_t len = 0; // 0 = empty slot
-    uint8_t data[kAntennaOooSegBytes] = {};
+// Its options. A listener's children have the same ones.
+struct Orders {
+    // SOL_SOCKET
+    bool reuse_address = false, reuse_port = false, broadcast = false, dont_route = false, oob_inline = false, debug = false;
+    bool in_fixed = false, out_fixed = false;     // SO_RCVBUF, SO_SNDBUF have been said
+    uint32_t in_most = 212992, out_most = 212992; // as they are read: twice what may lie there
+    int32_t low_water = 1;
+    bool lingers = false;
+    int32_t linger = 0;                           // seconds
+    uint32_t priority = 0, mark = 0;
+    uint8_t say_when = 0;                         // SO_TIMESTAMP 1, SO_TIMESTAMPNS 2
+    bool say_dropped = false;
+    // IP. The first of two is IPv4's.
+    int16_t ttl = -1, hops = -1, wide_ttl = 1, wide_hops = 1; // -1: 64
+    uint8_t tos = 0, class6 = 0, pmtu[2] = {1, 1};            // IP_PMTUDISC_WANT
+    bool wide_loop[2] = {true, true}, wide_all = true, header_included = false, freebind = false, transparent = false, no_port_yet = false;
+    bool anywhere() const { return freebind || transparent; } // it may have an address that nobody has here
+    bool say_to[2] = {}, say_ttl[2] = {}, say_tos[2] = {}, say_errors[2] = {};
+    uint32_t wide_link = 0;                       // IP_MULTICAST_IF
+    Addr wide_from = kAny4;
+    uint32_t types[8] = {};                       // (raw ICMP) those that are not wanted
+    uint16_t ports_from = 0, ports_to = 0;        // IP_LOCAL_PORT_RANGE
+    // TCP
+    bool nodelay = false, cork = false, keepalive = false;
+    uint8_t syn_tries = 6, keep_tries = 9;
+    uint16_t most_mss = 0;                        // TCP_MAXSEG. 0: whatever goes
+    uint32_t keep_idle = 7200, keep_gap = 75;     // seconds
+    uint32_t user_timeout = 0;                    // ms
+    int32_t linger2 = 60;                         // seconds that nobody's connection stays in FIN_WAIT2
+    uint32_t lowat = 0;                           // TCP_NOTSENT_LOWAT. 0: none
 };
 
 struct Antenna {
-    AntennaProto proto = AntennaProto::Free;
-    int net_ns = 0;    // network namespace (CLONE_NEWNET). External traffic (SLIRP)
-                       // is net_ns 0 only; a net_ns != 0 socket is isolated (cannot
-                       // send externally, and external packets never reach it).
-    uint16_t refs = 0; // fork/dup3 inc, close dec; freed when this hits 0
-    uint16_t local_port = 0;
-    uint8_t remote_ip[4] = {};
-    uint16_t remote_port = 0;
-    bool has_remote = false;
+    AntennaKind kind = AntennaKind::tcp;
+    uint8_t protocol = 0;
+    bool v6 = false;            // made as an AF_INET6 one
+    bool only6 = false;         // IPV6_V6ONLY
+    int number = -1;            // Fd::sock_idx. -1: nobody has a descriptor for it (yet, any more)
+    int ns = 0;
+    uint32_t refs = 0;          // descriptions that have it
+    uint32_t uid = 0;           // by whom it was made
+    uint32_t link = 0;          // SO_BINDTODEVICE: only over this one
+    End here, there;
+    bool port_given = false, ip_given = false; // by bind(), not picked for it
+    bool for_many = false; // here.ip is a group's or a whole net's: it hears what goes there, and what it sends comes from
+                           // whatever address the way says (Linux: inet_saddr is 0 then)
+    bool connected = false;     // `there` is where it sends to
+    bool calling = false;       // (TCP) connect() has begun, and nobody has been told yet how it ended
+    bool orphan = false;        // (TCP) closed, but not everything has arrived
+    bool gone = false;
 
-    // RX ring storage lives OUTSIDE this struct -- see g_rx_bufs[] / rxbuf() in
-    // antenna.cpp. Keeping the (up to 64 KB) buffer out keeps sizeof(Antenna)
-    // tiny so `g_ants[i] = Antenna{}` / `child = Antenna{}` resets don't put a
-    // buffer-sized temporary on the stack (that overflowed the secondary stack).
-    // For UDP the ring is datagram-aligned (8-byte header + payload per record);
-    // for TCP it's a raw in-order byte stream. Only the indices below are reset.
-    uint32_t rx_head = 0; // next byte to read out
-    uint32_t rx_tail = 0; // next byte to write in
-    uint32_t rx_avail = 0; // bytes currently used
-    uint32_t last_adv_win = 0; // receive window last advertised to the peer; lets
-    // recv send a window-update only when the window has reopened by >= 1 MSS
-    // (RFC 1122 / SWS avoidance) -- needed so bursty O_NONBLOCK readers (apt)
-    // keep the peer's window advancing the way a blocking reader (wget) does.
+    Hook every, port, pair;     // the lists it is in
+    Antenna *todo_next = nullptr, *news_next = nullptr, *gone_next = nullptr;
+    bool todo = false;
+    uint8_t news = 0;
+    Due due;
 
-    // --- TCP-only state (unused for UDP) ---
-    TcpState tcp_state = TcpState::Closed;
-    uint32_t snd_iss = 0;   // our initial send sequence number
-    uint32_t snd_nxt = 0;   // next sequence number we'll send
-    uint32_t snd_una = 0;   // oldest unacked sequence number
-    uint32_t rcv_irs = 0;   // peer's initial receive sequence number
-    uint32_t rcv_nxt = 0;   // next sequence number we expect to receive
-    bool peer_fin = false;  // peer has sent FIN; reads see EOF after rx ring drains
-    uint64_t last_rx_tick = 0; // last_order_ticks() when payload last arrived. A
-    // poller (ppoll/pselect) on this socket actively pumps the NIC while this is
-    // recent (mid-download), so RX doesn't trickle in at the 100 Hz tick rate.
-    // Retransmit buffer (held while waiting for ack). tx_seq is the seq of the
-    // first byte in tx_buf; tx_len bytes are pending; tx_deadline is when we
-    // resend if still unacked.
-    uint8_t tx_buf[kAntennaTxBytes] = {};
-    uint32_t tx_len = 0;
-    uint32_t tx_seq = 0;
-    uint64_t tx_deadline_ticks = 0;
-    uint8_t tx_retries = 0;
+    uint64_t in_events = 0, out_events = 0; // what an edge-triggered epoll counts
+    int32_t error = 0;          // for the next call, which takes it (SO_ERROR)
+    int32_t soft_error = 0;     // why nothing gets there, in case that is all there is to say
+    uint64_t linger_until = 0;  // close() waits so long. 1: it has waited long enough
+    bool in_shut = false, out_shut = false;
+    Orders orders;
+    Audience *groups = nullptr;
 
-    // Listen-socket bookkeeping. Only the Listen Antenna uses these: incoming
-    // SYNs cause a fresh Antenna to be allocated and its index queued here so
-    // accept() can pop it off.
-    int accept_queue[kAntennaAcceptCap] = {-1, -1, -1, -1};
-    uint32_t accept_count = 0;
-    uint32_t backlog = 0;
+    // Datagrams that have come, and those that have come back.
+    Letter *in_first = nullptr, **in_end = nullptr;
+    Letter *back_first = nullptr, **back_end = nullptr;
+    uint32_t in_cost = 0, dropped = 0;
+    uint32_t out_cost = 0;      // letters that are still on their way to the card
+    // (UDP: MSG_MORE, UDP_CORK) A datagram that is written in several calls, and where it goes.
+    Letter *held = nullptr;
+    End held_to;
+    Addr held_from = kAny4;
+    uint32_t held_link = 0;
+    int16_t held_ttl = -1, held_tos = -1;
 
-    // Out-of-order receive buffer (TCP). Up to kAntennaOooSlots segments that
-    // arrived ahead of rcv_nxt; drained into rx_buf as soon as the gap fills.
-    OooSeg ooo[kAntennaOooSlots] = {};
+    Ship ship;
 };
+static_assert(sizeof(Antenna) <= kHalfPage);
 
-// Helper: current advertised receive window for `a` (free bytes in rx_buf,
-// capped at the wire 16-bit limit). misaka_mail_send_tcp uses this to fill
-// the WIN field in outbound segments so the peer doesn't overflow our ring.
-uint16_t antenna_rcv_window(const Antenna &a);
+// ---- for the others in here, under the lock ---------------------------------------------
 
-// --- public Antenna API ---
+extern Antenna *g_antennas;                      // all of them, by `every`
+extern uint32_t g_raw_tcp;                       // raw sockets that want to see TCP
+Antenna *antenna_make(AntennaKind kind, int ns); // no number yet. null: no memory
+Antenna *antenna_child(Antenna &listener);       // the same with its options and its port
+void antenna_end(Antenna &a);                    // out of all lists; its memory goes with the section
+void antenna_unhang(Antenna &a, Hook Antenna::*where);
+int32_t antenna_take_error(Antenna &a);          // 0 or -errno
+Antenna *antenna_find_pair(int ns, const End &here, const End &there);
+void antenna_pair(Antenna &a);                   // its two ends are known: it is found by them
+void antenna_take_port(Antenna &a, const Antenna &like); // it holds the same port as well
+Antenna *antenna_find_listener(int ns, const End &here, const End &there, uint32_t link);
+void antenna_letter_back(Antenna &a, uint32_t cost);
+uint32_t antenna_cost(uint32_t len);             // what a datagram takes of SO_RCVBUF (Linux truesize)
+void antenna_udp_input(Packet &p);
+void antenna_ping_input(Packet &p);
+bool antenna_raw_input(Packet &p);               // raw sockets get a copy. false: there is none for this protocol
+// A datagram of ours, from `here` to `there`, did not arrive. `quoted`: how it begins.
+void antenna_refused(int ns, uint8_t protocol, const End &here, const End &there, const Setback &why, const uint8_t *quoted, uint32_t len);
+Antenna *antenna_of(int idx);                    // null: there is no such socket
+void antenna_push(Antenna &a);                   // what UDP_CORK has held back goes
 
-// Create a UDP socket; returns the Antenna index (>= 0) or -1 on table full.
-int antenna_socket_udp();
+// ---- for the system calls: `idx` is one that the caller has a reference to -----------------
 
-// bind(port=0) auto-assigns an ephemeral port; otherwise installs the requested
-// port (must be unique among Udp Antennas). Returns false on conflict.
-bool antenna_bind(int idx, uint16_t port);
+// socket(): the number, or -errno.
+int antenna_socket(AntennaKind kind, uint8_t protocol, int ns, uint32_t uid, bool v6);
+void antenna_hold(int idx);
+void antenna_drop(int idx);                      // the last one ends it
+bool antenna_facts(int idx, AntennaKind *kind, bool *v6, uint8_t *protocol);
+AntennaKind antenna_kind(int idx);               // (it never changes: this needs no lock)
+int antenna_ns(int idx);
+bool antenna_only6(int idx);                     // IPV6_V6ONLY
+uint32_t antenna_low_water(int idx);             // SO_RCVLOWAT
+int64_t antenna_bind(int idx, const End &at, uint32_t link, bool low_ports);
+// connect(). TCP: -115 (EINPROGRESS) when the SYN is out, -114 (EALREADY) while it is, and then
+// once how it has ended. `bad`: what is wrong with `to`, told if there is nothing else to tell.
+int64_t antenna_connect(int idx, const End &to, uint32_t link, int64_t bad = 0);
+int64_t antenna_disconnect(int idx);             // connect(AF_UNSPEC)
+int64_t antenna_listen(int idx, int32_t backlog);
+bool antenna_listening(int idx);
+// accept(): the number of the new one, whose other end is `from`; -11, -errno. The caller holds it.
+int antenna_accept(int idx, End *from);
+int64_t antenna_shutdown(int idx, int how);
+int64_t antenna_name(int idx, bool peer, End *name, uint32_t *link);
+// SO_ERROR: 0 or an errno, and it is taken. `soft`: why nothing gets there, if there is nothing worse.
+int64_t antenna_sock_error(int idx, bool soft = true);
+void antenna_fail(int idx, int32_t error);       // the next call shall have this one
+// close() of the last descriptor with SO_LINGER: has it to wait? (Asking for the first time sends
+// the FIN.) antenna_lingered(): is that over?
+bool antenna_linger(int idx);
+bool antenna_lingered(int idx);
 
-// connect(): remember a default remote for sendto(NULL, 0). Doesn't talk to
-// the network for UDP (no handshake). Returns false on bad idx.
-bool antenna_connect(int idx, const uint8_t ip[4], uint16_t port);
-void antenna_set_net_ns(int idx, int ns); // tag a socket with its creator's netns (CLONE_NEWNET)
+// Of a stream. The end is 0, "wait" is -11. `some`: the call has read something already; what else
+// there is to be told waits for the next one (0).
+int64_t antenna_write(int idx, const uint8_t *from, uint32_t n, bool more);
+int64_t antenna_read(int idx, uint8_t *to, uint32_t n, uint32_t skip, bool peek, bool some);
+// A datagram. The letter holds the bytes, with kHeadRoom before and kLetterTail behind them, and is
+// taken in any case.
+struct Manner { // how one of them goes (control messages), or: as the options say
+    const End *to = nullptr;
+    Addr from = kAny4;
+    uint32_t link = 0;
+    int16_t ttl = -1, tos = -1;
+};
+// Bytes, -errno; -11: no room, wait for it. `more`: (UDP) it is not the whole datagram yet.
+int64_t antenna_send(int idx, const Manner &how, Letter *l, bool more);
+constexpr int64_t kNoPortLeft = -1011;           // EAGAIN as well, but nothing to wait for
+// The next one: its length, and the letter. -11: none. 0 and no letter: shut down. `peek`: a copy,
+// and it stays. `back`: one that has come back (MSG_ERRQUEUE).
+int64_t antenna_receive(int idx, bool peek, bool back, bool waits, Letter **out);
+// The control messages that the options ask for: how many bytes at `to`, at most `room`; *cut:
+// not all of them fit.
+uint32_t antenna_notes(int idx, Letter *l, bool back, uint8_t *to, uint32_t room, bool *cut);
 
-// sendto: encode a UDP datagram and hand it to MisakaMail. dst_ip/dst_port
-// nullptr means "use the connect()ed remote". Returns bytes sent or -errno.
-int64_t antenna_sendto(int idx, const uint8_t *dst_ip, uint16_t dst_port,
-                       const uint8_t *buf, uint32_t len);
+// The second look before a caller sleeps: would it get an answer at once?
+bool antenna_recv_ready(int idx, uint32_t least = 1);
+bool antenna_send_ready(int idx);
+bool antenna_accept_ready(int idx);
+bool antenna_connect_ready(int idx);
+uint32_t antenna_poll(int idx, PollStamp *stamp = nullptr);
+int64_t antenna_queued(int idx, int what);       // FIONREAD 0, SIOCOUTQ 1, SIOCOUTQNSD 2; or -22
 
-// recvfrom: pop one datagram from the RX ring. If the ring is empty, drives
-// MisakaMail's RX pump for up to `timeout_ticks` LastOrder ticks. Writes the
-// sender address to src_ip/*src_port if non-null. Returns bytes received,
-// 0 if would-block on a non-blocking socket, or -errno.
-int64_t antenna_recvfrom(int idx, uint8_t *buf, uint32_t cap, uint8_t *src_ip,
-                         uint16_t *src_port, uint32_t timeout_ticks,
-                         bool nonblock = false);
+// An option as the program gave it, or room for one: how many bytes it has, or -errno.
+// `rights`: CAP_NET_ADMIN 1, CAP_NET_RAW 2.
+int64_t antenna_set(int idx, int level, int name, const uint8_t *value, uint32_t len, uint32_t rights);
+int64_t antenna_get(int idx, int level, int name, uint8_t *value, uint32_t len);
+constexpr uint32_t kOptionMost = 256;
 
-// Non-blocking datagram pop: pure RX-ring consumer (NO NIC drain, NO pump) with
-// the same header/payload hardening as antenna_recvfrom. Returns bytes popped
-// (0..cap) or -11 (-EAGAIN) when no complete datagram is queued. The userspace
-// recvfrom syscall uses this to keep the (CPU0-only) virtio RX drain gated on
-// CPU0 and park off-CPU0 instead of racing network_tick's lock-free consumer.
-int64_t antenna_udp_try_recv(int idx, uint8_t *buf, uint32_t cap,
-                             uint8_t *src_ip, uint16_t *src_port);
-
-// Local address for getsockname(). Always returns our NIC IP + the bound port.
-bool antenna_get_local(int idx, uint8_t local_ip[4], uint16_t *local_port);
-// Peer address for getpeername() (the connected/accepted remote endpoint).
-bool antenna_get_remote(int idx, uint8_t remote_ip[4], uint16_t *remote_port);
-
-// poll/epoll readiness mask (POLLIN/OUT/HUP bits), non-consuming.
-uint32_t antenna_poll(int idx);
-// True if this socket received TCP payload within the last `window_ticks` ticks
-// (i.e. a download is actively flowing). A poller uses it to decide whether to
-// actively pump the NIC (worth it mid-transfer) vs just park (idle connection).
-bool antenna_recently_active(int idx, uint64_t window_ticks);
-bool antenna_is_udp(int idx); // recvmsg() picks the UDP datagram recv path for these
-
-// Tear down an Antenna reference (close()). Drops the refcount and frees the
-// slot when it hits zero. fork/dup3 share the same Antenna and inc the count
-// via antenna_inc_ref.
-void antenna_close(int idx);
-
-// Take an extra reference to an Antenna. Used when fork/clone copies an
-// Esper's fd table (the child shares the socket with the parent) and when
-// dup/dup3 copies an fd entry.
-void antenna_inc_ref(int idx);
-
-// MisakaMail calls this from handle_inbound when a UDP datagram arrives.
-// Looks up the Antenna bound to dst_port (and matching the connect()ed peer
-// if any) and appends the payload to its RX ring. Returns true if delivered.
-// `deliver_ns` selects which network namespace the destination socket must be in:
-// external RX (handle_inbound) uses 0 (the default), so host traffic is unchanged;
-// a loopback send passes the sender's net_ns so each netns has its own lo.
-bool antenna_deliver_udp(const uint8_t src_ip[4], uint16_t src_port,
-                         uint16_t dst_port, const uint8_t *payload, uint32_t len,
-                         int deliver_ns = 0);
-
-// --- TCP API (client-side: active connect; passive listen/accept TBD) ---
-
-int antenna_socket_tcp();
-
-// Active connect: send SYN, wait for SYN-ACK, send ACK, transition to
-// Established. Blocks (driving MisakaMail's RX) up to ~10 s. Returns true
-// on success, false on timeout / RST / table full.
-bool antenna_tcp_connect(int idx, const uint8_t ip[4], uint16_t port);
-
-// Send up to `len` bytes (caller may need to call repeatedly for large data).
-// Stages the chunk in the retransmit buffer, encodes a PSH+ACK segment, and
-// transmits. Returns bytes accepted, 0 on broken peer, or -errno.
-int64_t antenna_tcp_send(int idx, const uint8_t *buf, uint32_t len);
-
-// Pop bytes from the RX byte stream, pumping MisakaMail until something
-// arrives or the deadline passes. Returns 0 once the peer has sent FIN and
-// all in-flight bytes have been delivered.
-int64_t antenna_tcp_recv(int idx, uint8_t *buf, uint32_t cap, uint32_t timeout_ticks);
-
-// Non-blocking byte-stream recv. Writes bytes when available; sets *peer_gone
-// to true if the peer has FIN'd or the connection was reset. Returns the
-// byte count (0 when no data AND peer not gone -> caller should park on
-// AntennaRecv).
-int64_t antenna_tcp_try_recv(int idx, uint8_t *buf, uint32_t cap, bool *peer_gone);
-
-// Initiate active close (send FIN). The slot stays around until the peer ACKs
-// and FINs back -- antenna_close drops the user's reference, and the deferred
-// teardown happens during the next pump.
-void antenna_tcp_close(int idx);
-
-// Mark a TCP socket as passively listening on `local_port`. Must be bound
-// first. Returns true on success.
-bool antenna_tcp_listen(int idx, uint32_t backlog);
-
-// Block (driving MisakaMail's RX) until a fully-handshaked connection lands in
-// this listen socket's accept queue, then return its Antenna index (already
-// in ESTABLISHED). Fills *peer_ip/*peer_port if non-null. Returns -1 on
-// timeout or a closed/invalid listen socket.
-int antenna_tcp_accept(int idx, uint8_t peer_ip[4], uint16_t *peer_port,
-                       uint32_t timeout_ticks);
-
-// Non-blocking accept: return the index of the first Established child in the
-// accept_queue (dequeueing it), or -1 if there isn't one yet. Used by the
-// Linux syscall layer to support park-and-retry blocking semantics.
-int antenna_tcp_try_accept(int idx, uint8_t peer_ip[4], uint16_t *peer_port);
-
-// MisakaMail dispatches an inbound TCP segment here. The segment payload is
-// after the TCP header; `flags`, `seq`, `ack`, `window` come from the header.
-bool antenna_deliver_tcp(const uint8_t src_ip[4], uint16_t src_port,
-                         uint16_t dst_port, uint8_t flags, uint32_t seq,
-                         uint32_t ack, const uint8_t *payload, uint32_t plen,
-                         int deliver_ns = 0); // see antenna_deliver_udp
-
-// TCP flag bits we encode/decode.
-constexpr uint8_t kTcpFin = 0x01;
-constexpr uint8_t kTcpSyn = 0x02;
-constexpr uint8_t kTcpRst = 0x04;
-constexpr uint8_t kTcpPsh = 0x08;
-constexpr uint8_t kTcpAck = 0x10;
-
-// veth: create a cross-namespace point-to-point link. One end is in net_ns 0 with
-// host_ip, the other in child_ns with child_ip. A datagram to either endpoint's IP
-// (from its peer's ns) is delivered into that endpoint's ns. Forwarding core for
-// container networking; a netlink RTM_NEWLINK front-end can drive it later.
-bool antenna_veth_connect(const uint8_t host_ip[4], int child_ns, const uint8_t child_ip[4]);
-int antenna_veth_route(const uint8_t dst_ip[4], int sender_ns, uint8_t out_src_ip[4]);
-bool antenna_veth_disconnect(const uint8_t ip[4]); // free the veth pair owning `ip`
-
-// Debug helper: print the Antenna table.
-void antenna_report();
-
-// True if any TCP socket is mid-connection (handshake/established/closing), so
-// the boot-core idle loop keeps polling the NIC at 100 Hz (the RX IRQ is gated
-// off). See the definition for why.
-bool antenna_has_active_socket();
+// For /proc/net and netlink.
+struct AntennaSeen {
+    int number;
+    AntennaKind kind;
+    uint8_t protocol;
+    bool v6;
+    TcpState state;
+    End here, there;
+    uint32_t out_waits, in_waits, uid, refs, dropped, tries, cwnd;
+    int32_t ssthresh;
+    uint8_t timer;               // 0 none, 1 retransmit, 2 keepalive or the end, 3 TIME_WAIT, 4 zero window
+    uint64_t left, rto;          // counts
+    uint64_t id;
+};
+// Up to `most` of them of this namespace and kind, `skip` left out. How many there were.
+uint32_t antenna_look(int ns, AntennaKind kind, bool v6, uint32_t skip, AntennaSeen *s, uint32_t most);
 
 } // namespace index

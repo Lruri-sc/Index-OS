@@ -13,16 +13,15 @@ void anti_skill_lock(AntiSkill &m) {
     uint32_t held = 0;
     uint32_t failed = 0;
     // ldaxr/stxr must stay in one asm block so the exclusive monitor set by the
-    // load survives to the store. `sevl` primes the local event register so the
-    // first WFE falls through; thereafter a contended core sleeps on WFE and is
-    // woken by the holder's store-release + SEV (see anti_skill_unlock).
+    // load survives to the store. Whoever finds the lock held sleeps in WFE with that
+    // monitor on the lock word: the store that lets go of it is what ends the WFE.
     asm volatile(
-        "   sevl\n"
-        "1: wfe\n"
-        "2: ldaxr   %w0, [%2]\n"   // load-acquire the lock word
-        "   cbnz    %w0, 1b\n"     // already held -> wait for an event, retry
-        "   stxr    %w1, %w3, [%2]\n" // try to claim it (store 1)
-        "   cbnz    %w1, 2b\n"     // lost the store race -> retry without WFE
+        "   b       2f\n"
+        "1: wfe\n"                // until somebody writes to the word (or for no reason: it looks again)
+        "2: ldaxr   %w0, [%2]\n"
+        "   cbnz    %w0, 1b\n"     // held
+        "   stxr    %w1, %w3, [%2]\n"
+        "   cbnz    %w1, 2b\n"     // somebody else was quicker, or the monitor was lost
         : "=&r"(held), "=&r"(failed)
         : "r"(&m.lock), "r"(1u)
         : "memory");
@@ -30,12 +29,34 @@ void anti_skill_lock(AntiSkill &m) {
     m.owner_cpu = static_cast<int32_t>(arch::this_cpu_id());
 }
 
+bool anti_skill_mine(const AntiSkill &m) {
+    return __atomic_load_n(&m.owner_cpu, __ATOMIC_RELAXED) == static_cast<int32_t>(arch::this_cpu_id());
+}
+
+bool anti_skill_trylock(AntiSkill &m) {
+    uint32_t held = 0;
+    uint32_t failed = 0;
+    asm volatile(
+        "1: ldaxr   %w0, [%2]\n"
+        "   cbnz    %w0, 2f\n"       // held by someone: give up
+        "   stxr    %w1, %w3, [%2]\n"
+        "   cbnz    %w1, 1b\n"       // lost the store race: look again
+        "2:\n"
+        : "=&r"(held), "=&r"(failed)
+        : "r"(&m.lock), "r"(1u)
+        : "memory");
+    if (held != 0) return false;
+    m.owner_cpu = static_cast<int32_t>(arch::this_cpu_id());
+    return true;
+}
+
 void anti_skill_unlock(AntiSkill &m) {
     m.owner_cpu = -1; // [dbg] mark free before releasing
-    // Store-release publishes the critical section's writes before the unlock,
-    // then SEV wakes any core parked on WFE in anti_skill_lock.
+    // The store-release publishes what was written under the lock. It also clears the exclusive monitor
+    // of each core that waits in anti_skill_lock(), and that is a wake-up event for its WFE (Arm ARM,
+    // "WFE wake-up events"). No SEV: it goes to every core there is, for every lock let go of, whether
+    // anybody waits or not. In an emulator that wakes one host thread for each idle core each time.
     asm volatile("stlr wzr, [%0]" ::"r"(&m.lock) : "memory");
-    arch::send_event();
 }
 
 uint64_t anti_skill_lock_irqsave(AntiSkill &m) {

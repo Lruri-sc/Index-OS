@@ -21,15 +21,16 @@ static void put32(unsigned char *p, unsigned v) { p[0]=v; p[1]=v>>8; p[2]=v>>16;
 static unsigned get32(const unsigned char *p) { return p[0]|(p[1]<<8)|(p[2]<<16)|((unsigned)p[3]<<24); }
 
 int main(void) {
-    int *sh = mmap(0, sizeof(int) * (N + 2), PROT_READ | PROT_WRITE,
+    int *sh = mmap(0, sizeof(int) * (N + 3), PROT_READ | PROT_WRITE,
                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (sh == MAP_FAILED) { printf("CHANSPSC MMAP-FAIL\n"); return 1; }
     int *counts = sh;                 // counts[0..N-1]
     volatile int *total = &sh[N];     // real datagrams consumed across both readers
     volatile int *bad = &sh[N + 1];   // torn-frame (wrong-length) count
+    volatile int *left = &sh[N + 2];  // readers that have left their loop
 
     for (int round = 0; round < ROUNDS; ++round) {
-        memset(sh, 0, sizeof(int) * (N + 2));
+        memset(sh, 0, sizeof(int) * (N + 3));
 
         int srv = socket(AF_UNIX, SOCK_DGRAM, 0);
         struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX;
@@ -51,8 +52,10 @@ int main(void) {
                     while (sendto(cli, p, 4, 0, (struct sockaddr *)&to, sizeof to) != 4) sched_yield();
                 }
                 put32(p, SENT);
-                for (int i = 0; i < 40; ++i)   // sentinels flush both readers out
-                    while (sendto(cli, p, 4, 0, (struct sockaddr *)&to, sizeof to) != 4) sched_yield();
+                // Sentinels flush both readers out. (They are sent until both are: a queue that nobody reads any
+                // more has room for eleven, and whoever sends a twelfth sleeps.)
+                while (__atomic_load_n(left, __ATOMIC_RELAXED) < 2)
+                    if (sendto(cli, p, 4, MSG_DONTWAIT, (struct sockaddr *)&to, sizeof to) != 4) sched_yield();
                 _exit(0);
             }
         }
@@ -74,6 +77,7 @@ int main(void) {
                 __atomic_add_fetch(bad, 1, __ATOMIC_RELAXED); // torn frame: wrong length
             }
         }
+        __atomic_add_fetch(left, 1, __ATOMIC_RELAXED);
         if (reader == 0) _exit(0);         // reader child done
 
         waitpid(reader, 0, 0);

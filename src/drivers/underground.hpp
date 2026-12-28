@@ -57,6 +57,11 @@ struct VirtioPciCfg {
 // the required common+notify structures were not found.
 VirtioPciCfg underground_virtio_cfg(PciAddr a);
 
+// May the function pull its interrupt line (INTx)? Several share one line, and a line that is
+// pulled by a device nobody asks what it wants stays pulled: the interrupt never ends. So only
+// those with a driver that listens may; underground_quiesce_unused() silences all of them.
+void underground_line(PciAddr a, bool on);
+
 // Walk every present function on bus 0 and quiesce devices we don't drive:
 // halt the device-specific state machine (xHCI USBCMD.R/S=0, HDA GCTL=0) and
 // then clear Bus Master + Memory Space in the PCI command register so QEMU's

@@ -57,6 +57,25 @@ reset:
 .size _start, . - _start
 
 /*
+ * teleport_go_high(fn, a, b, c): goes on at fn's alias in the high half, on this
+ * stack's alias there. The link register and the frame pointer are cleared: there is
+ * no way back, and a backtrace ends here.
+ */
+.global teleport_go_high
+.type teleport_go_high, %function
+teleport_go_high:
+    mov     x9, sp
+    orr     sp, x9, #0xffffff8000000000     // kHighHalfBase
+    orr     x9, x0, #0xffffff8000000000
+    mov     x0, x1
+    mov     x1, x2
+    mov     x2, x3
+    mov     x29, xzr
+    mov     x30, xzr
+    br      x9
+.size teleport_go_high, . - teleport_go_high
+
+/*
  * Secondary core entry. PSCI CPU_ON lands a freshly woken core here at this
  * routine's PHYSICAL address with its MMU off and interrupts masked. We pass the
  * physical top of that core's stack as the PSCI context_id (x0), so the only

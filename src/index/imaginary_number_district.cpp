@@ -1,11 +1,15 @@
+#include "index/lateran.hpp"
 #include "index/imaginary_number_district.hpp"
 
+#include "arch/aarch64/cpu.hpp"
 #include "drivers/aleister.hpp"
 #include "drivers/ramfb.hpp" // canvas_putc: mirror the console onto the framebuffer
 #include "index/anti_skill.hpp"
+#include "index/artificial_heaven.hpp" // kMaxCpus
 #include "index/esper.hpp"
-#include "index/fortis931.hpp"
-#include "index/usermode.hpp"
+#include "index/item.hpp"
+#include "index/kinuhata.hpp"
+#include "index/sister_relay.hpp"
 
 namespace index::imaginary_number_district {
 
@@ -22,90 +26,63 @@ bool g_ready = false;
 // the moment the IRQ owns the FIFO. (Linux likewise: once the UART is in
 // interrupt mode, the ISR is the only thing that touches the RX register.)
 bool g_rx_irq_on = false;
-uint32_t g_fg_pgrp = 0; // 0 = none (job control off / pre-tcsetpgrp)
-bool g_isig = true;     // matches default termios (ISIG on)
-char g_vintr = 3;       // Ctrl-C
-char g_vsusp = 26;      // Ctrl-Z (VSUSP) -> SIGTSTP (job-control stop)
+bool g_to_terminal = false;
+bool g_typed_waits = false; // the terminal had no room for more
 
-// Serializes whole output items (a string, a number) so concurrent prints from
-// multiple cores cannot interleave mid-token into garbage. Lines from different
-// cores may still alternate -- like printk on SMP -- but never shred a token.
-AntiSkill g_console_lock;
+// The line has one speaker at a time (Turn). Nothing else is locked by who has it.
+AntiSkill g_speaker;
+// What a CPU says is kept until the line is complete, and goes out in one piece.
+struct Line {
+    uint32_t length;
+    char text[252];
+};
+Line g_lines[kMaxCpus];
 
-// The console is currently LOCK-FREE: g_console_locking is never set true.
-// Reason: the AntiSkill spinlock (ldaxr/stxr + wfe) hangs under Apple HVF when
-// taken in the early-boot window (before enable_irq / SMP bring-up) -- the banner
-// printed but the next locked write spun forever. Taking it only AFTER SMP is up
-// instead deadlocked the boot core against the secondaries already parked on wfe.
-// Boot prints are single-core; EL0 prints go through syscalls. The only cost of
-// lock-free is that simultaneous prints from different cores MAY interleave a
-// token (printk-on-SMP style) -- never a crash. enable_locking() is retained for
-// when the underlying pre-IRQ wfe-under-HVF issue is root-caused. See utm-deploy.
-bool g_console_locking = false;
-
-uint64_t console_lock() {
-    return g_console_locking ? anti_skill_lock_irqsave(g_console_lock) : 0;
-}
-
-void console_unlock(uint64_t flags) {
-    if (g_console_locking) {
-        anti_skill_unlock_irqrestore(g_console_lock, flags);
-    }
-}
-
-// kmsg ring: every emitted byte lands here so `dmesg` / /proc/kmsg can replay.
-// Lock-piggyback: writers already hold g_console_lock, so the ring is updated
-// without a separate lock.
-constexpr uint32_t kKmsgSize = 16384;
+// The kernel's log, for dmesg and /proc/kmsg: what the kernel has said. (Not what programs
+// print: anybody may read this.) Whoever has the line writes here.
 char g_kmsg[kKmsgSize];
 uint32_t g_kmsg_head = 0;   // next write offset
 uint32_t g_kmsg_bytes = 0;  // total bytes written (capped at kKmsgSize)
+uint64_t g_kmsg_total = 0;  // (not capped)
 
 void kmsg_put(char c) {
     g_kmsg[g_kmsg_head] = c;
     g_kmsg_head = (g_kmsg_head + 1) % kKmsgSize;
     if (g_kmsg_bytes < kKmsgSize) ++g_kmsg_bytes;
+    ++g_kmsg_total;
 }
 
 char hex_digit(uint8_t value) {
     return value < 10 ? char('0' + value) : char('a' + value - 10);
 }
 
-// Unlocked emit primitives: only ever called while g_console_lock is held, so
-// they must NOT take the lock themselves (AntiSkill is not recursive). Every
-// byte sent to the UART also lands in the kmsg ring.
-void emit_char(char c) {
-    drivers::electro_master_putc(g_line, c);
-    kmsg_put(c);
-    drivers::canvas_putc(c); // mirror to the framebuffer console (no-op until enabled)
-}
-
-void emit_str(const char *s) {
-    drivers::electro_master_write(g_line, s);
-    for (const char *p = s; *p; ++p) { kmsg_put(*p); drivers::canvas_putc(*p); }
-}
-
-void emit_hex(uint64_t value) {
-    emit_str("0x");
-    for (int shift = 60; shift >= 0; shift -= 4) {
-        emit_char(hex_digit(uint8_t((value >> shift) & 0xf)));
+// (With interrupts masked.)
+void flush_line(Line &l) {
+    const uint32_t n = l.length;
+    if (n == 0) return;
+    l.length = 0;
+    Turn turn;
+    for (uint32_t i = 0; i < n; ++i) {
+        drivers::electro_master_putc(g_line, l.text[i]);
+        kmsg_put(l.text[i]);
+        drivers::canvas_putc(l.text[i]); // the same on the screen, if there is one
     }
 }
-
-void emit_dec(uint64_t value) {
-    char buf[21];
-    uint32_t pos = 0;
-    if (value == 0) {
-        emit_char('0');
-        return;
+void say(const char *s, uint32_t n) {
+    if (!g_ready) return;
+    const uint64_t flags = arch::read_daif();
+    arch::disable_irq();
+    Line &l = g_lines[arch::this_cpu_id() % kMaxCpus];
+    for (uint32_t i = 0; i < n; ++i) {
+        l.text[l.length++] = s[i];
+        if (s[i] == '\n' || l.length == sizeof(l.text)) flush_line(l);
     }
-    while (value && pos < sizeof(buf)) {
-        buf[pos++] = char('0' + (value % 10));
-        value /= 10;
-    }
-    while (pos) {
-        emit_char(buf[--pos]);
-    }
+    arch::write_daif(flags);
+}
+uint32_t length_of(const char *s) {
+    uint32_t n = 0;
+    while (s[n] != 0) ++n;
+    return n;
 }
 
 } // namespace
@@ -119,75 +96,66 @@ bool ready() {
     return g_ready;
 }
 
-void putc(char c) {
-    if (!g_ready) {
-        return;
-    }
-    const uint64_t flags = console_lock();
-    emit_char(c);
-    console_unlock(flags);
+Turn::Turn() : flags(arch::read_daif()) {
+    arch::disable_irq();
+    // One CPU has nobody to wait for, and before the MMU is on it could not (mmu_on). Nor
+    // does a CPU wait for itself: what goes wrong while it speaks is reported all the same.
+    if (!arch::mmu_on() || anti_skill_mine(g_speaker)) return;
+    // Whoever takes as long as this has died in the middle of a word.
+    for (uint32_t tries = 0; !mine && tries < 1u << 26; ++tries) mine = anti_skill_trylock(g_speaker);
+}
+Turn::~Turn() {
+    if (mine) anti_skill_unlock(g_speaker);
+    arch::write_daif(flags);
 }
 
-void write(const char *s) {
-    if (!g_ready) {
-        return;
-    }
-    const uint64_t flags = console_lock();
-    emit_str(s);
-    console_unlock(flags);
+void put_raw(char c) {
+    if (!g_ready) return;
+    Turn turn;
+    drivers::electro_master_put(g_line, c);
+    drivers::canvas_putc(c);
 }
 
+void put_text(const char *text, uint64_t length) {
+    if (!g_ready) return;
+    Turn turn;
+    for (uint64_t i = 0; i < length; ++i) {
+        if (text[i] == '\n') put_raw('\r');
+        put_raw(text[i]);
+    }
+}
+
+void putc(char c) { say(&c, 1); }
+void write(const char *s) { say(s, length_of(s)); }
 void writeln(const char *s) {
-    if (!g_ready) {
-        return;
-    }
-    const uint64_t flags = console_lock();
-    emit_str(s);
-    emit_char('\n');
-    console_unlock(flags);
+    write(s);
+    putc('\n');
 }
-
 void hex(uint64_t value) {
-    if (!g_ready) {
-        return;
-    }
-    const uint64_t flags = console_lock();
-    emit_hex(value);
-    console_unlock(flags);
+    char text[18] = {'0', 'x'};
+    for (uint32_t i = 0; i < 16; ++i) text[2 + i] = hex_digit(static_cast<uint8_t>(value >> (60 - 4 * i) & 0xf));
+    say(text, sizeof(text));
+}
+void dec(uint64_t value) {
+    char text[20];
+    uint32_t at = sizeof(text);
+    do text[--at] = static_cast<char>('0' + value % 10);
+    while ((value /= 10) != 0);
+    say(text + at, sizeof(text) - at);
 }
 
-void dec(uint64_t value) {
-    if (!g_ready) {
-        return;
-    }
-    const uint64_t flags = console_lock();
-    emit_dec(value);
-    console_unlock(flags);
+void flush() {
+    const uint64_t flags = arch::read_daif();
+    arch::disable_irq();
+    if (g_ready) flush_line(g_lines[arch::this_cpu_id() % kMaxCpus]);
+    arch::write_daif(flags);
 }
 
 namespace {
 
-// Kernel-side console input ring. The PL011 RX IRQ drains the hardware FIFO
-// into this software ring; read syscalls consume from the ring. Two reasons
-// the ring exists instead of read-directly-from-PL011:
-//   1. The IRQ path needs to *inspect* each byte (VINTR / Ctrl-C) and consume
-//      it BEFORE handing it to userland, so it can deliver SIGINT to the
-//      foreground process group regardless of whether anyone is reading.
-//   2. PL011's RX FIFO is only 32 bytes; under heavy paste the IRQ can drain
-//      it into a bigger software buffer the userland reader can take its time
-//      with.
-// Producer = the PL011 RX IRQ (routed to the boot core); consumer = the read()
-// syscall, which since the EL0-SMP migration runs on ANY core. That makes this a
-// genuine cross-core producer/consumer: g_input_size is incremented by push and
-// decremented by pop from different cores (a non-atomic read-modify-write on
-// both sides = a lost-update race), and ring slots written on the boot core are
-// read on another with no barrier. A short irqsave spinlock serialises push/pop
-// -- the natural granularity for one shared device, and irqsave so the RX IRQ
-// can never deadlock against a consumer holding the lock on the same core. (The
-// lock is a leaf: push/pop never call out while holding it, so it never nests
-// with g_esper_lock -- the IRQ's SIGINT/ipc_wake happen outside input_push.)
-// Before this, burst input raced and bytes were dropped/reordered: a quickly
-// typed command could arrive scrambled (e.g. "stress.sh" -> "strress.hs").
+// What was typed while no process was there to read it: the kernel's own shell takes it
+// from here, and the terminal at the start of the first process. Filled by the UART's
+// interrupt on the boot core, read on any; the lock is a leaf.
 constexpr uint32_t kInputRingSize = 256;
 char g_input_ring[kInputRingSize];
 uint32_t g_input_head = 0;
@@ -205,9 +173,10 @@ struct EvdevEv { uint64_t sec, usec; uint16_t type, code; int32_t value; }; // 2
 constexpr int kEvdevCap = 256;
 EvdevEv g_evdev_q[kEvdevCap];
 int g_ev_head = 0, g_ev_tail = 0, g_ev_size = 0;
-static void ev_push_locked(uint16_t type, uint16_t code, int32_t value) {
+uint64_t g_ev_keys = 0; // that there have been
+void ev_push_locked(const LateranTime &when, uint16_t type, uint16_t code, int32_t value) {
     if (g_ev_size >= kEvdevCap) { g_ev_tail = (g_ev_tail + 1) % kEvdevCap; --g_ev_size; }
-    g_evdev_q[g_ev_head] = EvdevEv{0, 0, type, code, value};
+    g_evdev_q[g_ev_head] = EvdevEv{static_cast<uint64_t>(when.seconds), when.nanos / 1000, type, code, value};
     g_ev_head = (g_ev_head + 1) % kEvdevCap;
     ++g_ev_size;
 }
@@ -223,11 +192,19 @@ void input_push(char c) {
     g_input_ring[g_input_head] = c;
     g_input_head = (g_input_head + 1) % kInputRingSize;
     ++g_input_size;
-    // Mirror to the evdev queue (under the same lock): press, release, SYN_REPORT.
-    ev_push_locked(1 /*EV_KEY*/, static_cast<uint16_t>(static_cast<unsigned char>(c)), 1);
-    ev_push_locked(1 /*EV_KEY*/, static_cast<uint16_t>(static_cast<unsigned char>(c)), 0);
-    ev_push_locked(0 /*EV_SYN*/, 0, 0);
     anti_skill_unlock_irqrestore(g_input_lock, f);
+}
+// The key as /dev/input/event0 reports it: press, release, SYN_REPORT.
+void evdev_push(char c) {
+    const LateranTime now = lateran_now();
+    const uint64_t f = anti_skill_lock_irqsave(g_input_lock);
+    const auto code = static_cast<uint16_t>(static_cast<unsigned char>(c));
+    ev_push_locked(now, 1 /*EV_KEY*/, code, 1);
+    ev_push_locked(now, 1 /*EV_KEY*/, code, 0);
+    ev_push_locked(now, 0 /*EV_SYN*/, 0, 0);
+    ++g_ev_keys;
+    anti_skill_unlock_irqrestore(g_input_lock, f);
+    (void)item_ring(Thing::keys, 0, kHearIn);
 }
 
 int input_pop() {
@@ -266,18 +243,19 @@ int evdev_read(void *dst, int cap) {
     return n;
 }
 
-// Pending queued input_event count (for non-blocking read / poll readiness).
-int evdev_avail() {
+bool evdev_poll(PollStamp *stamp) {
     const uint64_t f = anti_skill_lock_irqsave(g_input_lock);
-    const int s = g_ev_size;
+    const bool any = g_ev_size != 0;
+    if (stamp != nullptr) stamp->input = g_ev_keys;
     anti_skill_unlock_irqrestore(g_input_lock, f);
-    return s;
+    return any;
 }
 
 int try_read() {
     if (!g_ready) {
         return -1;
     }
+    flush(); // (a prompt has no end of the line)
     // Ring first. The direct-PL011 fallback is ONLY for the pre-IRQ boot path
     // (read_blocking before enable_rx_irq). Once the IRQ owns the FIFO, never
     // touch the hardware register here -- doing so would race the IRQ's drain
@@ -289,20 +267,6 @@ int try_read() {
     return drivers::electro_master_try_read(g_line);
 }
 
-bool has_input() {
-    if (!g_ready) {
-        return false;
-    }
-    const uint64_t f = anti_skill_lock_irqsave(g_input_lock);
-    const bool nonempty = g_input_size > 0;
-    anti_skill_unlock_irqrestore(g_input_lock, f);
-    if (nonempty) return true;
-    // After the IRQ owns the FIFO, the ring is authoritative: don't peek the
-    // hardware (a byte sitting in the FIFO is drained + wakes us via the IRQ).
-    if (g_rx_irq_on) return false;
-    return drivers::electro_master_has_input(g_line);
-}
-
 namespace {
 
 // QEMU 'virt' machine UART0 is SPI 1 -> GIC INTID 32 + 1 = 33. The PL011's
@@ -310,60 +274,65 @@ namespace {
 // FIFO becomes non-empty long enough to trip the RX timeout (RTIM).
 constexpr uint32_t kUartIntId = 33;
 
-void pl011_rx_irq(void *) {
-    // Drain the entire RX FIFO into the software ring; each byte goes through
-    // a VINTR filter first. When ISIG is enabled and the byte matches VINTR
-    // (default 0x03 = Ctrl-C), the byte is CONSUMED -- it does NOT enter the
-    // ring -- and SIGINT is delivered to every Esper in the foreground pgrp.
-    // That's how real Linux makes Ctrl-C interrupt a backgrounded `sleep 30`:
-    // the TTY layer turns the keystroke into a signal long before the shell
-    // gets around to reading the byte.
-    bool delivered = false;
+// The UART's FIFO has one reader at a time, and its bytes go on in the order they came.
+// (Before g_esper_lock and the relay's: what is typed wakes readers and sends signals.)
+AntiSkill g_rx_lock;
+
+} // namespace
+
+void take_typed() {
+    if (!g_ready) return;
+    const uint64_t f = anti_skill_lock_irqsave(g_rx_lock);
     for (;;) {
+        const bool room = !g_to_terminal || sr_master_write_ready(kConsoleRelay);
+        __atomic_store_n(&g_typed_waits, !room, __ATOMIC_RELEASE);
+        if (!room) break;
         const int ch = drivers::electro_master_try_read(g_line);
         if (ch < 0) break;
-        const char c = static_cast<char>(ch);
-        if (g_isig && c == g_vintr && g_fg_pgrp != 0) {
-            fortis931_kill_pgrp(g_fg_pgrp, /*SIGINT*/2);
-            delivered = true;
-            continue; // consume the byte; never let userland read it
-        }
-        if (g_isig && c == g_vsusp && g_fg_pgrp != 0) {
-            fortis931_kill_pgrp(g_fg_pgrp, /*SIGTSTP*/20); // Ctrl-Z stops the fg job
-            delivered = true;
-            continue;
-        }
-        input_push(c);
+        const auto byte = static_cast<uint8_t>(ch);
+        evdev_push(static_cast<char>(ch));
+        if (g_to_terminal) (void)sr_master_write(kConsoleRelay, &byte, 1);
+        else input_push(static_cast<char>(ch));
     }
-    drivers::electro_master_clear_rx_irq(g_line);
-    linux_ipc_wake(Esper::IpcWaitKind::ConsoleRead, -1);
-    (void)delivered;
+    anti_skill_unlock_irqrestore(g_rx_lock, f);
 }
 
+bool typed_waits() { return __atomic_load_n(&g_typed_waits, __ATOMIC_ACQUIRE); }
+
+void typed_to_terminal(bool on) {
+    const uint64_t f = anti_skill_lock_irqsave(g_rx_lock);
+    g_to_terminal = on;
+    for (int ch; on && sr_master_write_ready(kConsoleRelay) && (ch = input_pop()) >= 0;) {
+        const auto byte = static_cast<uint8_t>(ch);
+        (void)sr_master_write(kConsoleRelay, &byte, 1);
+    }
+    anti_skill_unlock_irqrestore(g_rx_lock, f);
+}
+
+namespace {
+bool pl011_rx_irq(void *) {
+    // The latches first, the FIFO after them. The UART latches "there is something"
+    // when the FIFO stops being empty: cleared after the FIFO was read to its end, the
+    // latch of a byte that had come in between was gone, that byte stayed where it was,
+    // and with the FIFO never empty again no interrupt ever came. (Cleared too early
+    // costs at most one interrupt for nothing.)
+    drivers::electro_master_clear_rx_irq(g_line);
+    take_typed();
+    return true;
+}
 } // namespace
 
 void enable_rx_irq() {
     if (!g_ready) return;
-    // Drain any byte already sitting in the FIFO into the ring BEFORE handing the
-    // FIFO to the IRQ, so nothing typed during the boot->IRQ handover is stranded
-    // (after g_rx_irq_on flips, try_read won't touch the hardware FIFO anymore).
-    for (;;) {
-        const int ch = drivers::electro_master_try_read(g_line);
-        if (ch < 0) break;
-        input_push(static_cast<char>(ch));
-    }
+    // What was typed before goes on now, so that nothing is stranded (after g_rx_irq_on
+    // flips, try_read won't touch the hardware FIFO anymore): after the UART's latches
+    // have been cleared, see pl011_rx_irq.
     drivers::electro_master_enable_rx_irq(g_line);
-    drivers::aleister_register(kUartIntId, pl011_rx_irq, nullptr);
+    take_typed();
+    drivers::aleister_register(kUartIntId, pl011_rx_irq, nullptr, "uart-pl011");
     drivers::aleister_enable(kUartIntId, 0x80);
     g_rx_irq_on = true; // from here the IRQ is the sole hardware-FIFO consumer
 }
-
-void set_fg_pgrp(uint32_t pgrp) { g_fg_pgrp = pgrp; }
-uint32_t get_fg_pgrp() { return g_fg_pgrp; }
-void set_console_isig(bool on, char vintr) { g_isig = on; g_vintr = vintr; }
-void set_console_vsusp(char vsusp) { g_vsusp = vsusp; }
-bool console_isig() { return g_isig; }
-char console_vintr() { return g_vintr; }
 
 char read_blocking() {
     while (true) {
@@ -375,8 +344,6 @@ char read_blocking() {
     }
 }
 
-void enable_locking() { g_console_locking = true; }
-
 void banner() {
     writeln("");
     writeln("Index kernel (arm-Index / UTM port)");
@@ -386,14 +353,17 @@ void banner() {
 }
 
 uint32_t kmsg_size() { return g_kmsg_bytes; }
+uint64_t kmsg_total() { return __atomic_load_n(&g_kmsg_total, __ATOMIC_RELAXED); }
 
-uint32_t kmsg_read(char *out, uint32_t cap) {
-    if (out == nullptr || cap == 0 || g_kmsg_bytes == 0) return 0;
-    const uint32_t n = (g_kmsg_bytes < cap) ? g_kmsg_bytes : cap;
+uint32_t kmsg_read(char *out, uint32_t cap, uint32_t from) {
+    if (out == nullptr || cap == 0 || g_kmsg_bytes <= from) return 0;
+    Turn turn; // (nobody says anything meanwhile)
+    const uint32_t left = g_kmsg_bytes - from;
+    const uint32_t n = (left < cap) ? left : cap;
     // Oldest byte: if the ring hasn't wrapped (bytes < size), it's at index 0.
     // Once wrapped, it's at head (the next slot to overwrite). Either way the
     // logical oldest is (head - bytes) mod size.
-    const uint32_t start = (g_kmsg_head + kKmsgSize - g_kmsg_bytes) % kKmsgSize;
+    const uint32_t start = (g_kmsg_head + kKmsgSize - left) % kKmsgSize;
     for (uint32_t i = 0; i < n; ++i) {
         out[i] = g_kmsg[(start + i) % kKmsgSize];
     }

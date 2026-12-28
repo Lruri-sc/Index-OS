@@ -4,35 +4,54 @@
 
 namespace index {
 
-// Fortis931: Stiyl Magnus's remote-incineration spell. By naming his target
-// Stiyl can burn it from a distance -- no contact, no warning. Here it is the
-// signals layer: name an Esper by pid and end it from afar. MVP only does
-// default termination (no handler registration, no sigaction, no async
-// console Ctrl-C yet), so every supported signal has the same effect: tear
-// the target down, release its pipes, and -- if its parent is sitting in
-// wait() -- hand the exit code to that parent on its next schedule. SIGKILL
-// and SIGTERM behave identically here; the distinction will matter when
-// handler registration arrives.
+// Fortis931 (Stiyl Magnus's name as a magician): he names his target and burns it from a
+// distance. Here it is the sending of signals: name a task, a process, a process group or a
+// terminal's foreground, and the signal goes there. What becomes of it is the business of
+// whoever takes it: capacity_down.hpp.
+struct Esper;
+struct Group;
+struct Number;
+struct SigOrigin; // signals_waiting.hpp: what a signal says about its sender
+struct SignalEntry;
+
 constexpr int kSigInt = 2;
 constexpr int kSigKill = 9;
 constexpr int kSigTerm = 15;
 constexpr int kSigChld = 17;
 
-// Returns true if `target_slot` was a live Esper that we killed, false if it
-// was already dead/free or out of range. `sig` is recorded in the target's
-// exit_code as 128 + sig (the conventional "killed by signal N" code).
-bool fortis931_kill(int target_slot, int sig);
+// gone: there is no such task or process (any more). full: a real-time signal that finds no
+// room to wait in (-EAGAIN), and nothing has happened.
+enum class Sent : uint8_t { gone, done, full };
 
-// Send `sig` to every Esper whose pgrp == `pgrp`. Returns the count of
-// successful deliveries. Used by the PL011 RX IRQ path to forward VINTR
-// (Ctrl-C) / VQUIT / VSUSP to the foreground process group of the console.
-// Special-cases waiting state: the target gets its saved X0 pre-set to
-// -EINTR, then state -> ready, so the in-flight wait/nanosleep/read syscall
-// returns -EINTR after the signal handler eventually rt_sigreturns (or
-// immediately, if SIG_DFL terminates).
-int fortis931_kill_pgrp(uint32_t pgrp, int sig);
+// To this process: whichever thread does not block the signal takes it, first of all
+// `preferred` (one of its threads, or nullptr). SIGCONT continues all its threads, a stop signal
+// nobody catches stops all, a deadly one ends all. `origin`: what the receiver learns of the
+// sender; without one the signal is the kernel's own (SI_KERNEL). `brought`: what a timer has for
+// its signal; it waits afterwards if there is anybody who may want it. `one_of_many`: others get it
+// as well (a process group, everybody), and so shall the child that this process is just making.
+bool fortis931_kill_process_locked(Group &g, int sig, Esper *preferred = nullptr, const SigOrigin *origin = nullptr);
+Sent fortis931_send_process_locked(Group &g, int sig, Esper *preferred, const SigOrigin *origin,
+                                   SignalEntry *brought = nullptr, bool one_of_many = false);
 
-// cpu-0 100 Hz setitimer(ITIMER_REAL) -> SIGALRM tick. Call from wake_sleepers
+// To this one thread (tkill(), and what a task has done itself). It is the only one to take the
+// signal; what the signal does to a process, it does to all of it all the same.
+Sent fortis931_send_thread_locked(Esper &t, int sig, const SigOrigin *origin, SignalEntry *brought = nullptr);
+
+// Once to every process of the group, from the kernel (a terminal's keys, a session that
+// ends). How many there were. (The first one takes the lock; the caller holds the number. nullptr: nobody.)
+int fortis931_kill_pgrp(Number *pgrp, int sig);
+int fortis931_kill_pgrp_locked(Number &pgrp, int sig);
+
+// Every thread of the process stops: a sleeper where it is, the others on their way out of the
+// kernel. Caller holds g_esper_lock, and that nobody catches the signal is known.
+void fortis931_stop_process_locked(Group &g, int sig);
+
+// Something has come for `t` that it sees to by itself, on its way out of the kernel: a CPU that runs it is
+// called, and if it sleeps it gets up, unless nothing but what it waits for ends that sleep, or it lies
+// stopped. (Its call is made again, and finds out whether it goes on: way_out.hpp.)
+void esper_rouse_locked(Esper &t);
+
+// CPU 0: timers that have run out, and limits on CPU time. Call from wake_sleepers
 // with g_esper_lock held.
 void fortis931_itimer_tick_locked();
 

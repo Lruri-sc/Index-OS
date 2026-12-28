@@ -1,15 +1,13 @@
 #include "drivers/random_vector.hpp"
 
+#include "arch/aarch64/cpu.hpp"
 #include "drivers/underground.hpp"
 #include "index/anti_skill.hpp"
-#include "index/imaginary_number_district.hpp"
-#include "index/last_order.hpp"
 #include "index/mmio.hpp"
+#include "index/system_scan.hpp"
 #include "index/teleport.hpp"
 
 namespace index::drivers {
-
-namespace district = index::imaginary_number_district;
 
 namespace {
 
@@ -128,27 +126,20 @@ uint32_t request_chunk(uint8_t *out, uint32_t len) {
     g_q.avail.idx = uint16_t(g_q.avail.idx + 1);
     asm volatile("dsb sy" ::: "memory");
     write16(g_notify, 0);
-    // Spin (bounded) for the device's used update.
-    for (uint64_t spin = 0; spin < 50000000ULL; ++spin) {
-        asm volatile("dsb sy" ::: "memory");
-        if (g_q.used.idx != g_used_last) {
-            const VUsedElem &e = g_q.used.ring[g_used_last % kRing];
-            g_used_last = uint16_t(g_used_last + 1);
-            uint32_t got = e.len;
-            if (got > len) got = len;
-            for (uint32_t i = 0; i < got; ++i) out[i] = g_bufs[slot][i];
-            index::anti_skill_unlock_irqrestore(g_rv_lock, rvflags);
-            return got;
-        }
+    // It answers at once. One that has let us wait for a tenth of a second is not asked again: the
+    // buffer is still its own, and what comes late must not be taken for the answer to something else.
+    const uint64_t begin = arch::counter(), patience = scan_frequency() / 10;
+    uint32_t got = 0;
+    while (__atomic_load_n(&g_q.used.idx, __ATOMIC_ACQUIRE) == g_used_last && g_rv.present) g_rv.present = arch::counter() - begin < patience;
+    if (g_rv.present) {
+        const VUsedElem &e = g_q.used.ring[g_used_last % kRing];
+        g_used_last = uint16_t(g_used_last + 1);
+        got = e.len < len ? e.len : len;
+        __builtin_memcpy(out, g_bufs[slot], got);
+        __builtin_memset(g_bufs[slot], 0, kChunkBytes);
     }
-    // Timed out with the request still outstanding. Resync our used cursor to the
-    // device's current head so a LATE completion of THIS descriptor can't later be
-    // mistaken for the NEXT request's completion -- that would consume the wrong
-    // ring slot and hand back another buffer's stale bytes (used-ring desync). We
-    // forfeit this chunk; getrandom() PRNG-fills the unfilled tail.
-    g_used_last = g_q.used.idx;
     index::anti_skill_unlock_irqrestore(g_rv_lock, rvflags);
-    return 0; // device didn't answer
+    return got;
 }
 
 } // namespace
@@ -178,8 +169,6 @@ RandomVector random_vector_probe() {
     return g_rv;
 }
 
-const RandomVector &random_vector_status() { return g_rv; }
-
 uint32_t random_vector_read(uint8_t *buf, uint32_t len) {
     if (buf == nullptr || len == 0 || !g_rv.present) return 0;
     uint32_t done = 0;
@@ -189,18 +178,7 @@ uint32_t random_vector_read(uint8_t *buf, uint32_t len) {
         if (got == 0) break;
         done += got;
     }
-    g_rv.bytes_drawn += done;
     return done;
-}
-
-void random_vector_report() {
-    if (!g_rv.present) {
-        district::writeln("RandomVector: no virtio-rng.");
-        return;
-    }
-    district::write("RandomVector: virtio-rng ready, ");
-    district::dec(g_rv.bytes_drawn);
-    district::writeln(" bytes drawn");
 }
 
 } // namespace index::drivers

@@ -30,18 +30,26 @@ struct StiylMagnus {
 StiylMagnus stiyl_magnus_probe();
 const StiylMagnus &stiyl_magnus_status();
 
-// File system surface used by Lateran when a path starts with "/host". Each
-// strips the "/host" prefix before calling here (so "/host/foo" -> "foo",
-// "/host" -> "" = root).
-int64_t stiyl_read_file(const char *path, char *buf, uint32_t cap);
-bool stiyl_stat(const char *path, LateranEntry *out);
+// What Lateran asks for when a path begins with "/host": here without that ("/foo/bar"; "" is the root). Everything is
+// asked of the host anew, by its name: a file that somebody has open is the one that is called so now.
+//
+// [off, off + len) of a file; how many bytes of it there were, or have been written. -1: it cannot be done, -28: there is no
+// room there.
+int64_t stiyl_pread(const char *path, uint64_t off, char *buf, uint32_t len);
+int64_t stiyl_pwrite(const char *path, uint64_t off, const char *buf, uint32_t len);
+int64_t stiyl_write_file(const char *path, const char *buf, uint32_t len); // all of it; made, if it is not there
+bool stiyl_stat(const char *path, LateranEntry *out);                      // (of a link: the link)
 bool stiyl_is_dir(const char *path);
-uint32_t stiyl_list_dir(const char *path, LateranEntry *out, uint32_t max);
-
-// Write side (Tlcreate / Twrite / Tremove). atomic create-or-truncate.
-// Returns bytes written, or -1 on failure.
-int64_t stiyl_write_file(const char *path, const char *buf, uint32_t len);
-bool stiyl_unlink(const char *path);
+uint32_t stiyl_names(const char *path, uint64_t *at, LateranEntry *out, uint32_t max); // see lateran_names(); without "." and ".."
+Outcome stiyl_unlink(const char *path); // or an empty directory
 bool stiyl_truncate(const char *path, uint64_t new_size);
+Outcome stiyl_chmod(const char *path, uint32_t mode);
+Outcome stiyl_chown(const char *path, uint32_t uid, uint32_t gid); // ~0: as it is
+Outcome stiyl_utime(const char *path, const LateranTime &atime, const LateranTime &mtime);
+Outcome stiyl_mkdir(const char *path);
+Outcome stiyl_symlink(const char *target, const char *path);
+int32_t stiyl_readlink(const char *path, char *out, uint32_t cap);
+int64_t stiyl_link(const char *path, const char *to);   // 0 or -errno, as the host says it
+int64_t stiyl_rename(const char *path, const char *to); // the same
 
 } // namespace index::drivers

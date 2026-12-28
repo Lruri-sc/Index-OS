@@ -20,6 +20,7 @@ struct ElectroMaster {
 bool electro_master_ready(const ElectroMaster &line);
 bool electro_master_has_input(const ElectroMaster &line);
 void electro_master_putc(const ElectroMaster &line, char c);
+void electro_master_put(const ElectroMaster &line, char c); // as it is: no CR before LF
 void electro_master_write(const ElectroMaster &line, const char *s);
 int electro_master_try_read(const ElectroMaster &line);
 // Enable RX interrupt source on the UART (PL011 RXIM + RTIM). Caller routes

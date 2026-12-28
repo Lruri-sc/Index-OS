@@ -26,7 +26,7 @@
 
 .global enter_user
 .type enter_user, %function
-enter_user:                 // x0 = user entry, x1 = user stack top, x2 = ttbr0
+enter_user:                 // x0 = user entry, x1 = user stack top; its space is in force
     CPU_KCTX_PTR
     stp     x19, x20, [x9, #0]
     stp     x21, x22, [x9, #16]
@@ -52,43 +52,21 @@ enter_user:                 // x0 = user entry, x1 = user stack top, x2 = ttbr0
     // restores SPSR x11=0x340 (IRQ enabled at EL0), so EL0 stays preemptible.
     msr     daifset, #2               // mask IRQ (I); eret below unmasks via SPSR
 
-    msr     ttbr0_el1, x2   // install this process's private address space
-    dsb     ish
-    tlbi    vmalle1is       // broadcast: a thread can migrate to another CPU
-    dsb     ish              // whose TLB still has the old EL0 translations
-    isb
-
     msr     sp_el0, x1
     msr     elr_el1, x0
     mov     x11, #0x340     // EL0t, DAIF: F/A/D masked, IRQ enabled (preemptible)
     msr     spsr_el1, x11
-    mov     x0, #0
-    mov     x1, #0
-    isb
-    eret
+    mov     x0, xzr         // fresh image: zero all 31 registers (regzero)
+    b       .Lschedule_frame
 
 .global leave_user
 .type leave_user, %function
 leave_user:                 // restores the kernel context saved by enter_user
-    // Reinstate the kernel page table in TTBR0 BEFORE returning. The Esper that
-    // just parked/exited left its own (low-VA, possibly about-to-be-freed) page
-    // table in TTBR0. The kernel context we resume -- the run_espers / idle loop
-    // -- and even this function's `ret` may run at LOW identity VAs (the boot
-    // core's idle Sister, idle_entry, does), which translate through TTBR0. If we
-    // ret into the idle loop with the Esper's table still installed, the next
-    // kernel instruction fetch / the loop's own code goes through it; when that
-    // table is freed and reused under SMP the fetch hits garbage -> the cpu-N
-    // wild jump (faulting PC == SP, ELR in the idle-Sister stack). The
-    // secondaries' high-VA become_idle is immune (TTBR1), but this is cheap and
-    // semantically required: a parked Esper's address space must not stay live.
+    // The task that ran here leaves: its address space, which may be let go any moment
+    // now, is not in force on this core any longer. (An idle core whose TTBR0 still led
+    // to a process's tables did not come to rest under HVF, either.)
     // bl clobbers x0-x18 + x30, all dead here (we restore x19-x30 + sp below).
-    bl      kernel_ttbr0_phys     // x0 = kernel ttbr0 (phys)
-    msr     ttbr0_el1, x0
-    dsb     ish
-    tlbi    vmalle1is
-    dsb     ish
-    isb
-    bl      pr2_leave_mm          // clear this CPU's active-mm slot (reality_unref barrier)
+    bl      pr2_leave_mm
     CPU_KCTX_PTR
     ldp     x19, x20, [x9, #0]
     ldp     x21, x22, [x9, #16]
@@ -108,9 +86,8 @@ leave_user:                 // restores the kernel context saved by enter_user
 // save_ctx (ELR -=4 for the parked case; full live state for the preempted
 // case). Same g_user_kctx save preamble as enter_user so leave_user() unwinds
 // back into run_espers's loop, identical to the enter_user contract.
-// Caller MUST have already installed e->ttbr0 (via switch_ttbr0) before this
-// runs -- deliver_pending_status writes to the user's VA, and we don't want
-// the redundant tlbi vmalle1 hit per resume.
+// Caller MUST have put e's address space in force (enter_space) before this
+// runs -- deliver_pending_status writes to the user's VA.
 resume_user_eret:                 // x0=regs, x1=sp_el0, x2=elr, x3=spsr, x4=tpidr
     CPU_KCTX_PTR
     stp     x19, x20, [x9, #0]
@@ -160,43 +137,23 @@ resume_user_eret:                 // x0=regs, x1=sp_el0, x2=elr, x3=spsr, x4=tpi
     msr     spsr_el1, x3
     msr     tpidr_el0, x4
 
-    // Use x0 as the index pointer; load x1..x30 first, x0 last (overwrites ptr).
-    ldr     x1,  [x0, #8]
-    ldp     x2,  x3,  [x0, #16]
-    ldp     x4,  x5,  [x0, #32]
-    ldp     x6,  x7,  [x0, #48]
-    ldp     x8,  x9,  [x0, #64]
-    ldp     x10, x11, [x0, #80]
-    ldp     x12, x13, [x0, #96]
-    ldp     x14, x15, [x0, #112]
-    ldp     x16, x17, [x0, #128]
-    ldp     x18, x19, [x0, #144]
-    ldp     x20, x21, [x0, #160]
-    ldp     x22, x23, [x0, #176]
-    ldp     x24, x25, [x0, #192]
-    ldp     x26, x27, [x0, #208]
-    ldp     x28, x29, [x0, #224]
-    ldr     x30, [x0, #240]
-    ldr     x0,  [x0, #0]
-
-    isb
-    eret
+    // Same layout as el0_sync_entry. Use a private copy: signal delivery
+    // can kill or stop the selected Esper and load a successor in its place.
+    // Never use the previous task's regs array as the successor's frame.
+.Lschedule_frame:
+    sub     sp, sp, #256
+    mov     x1, x0           // saved registers, or null for a fresh image
+    mov     x0, sp
+    bl      el0_schedule_frame
+    b       el0_user_return
 
 .Lresume_corrupt:
     // Corrupt EL0 context caught by [ELRGUARD-asm] above. We branched here
     // before installing any EL0 sysreg and never eret, so EL0 state is
-    // untouched. Reinstate the kernel page table FIRST -- the boot core fetches
-    // kernel code through TTBR0, so the Esper's (possibly corrupt) table must
-    // not stay live; same rationale as leave_user. Then fault this CPU's Esper
+    // untouched. Fault this CPU's Esper
     // and unwind via leave_user back into run_espers, which re-picks a clean
     // Esper. The g_user_kctx slot was saved by the preamble above, so leave_user
     // returns into run_one_esper's caller exactly as a normal user exit would.
-    bl      kernel_ttbr0_phys
-    msr     ttbr0_el1, x0
-    dsb     ish
-    tlbi    vmalle1is
-    dsb     ish
-    isb
     bl      resume_user_elr_corrupt
     b       leave_user
 

@@ -1,4 +1,5 @@
 #include "drivers/ramfb.hpp"
+#include "index/mmio.hpp"
 #include "index/personal_reality_v2.hpp" // pr2_set_devfb_range
 #include "index/teleport.hpp"            // kHighHalfBase (VA -> PA for the fb)
 
@@ -189,7 +190,7 @@ const uint8_t *glyph_for(char c) {
 
 void draw_text(const ArtificialHeavenCanvas &cv, uint32_t px, uint32_t py,
                const char *s, uint32_t color, uint32_t scale) {
-    auto *fb = reinterpret_cast<volatile uint32_t *>(cv.base);
+    auto *fb = reinterpret_cast<volatile uint32_t *>(cv.base | mmio::g_mmio_offset);
     const uint32_t wpr = cv.stride / 4;
     for (uint32_t i = 0; s[i]; ++i) {
         const uint8_t *rows = glyph_for(s[i]);

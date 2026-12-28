@@ -362,6 +362,9 @@ ArtificialHeaven construct_artificial_heaven(uint64_t dtb_addr) {
                     node.is_gic = true;
                 }
                 node.is_pcie = node.is_pcie || is_pcie_compatible(prop);
+            } else if (prop_name(prop, "rng-seed")) {
+                heaven.seed_size = len < sizeof heaven.seed ? len : sizeof heaven.seed;
+                for (uint32_t i = 0; i < heaven.seed_size; ++i) heaven.seed[i] = prop.data[i];
             } else if (prop_name(prop, "method")) {
                 node.psci_conduit = psci_conduit_from_method(prop);
             } else if (prop_name(prop, "device_type") && bytes_eq_text(prop, "memory")) {

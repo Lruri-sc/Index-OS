@@ -4,25 +4,25 @@
 
 namespace index {
 
-// DarkMatter: Kakine Teitoku's ability to create substance from nothing and
-// dissolve it back at will. Here it is the kernel heap -- a first-fit free-list
-// allocator that hands out arbitrary-sized blocks (kmalloc) and reclaims them
-// (kfree), coalescing neighbours so freed space is reusable. Unlike the bump
-// allocator (IndexLibrorumProhibitorum) and page allocator (TreeDiagram), this
-// one can give memory back.
-struct DarkMatterStats {
-    uint64_t arena_size = 0;
-    uint64_t used = 0;        // payload bytes currently allocated
-    uint64_t free_bytes = 0;  // payload bytes currently free
-    uint64_t allocations = 0; // lifetime alloc calls that succeeded
-    uint64_t frees = 0;       // lifetime free calls
-    uint32_t blocks = 0;      // total blocks (free + used)
-    uint32_t free_blocks = 0; // currently free blocks
-};
+// DarkMatter 未元物質: Kakine Teitoku's ability to create substance from nothing and dissolve it back at will.
+// The kernel's heap.
+//
+// Up to 2 KiB a piece comes out of a slab: a page or two, cut into pieces of one size. What is larger is a run of
+// pages of its own (TreeDiagram). How large a piece is, and whether it has been given out at all, is known from the
+// page that it lies in. A piece holds whatever was in that memory before; it begins at a multiple of 32 bytes.
+//
+// One lock of its own, below every other but TreeDiagram's.
+constexpr uint64_t kDarkMatterMost = 4u << 20;
 
-void dark_matter_init();
-void *dark_matter_alloc(uint64_t size);
-void dark_matter_free(void *ptr);
+void *dark_matter_alloc(uint64_t size); // nullptr: there is none, or that is more than kDarkMatterMost
+void dark_matter_free(void *p);         // (nullptr is nothing)
+
+struct DarkMatterStats {
+    uint64_t used = 0;       // bytes in the pieces that are given out
+    uint64_t free_bytes = 0; // and in the others of the pages that it has
+    uint64_t allocations = 0;
+    uint64_t frees = 0;
+};
 DarkMatterStats dark_matter_stats();
 
 } // namespace index

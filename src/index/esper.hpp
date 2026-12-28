@@ -2,7 +2,20 @@
 
 #include <stdint.h>
 
+#include "index/sister_relay.hpp"
 #include "index/anti_skill.hpp"
+#include "index/calendar.hpp"
+#include "index/eleven_dimensions.hpp"
+#include "index/group.hpp"
+#include "index/imaginary_number_channel.hpp"
+#include "index/item.hpp"
+#include "index/measure_heart.hpp"
+#include "index/mental_out.hpp"
+#include "index/pilgrimage.hpp"
+#include "index/row.hpp"
+#include "index/serial_number.hpp"
+#include "index/system_scan.hpp"
+#include "index/way_out.hpp"
 
 namespace index {
 
@@ -15,13 +28,21 @@ namespace index {
 // the lock internally and callers should NOT take it themselves.
 extern AntiSkill g_esper_lock;
 
-// Esper: an Academy City ability-user. Here it is a user-space process -- an
-// EL0 program with its own identity (pid), lifecycle, exit status, and a full
-// saved EL0 context so several Espers can run concurrently (cooperatively, by
-// yielding) in their own arena slots. Kernel threads are Sisters; user
-// processes are Espers. With fork/exec an Esper can spawn children, and wait()
-// blocks a parent until a child exits -- so `waiting` is a real blocked state.
-enum class EsperState { free, ready, running, waiting, exited, faulted };
+// Esper: an Academy City ability-user. Here it is a task: a program's thread, with an EL0
+// context of its own, that runs on some CPU, or waits for one, or for something else. The
+// threads of one process have a Group in common (group.hpp). Kernel threads are Sisters.
+//
+// There are as many as are asked for, until an eighth of the memory would go into their kernel
+// stacks on Linux (esper_most(), kernel.threads-max: some 7700 with 1 GiB). Each has a slot, by
+// which the CPUs and the scheduler hand it around; the number is free for the next one when
+// nobody refers to the task any more.
+enum class EsperState : uint8_t {
+    making,  // only who makes it knows of it (esper_create())
+    ready,   // it waits for a CPU
+    running, // it has one
+    waiting, // for anything else: Esper::ipc_wait_kind
+    dead,
+};
 
 // Which syscall ABI this Esper presents to its EL0 code. Index is the native
 // 1..15 svc table that all userprog/*.cpp targets. Linux is the AArch64 Linux
@@ -30,190 +51,165 @@ enum class EsperState { free, ready, running, waiting, exited, faulted };
 // two tables never share numbers, so cross-ABI calls are impossible.
 enum class Abi { Index, Linux };
 
-// A virtual memory area: a contiguous user-VA range with a uniform protection
-// and a backing source. The page-fault handler (pr2_handle_fault, defined in
-// personal_reality_v2.cpp) consults this list to decide whether a fault is
-// real or just a missing page it should populate on demand. Phase B uses
-// these for Linux Espers; Index Espers still go through the legacy pool in
-// personal_reality.cpp.
-enum class VmaKind : uint8_t {
-    Free = 0,
-    Anon,   // zero-filled on first touch (heap/stack/bss/anonymous mmap)
-    File,   // copied from file_src + (fault_va - start) on first touch
-    Stack,  // like Anon but a sentinel kind so we can grow/find it later
-    Brk,    // like Anon but the upper bound moves on brk()
-    Device, // maps straight to a fixed physical range (file_off = base PA); /dev/fb0
-    Shared, // shared memory: maps a contiguous shm-pool range (file_off = base PA),
-            // like Device but the pages are real RAM shared writable across fork +
-            // between processes (SysV shm + MAP_SHARED). Not CoW'd, not refcounted.
-    FileShared, // file-backed MAP_SHARED: each page comes from a shared page cache
-            // keyed by (inode, file offset), so ALL mappers of the same file region
-            // see one another's writes; dirty pages are written back to the file on
-            // msync / last-unmap. file_off = starting file offset (like File).
-};
-
-constexpr uint8_t kVmaProtR = 1; // readable from EL0
-constexpr uint8_t kVmaProtW = 2; // writable from EL0
-constexpr uint8_t kVmaProtX = 4; // executable from EL0
-
-// 32 sufficed for busybox/sshd, but a JVM maps far more regions: ~10 shared
-// libs (each several PT_LOADs, now further split by RELRO mprotect), the Java
-// heap + metaspace + code cache, and a VMA per thread stack + many malloc
-// mmaps. 32 exhausted -> mmap -ENOMEM -> "Unable to load libjava.so: Out of
-// memory". Bumped to 512 (Vma ~56 B * 512 * kMaxEspers ~ 0.5 MiB bss).
-constexpr uint32_t kMaxVmas = 512;
-
-struct Vma {
-    uint64_t start = 0;          // inclusive (page-aligned)
-    uint64_t end = 0;            // exclusive (page-aligned); start..end is the VA span
-    // File-backed bookkeeping: file_src points to the ELF buffer at file_off,
-    // and the segment's content (file_size bytes) lives at VA seg_vaddr, which
-    // may be ABOVE start because we page-align start down to the nearest
-    // 4 KiB boundary. seg_pad = seg_vaddr - start is the number of bytes
-    // at the front of the VMA that are NOT in the file (they stay zero).
-    const uint8_t *file_src = nullptr;
-    uint64_t file_off = 0;       // offset into file_src for the segment's first byte
-    uint64_t file_size = 0;      // bytes in file (= p_filesz)
-    uint64_t seg_pad = 0;        // bytes between start and the segment's actual VA
-    uint8_t prot = 0;            // bitmask of kVmaProtR/W/X
-    VmaKind kind = VmaKind::Free;
-    // Demand-paged file-backed mmap: when file_src==nullptr but file_path[0]!=0,
-    // the fault handler reads each page from this path via lateran_pread instead
-    // of pre-reading the whole file into the kernel heap (so a 33 MB rt.jar costs
-    // no heap and isn't bounded by the old 8-buffer table). ELF segments leave
-    // this empty and use the resident file_src buffer.
-    char file_path[96] = {};
-    // ext2 inode resolved ONCE at mmap time. Page faults read by inode instead
-    // of re-walking file_path every fault: re-resolution races with concurrent
-    // directory writes (dpkg unpacking siblings into the same dir transiently
-    // broke the walk -> lateran_pread returned -1 -> a ZERO code page was mapped
-    // -> waitpid@plt jumped into zeros = SIGILL). The library's inode is stable,
-    // so by-inode reads are immune to directory churn. 0 = use file_path (tmpfs/
-    // 9p mmaps, which have no stable ext2 inode here).
-    uint32_t file_ino = 0;
-};
-
 // PersonalReality (パーソナルリアリティ): an esper's private, self-consistent
-// world -- the very source of its power. Here it is a refcounted address space,
-// the Index analogue of Linux's mm_struct. The VMA list + brk/mmap bookkeeping
-// + page-table base (ttbr0) live
-// HERE, jointly owned by every thread (CLONE_VM Esper) that shares the space,
-// rather than being duplicated in each Esper. This gives all threads ONE
-// authoritative VMA map (a region mmap'd by any thread is instantly visible to
-// its siblings -- the fix for the CLONE_VM "VMA list divergence" that killed
-// the multi-threaded JVM) and ties the map's lifetime to the address space, not
-// to any single thread's Esper slot. `refs` counts sharers: fork() makes a
-// fresh one (refs=1), clone(CLONE_VM) shares the parent's (refs++). When the
-// last sharer exits and refs hits 0 the page tables are reclaimed
-// (pr2_destroy). Allocated from a fixed pool (reality_alloc); see
-// personal_reality_v2.
+// world -- the very source of its power. Here it is an address space (Linux's
+// mm_struct), which all tasks have in common that were made with CLONE_VM: what one of
+// them maps is there for the others at once. `refs` says how many have it, and with the
+// last of them it goes, with its page tables and all that is mapped (reality_unref_mm).
+// There are as many as are needed: a fork() makes one, and so does execve().
 struct PersonalReality {
-    uint64_t ttbr0 = 0;          // L1 phys (page-table base); the authoritative copy
-    Vma vmas[kMaxVmas] = {};      // the VMA list shared by all threads in this space
-    uint32_t vma_count = 0;
-    uint64_t brk_start = 0;       // base of the heap (Brk) VMA
-    uint64_t brk_cur = 0;         // current program break
-    uint64_t mmap_next = 0;       // bump pointer for anonymous mmap()
-    int32_t refs = 0;             // sharer count (threads); 0 => slot free
-    bool in_use = false;          // pool-slot occupancy
+    uint64_t ttbr0 = 0;           // the physical address of its topmost page table
+    uint32_t number = 0;          // by which the TLB knows it (teleport.hpp)
+    int32_t refs = 0;             // g_esper_lock
+    // What is mapped. Changed only by the [MovePoint] operations of
+    // personal_reality_v2.cpp, under the VM lock.
+    Mappings maps;
+    uint64_t brk_start = 0;       // where the heap begins
+    uint64_t brk_cur = 0;         // current program break: [brk_start, brk_cur) is mapped, by whole pages
+    uint64_t mmap_next = 0;       // where the next mapping goes that nobody placed, if it is free there
+    uint64_t mmap_top = 0;        // and the end of the area for those: above it is the stack's
+    uint64_t tables = 0;          // of how many pages those are
+    bool prey = false;            // somebody has been ended to get at it (hound_has_it())
+    uint64_t rss_pages = 0;       // pages present in the tables, now and at most
+    uint64_t rss_peak = 0;
+    uint8_t lock_future = 0;      // mlockall(MCL_FUTURE): new mappings are locked (1), but not populated (2)
+    // Linux's "not dumpable": what is in this memory is not for others with the
+    // same user id -- the process took on or gave up an identity while it had
+    // it, or asked (PR_SET_DUMPABLE). Nobody attaches to it without
+    // CAP_SYS_PTRACE and no core file is written. A fork copies it.
+    bool sealed = false;
+    uint32_t barriers = 0; // what it has registered for with membarrier(); an execve() begins with nothing again
+    uint64_t sigreturn_va = 0;    // RX signal-return entry for this Linux image
+    // Where the program's code and its data lie, as its file has them: from the first byte of what can be
+    // run to the end of that, and from the last segment to where the file has no more.
+    uint64_t code_start = 0, code_end = 0, data_start = 0, data_end = 0;
+    // Where its stack was when it began, and where on it the arguments and the environment lay ([Shorthand]).
+    uint64_t stack_start = 0;
+    uint64_t arg_start = 0, arg_end = 0, env_start = 0, env_end = 0, aux_start = 0, aux_end = 0;
+    // The program it runs: the open file (/proc/<pid>/exe; nullptr: it is one of those in the
+    // kernel), and its contents, which nobody may change for as long as this address space lives
+    // (Shahon::running). Both held; nullptr: it was not loaded by exec().
+    Genten *exe = nullptr;
+    Shahon *program = nullptr;
 };
 
-// A per-Esper file descriptor. 0/1/2 are the console; open() hands out file
-// descriptors that name a file (in Lateran/Bookshelf/GrimoireFS) and a read
-// offset -- read() re-reads the file and serves the next slice (small files).
-// pipe() hands out two more: a pipe_read end and a pipe_write end, both
-// pointing at the same Aiwass slot by index.
-// 64 (was 16): dpkg/apt open many fds at once while unpacking a .deb (the ar
-// members, the dpkg database, status/maintainer-script pipes, locks). At 16 the
-// table overflowed -> a later fd was out of range -> fcntl(F_GETFL) fell through
-// to the "unknown fd" silent-0 (= O_RDONLY) branch -> glibc fdopen(fd,"w") inside
-// dpkg failed EINVAL ("Failed to open new FD - fdopen"), aborting `apt install`.
-// 64 ~ a small RLIMIT_NOFILE; cost is 64 Espers * 48 extra Fd * ~304 B ~= 0.9 MiB.
-constexpr uint32_t kMaxFds = 64;
-// 256 (was 96): Index's fd ops on regular files (ftruncate/truncate, the hash
-// read-back, kazakiri_notify) reconstruct the file from fds[].path, so a path
-// longer than this cap silently truncated and those ops then failed ENOENT. apt
-// inside the /apt-debian chroot opens e.g.
-//   /apt-debian/var/lib/apt/lists/partial/HOST_dists_SUITE_main_binary-arm64_Packages.gz
-// (~100+ chars: chroot prefix + URL-encoded mirror filename). At 96 it truncated,
-// so `apt update`'s ftruncate-to-0 + hash on the *.gz* index failed -> apt fell
-// back to re-downloading the 4x-larger uncompressed Packages. 256 matches kCwdCap
-// and covers the deepest realistic chroot+mirror path; cost is 16 fds * 64 Espers
-// * ~160 B = ~164 KiB static.
-constexpr uint32_t kFdPathCap = 256;
-enum class FdKind { closed, console, file, pipe_read, pipe_write, socket,
-                     devnull, devzero, devrandom, devtty,
-                     unix_sock /*AF_UNIX via ImaginaryNumberChannel*/,
-                     eventfd /*eventfd2 u64 counter*/,
-                     epoll /*epoll_create1 set*/,
-                     timerfd /*timerfd_create: CNTPCT deadline -> readable*/,
-                     signalfd /*signalfd4: pending signals -> readable*/,
-                     inotify /*inotify_init1: Kazakiri FS-watch event queue*/,
-                     pty_master /*master end of a SisterRelay pair*/,
-                     pty_slave  /*slave end (looks like a tty)*/,
-                     nsfd /*/proc/<pid>/ns/uts handle: sock_idx = UTS ns slot (setns)*/,
-                     devfb /*/dev/fb0 framebuffer: ioctl geometry + mmap to screen*/,
-                     usermap /*/proc/self/{uid,gid}_map: write installs a user-ns map; sock_idx 0=uid 1=gid*/,
-                     icmp_sock /*raw/dgram ICMP socket (ping); sock_idx = socket type 2=DGRAM 3=RAW*/,
-                     timens /*/proc/self/timens_offsets: write sets the CLOCK_MONOTONIC/BOOTTIME offset*/,
-                     netlink /*AF_NETLINK (NETLINK_ROUTE): a request generates a dump read back here; sock_idx = slot*/,
-                     v6_stream /*native IPv6 TCP loopback endpoint: sock_idx = g_v6streams slot (full-addr, separate from the v4 antenna)*/,
-                     evdev /*/dev/input/event0: console keystrokes delivered as Linux input_event records*/ };
-struct Fd {
-    FdKind kind = FdKind::closed;
-    char path[kFdPathCap] = {};
-    uint64_t off = 0;
-    int pipe_idx = -1;     // valid iff kind is pipe_read or pipe_write
-    int sock_idx = -1;     // valid iff kind is socket (Antenna table index)
-    bool writable = false; // file opened for writing (O_WRONLY/O_RDWR)
-    bool cloexec = false;  // O_CLOEXEC/FD_CLOEXEC: released on execve, not fork
-    bool nonblock = false; // O_NONBLOCK (fcntl F_SETFL): read/write return -EAGAIN
-                           // instead of parking when the pipe is empty/full. apt's
-                           // method runs its pipes non-blocking + drives select.
-    bool is_v6 = false;    // AF_INET6 socket: addresses are sockaddr_in6 (routed
-                           // over the v4 Antenna via IPv4-mapped ::ffff:a.b.c.d).
+struct Genten;   // genten.hpp: an open file
+struct Mokuroku; // mokuroku.hpp: the numbers that lead to them
+
+// Room for a path as Lateran has it.
+constexpr uint32_t kCwdCap = kLateranPath;
+
+// Where a process is in the file system: its root, the directory it works in, and the
+// permission bits that what it makes does not get. The threads of one share all three
+// (CLONE_FS), and fork() gives the child its own. The places are the file system's lock's.
+struct FsState {
+    uint32_t users = 1; // (atomic)
+    uint32_t umask = 0022;
+    Place root, cwd;
+    FsState *next = nullptr, **link = nullptr; // all there are; the file system's lock's, too
 };
-
-// Linux cwd buffer. Stored as an absolute, normalized path ("/" by default).
-// chdir validates the new path through Lateran (must be a directory) before
-// installing it. openat/unlinkat/mkdirat/newfstatat with a relative path
-// prepend this when no dirfd overrides it.
-constexpr uint32_t kCwdCap = 256;
-
-// Pending execve()/initial-run argv/envp staging: linux_build_startup_stack
-// reads from here so kSysExec and the kernel shell's `linuxrun` can hand the
-// new Linux process a real (argc, argv, envp). exec_argv[0..exec_argc) are
-// borrowed pointers that must stay valid through load_elf_into_slot.
-// Bumped well past a shell's needs for the OpenJDK launcher: `java -cp ... Main
-// args...` has many argv, and the launcher re-execs itself after setenv'ing
-// LD_LIBRARY_PATH -- if envp is truncated below where LD_LIBRARY_PATH lands, the
-// re-exec'd java never sees it, re-sets it, and re-execs forever (infinite loop).
-constexpr uint32_t kExecArgvCap = 64;
-constexpr uint32_t kExecEnvpCap = 64;
-
-// One queued real-time signal instance (sigqueue). RT signals QUEUE: N sends
-// produce N deliveries in FIFO order per signal number, each carrying its own
-// si_value -- unlike standard signals which coalesce into one pending bit.
-struct RtSigEnt { uint8_t signo; int32_t value; uint32_t seq; bool used; };
-constexpr uint32_t kRtQueueMax = 32; // per-process RT signal queue depth
+// What a process does about each signal: the threads of one share it (CLONE_SIGHAND).
+struct SighandTable {
+    uint32_t users = 1; // (atomic)
+    uint32_t sig_flags[kSignals + 1] = {};
+    uint64_t sig_handler[kSignals + 1] = {};
+    uint64_t sig_restorer[kSignals + 1] = {};
+    uint64_t sig_act_mask[kSignals + 1] = {};
+};
 
 struct Esper {
-    uint32_t pid = 0;
-    char name[24] = {};
-    // Full path of the running program image (absolute), set by load_elf_into_slot
-    // and inherited across fork/clone. Backs readlink("/proc/self/exe"), which the
-    // musl dynamic loader reads to resolve $ORIGIN in a binary's RUNPATH (the
-    // OpenJDK launcher's libjli.so lives at $ORIGIN/../lib/aarch64/jli).
-    char exe_path[kCwdCap] = {};
+    // ---- the scheduler's (esper.cpp) ----
+    uint32_t slot = 0;        // esper_at() leads here from this number
+    EsperState state = EsperState::making;
+    bool deep = false; // it has been counted: esper_deep_locked()
+    bool born = false;        // everybody can find it now
+    bool on_cpu = false;      // some CPU has it in its hands
+    bool begins_late = false; // it has another program, and something is left of a thread of the old one still (group_exec_locked())
+    uint8_t last_cpu = 0;     // where it ran last
+    // Whose turn it is [MeasureHeart]: how far it has come, on which CPUs it may be, how urgent it is. It
+    // stands in a line there while it is ready and no CPU has it.
+    Turn turn;
+    uint64_t paid = 0;        // so much of what it has used of the CPUs its cgroup knows of,
+    uint64_t up_since = 0;    // and so much it was when it could run again: RLIMIT_RTTIME
+    // It sleeps until then, on the counter (CNTVCT); 0: until something happens. Set before it
+    // is marked as waiting, or with esper_sleep_until_locked(). `sleep` is its entry in the calendar.
+    uint64_t wake_cntpct = 0;
+    Date sleep;
 
-    // Process group + session. fork inherits both; setsid sets sid=pid and
-    // pgrp=pid (becomes a session leader without a controlling tty); setpgid
-    // moves the caller into another group within the same session. The
-    // foreground pgrp of the controlling terminal (tcsetpgrp) decides who
-    // receives kernel-generated SIGINT/SIGQUIT/SIGTSTP from VINTR/etc. on the
-    // PL011 IRQ path -- the heart of async Ctrl-C.
-    uint32_t pgrp = 0;        // 0 = inherit-on-create
-    uint32_t sid = 0;
+    // ---- who it is ----
+    // `pid` is what the machine calls it and `tgid` what it calls its process: for the kernel's
+    // own messages. What a program is told, and what it says, goes through number_seen() and
+    // number_meant_locked().
+    uint32_t pid = 0, tgid = 0;
+    Number *number = nullptr;       // held
+    NumberSpace *births = nullptr;  // where the processes it makes get their numbers; held. Not where it is
+                                    // itself after unshare(CLONE_NEWPID).
+    Group *group = nullptr;         // its process
+    Beside<Esper> in_group;
+    Row<Group> children;            // the processes that it has made, or taken in: Group::father
+    // ptrace(): who traces it, and whom it traces.
+    Esper *tracer = nullptr;
+    Beside<Esper> traced;
+    Row<Esper> tracees;
+    // vfork(): whom it waits for, and who waits for it to have another program, or to end.
+    Esper *vfork_child = nullptr, *vfork_parent = nullptr;
+    Number *vfork_number = nullptr; // that child's, until its tracer has heard of the end of the wait
+    // It is making a process, and these signals have been sent to its process group since it
+    // began to: the child shall not miss them (Linux struct multiprocess_signals).
+    bool making_process = false;
+    uint64_t for_child = 0;
+    Esper *maker = nullptr;         // ... and of the child, until it is there: who makes it
+    // It counts, from when it begins to be made until it is gone, for this user (RLIMIT_NPROC),
+    // and in this cgroup (pids.max). -1: for none.
+    int64_t counts_for = -1;
+    int counts_in = -1;
+    // PR_SET_PDEATHSIG: the signal this task's process gets when the thread ends that made it.
+    uint8_t pdeath_signal = 0;
+
+    // [Lethe] What a dead task still has: its descriptors, its address space, a copied
+    // vector. `owing` from the moment it is marked dead, `leaving` while one CPU lets go of
+    // them (the task is that CPU's alone then), `none` afterwards -- and before it ever had any.
+    enum class Remains : uint8_t { none, owing, leaving };
+    Remains remains = Remains::none;
+    Beside<Esper> owing;
+
+    // What the threads of a process have in common, each with a count of who has it: what it
+    // has open, what it does about signals, where it is in the file system. These pointers
+    // change under g_esper_lock, and whoever looks at another task's holds that. nullptr: it
+    // has none, not yet or not any more.
+    Mokuroku *files = nullptr;
+    SighandTable *actions = nullptr;
+    FsState *fs = nullptr;
+    // [Genten] The open file that its system call works with: looked up by its number when the
+    // call begins, and that same one until the call is over, however often it sleeps in the
+    // middle and is made again from its svc. (On Linux the call holds it just so.) And a number
+    // that has been put aside for what the call is going to open; and a message to a unix socket
+    // that is made, and waits for a place in front of the receiver. Only the task itself has to
+    // do with these, and when it is dead let_go(). See linux_file().
+    struct Call {
+        Genten *file = nullptr;
+        int number = -1;
+        Parcel *parcel = nullptr;
+        Genten *blank = nullptr; // what will be its open file (genten_blank())
+        uint32_t fd = 0;         // as which it was looked up
+        // sendfile(): the file that it takes the bytes from, from where on, and where the program wants to be told
+        // how far that has come (0: the file's own place is moved). And a room for what is on its way.
+        Genten *source = nullptr;
+        uint64_t from = 0, told = 0;
+        uint8_t *room = nullptr;
+        // A read() of a file, and the like, that has been left in the middle: it goes from `from` to `goal`, and has `got`
+        // so many bytes. `ahead`: the file's own place is at the goal already.
+        uint64_t goal = 0, got = 0;
+        bool reads = false, ahead = false;
+    } call;
+    // The system call it is in, and what is left to do when that is over: way_out.hpp. All of it is
+    // the task's own business; but whoever wakes it with an answer writes that down for it
+    // (call_answers_locked()), and all of it goes when it dies.
+    SystemCall svc;
+    WayOut out;
+    Later later;
+    Lent lent;
+    char name[24] = {};
 
     // Phase H identity. uid 0 = crowley (Aleister Crowley, Academy City's
     // hidden supreme authority; not called "root" -- the user explicitly asked
@@ -230,29 +226,27 @@ struct Esper {
     int64_t fsuid = -1, fsgid = -1;
     uint32_t fsuid_eff() const { return fsuid >= 0 ? static_cast<uint32_t>(fsuid) : euid; }
     uint32_t fsgid_eff() const { return fsgid >= 0 ? static_cast<uint32_t>(fsgid) : egid; }
-    // POSIX capabilities (capget/capset). Stored + queried so runc/libcap/setpriv
-    // don't fail on -ENOSYS; privilege itself stays euid-based (no enforcement off
-    // these bits), so storing them grants nothing -- not a privesc. Default: all
-    // caps (the system runs as crowley=root); fork inherits; execve keeps them.
+    // POSIX capabilities. Checked all over the system-call layer, so they must
+    // follow the user IDs the way Linux's do (security/commoncap.c): a process
+    // that has no root ID left loses them, and execve recomputes them -- root gets
+    // the bounding set, anyone else only what is ambient (metamorphose.hpp).
+    // Default: all (the first process is root); fork inherits. securebits says
+    // where they do not go by the IDs (prctl(PR_SET_SECUREBITS), PR_SET_KEEPCAPS).
     uint64_t cap_eff = ~0ull, cap_perm = ~0ull, cap_inh = 0, cap_bnd = ~0ull, cap_amb = 0;
-    // File-creation mode mask (umask). Default 022 matches Linux/musl.
-    uint32_t umask = 0022;
+    uint8_t securebits = 0;
+    // PR_SET_NO_NEW_PRIVS: no execve gives this process, or a child of it, more
+    // than it has. Cannot be taken back; fork and execve keep it.
+    bool no_new_privs = false;
+    // It has become somebody who had more tasks than RLIMIT_NPROC allows: its next execve()
+    // fails if that is still so (Linux PF_NPROC_EXCEEDED).
+    bool too_many = false;
+    // The supplementary groups (setgroups): as good as the group id wherever a
+    // file's group bits are asked. fork and execve keep them. (32: NGROUPS_MAX
+    // of the C library here.)
+    static constexpr uint32_t kMaxGroups = 32;
+    uint32_t group_count = 0;
+    uint32_t groups[kMaxGroups] = {};
 
-    // POSIX rlimits. Linux defines 16 resources (RLIMIT_NLIMITS = 16) on
-    // aarch64. Each is a pair { rlim_cur, rlim_max } -- soft/hard caps. Most
-    // programs only ever query (`ulimit -a` / glibc's stdio probing RLIMIT_
-    // NOFILE) -- we accept setrlimit changes but don't enforce them yet.
-    struct Rlim { uint64_t cur, max; };
-    Rlim rlimits[16] = {};
-    EsperState state = EsperState::free;
-    int64_t exit_code = 0;
-    // Terminating signal for wait-status encoding. 0 = exited normally (status =
-    // (code&0xff)<<8); >0 = killed by this signal (status = sig&0x7f, so the
-    // parent's WIFSIGNALED/WTERMSIG are correct instead of looking like a normal
-    // exit with code 128+sig). pending_term_signal carries it to a parent that
-    // was already blocked in wait4 (alongside pending_status).
-    int term_signal = 0;
-    int pending_term_signal = 0;
     // UTS namespace membership (hostname/domainname isolation). Index of a slot in
     // the kernel UTS-namespace table; 0 = the initial/global namespace. fork/clone
     // inherit the parent's (shared); unshare(CLONE_NEWUTS)/clone(CLONE_NEWUTS) give
@@ -260,31 +254,15 @@ struct Esper {
     int uts_ns = 0;
     int user_ns = 0;          // user namespace index (uid/gid mapping); 0 = initial
     int mount_ns = 0;         // mount namespace id; 0 = initial (global mounts)
-    int pid_ns = 0;           // PID namespace id; 0 = initial (global pids)
-    uint32_t ns_pid = 0;      // pid WITHIN pid_ns (1 = the ns's init); 0 if pid_ns==0
-    bool pid_ns_pending = false; // unshare(CLONE_NEWPID): next fork enters a new pid-ns
-    int cgroup_id = -1;       // cgroup v2 membership (index into the cgroup table); -1 = none
     int ipc_ns = 0;           // IPC namespace (CLONE_NEWIPC): SysV shm/sem/msg isolation; 0 = initial
     int net_ns = 0;           // network namespace (CLONE_NEWNET): a net_ns != 0 socket is isolated
-    int time_ns = 0;          // time namespace (CLONE_NEWTIME): MONOTONIC/BOOTTIME offset; 0 = initial
-    int8_t nice_val = 0;      // scheduling nice (-20..19); setpriority stores, getpriority reports.
-    uint64_t vruntime = 0;    // CFS virtual runtime: per tick the running task accrues vruntime_weight(nice)
-                              // (low nice -> small step -> grows slow -> favored). The scheduler picks the
-                              // LEAST-vruntime ready task, giving long-term weighted fairness. fork inherits
-                              // the parent's vruntime so a new task can't monopolize from 0.
-    uint64_t cg_charged_pages = 0; // pages this process charged to its cgroup (memory controller)
-    // setitimer(ITIMER_REAL): absolute cntpct deadline (0 = disarmed) + repeat
-    // interval (0 = one-shot). fortis931_itimer_tick_locked (cpu-0 100 Hz
-    // wake_sleepers) raises SIGALRM at the deadline; nanosleep_park's signal-check
-    // delivers it to the handler.
-    uint64_t itimer_real_deadline = 0;
-    uint64_t itimer_real_interval = 0;
-    uint64_t cpu_ticks = 0;   // CPU time consumed, in 100Hz ticks (tick-sampled).
-                              // Feeds getrusage/times + /proc/<pid>/stat -> top %CPU.
-    int parent = -1;          // parent Esper slot, or -1 (for wait())
-    bool reparented = false;  // adopted by init after its original parent died:
-                              // auto-reap silently on exit (don't wake init's wait4)
-    uint32_t code_pages = 0;  // code pages mapped (for fork's address-space copy)
+    int time_ns = 0;          // time namespace (CLONE_NEWTIME); 0 = initial
+    int64_t time_shift = 0;   // by so many seconds CLOCK_MONOTONIC and _BOOTTIME are ahead there: everybody in it has the same
+    // [SystemScan] What this thread has used of the machine.
+    Usage used;
+    uint64_t timer_slack = 50000, timer_slack_usual = 50000; // PR_SET_TIMERSLACK, in ns
+    uint32_t persona = 0;     // personality(): metamorphose.hpp
+    uint32_t space = 0;       // of a program of the native ABI: the number of its address space (personal_reality.hpp)
 
     // EL0 execution context, valid once `started`.
     bool started = false;
@@ -304,128 +282,154 @@ struct Esper {
     // fpsimd_restore (user_switch.S). alignas(16) for the stp/ldp q pairs.
     alignas(16) uint8_t fpsimd[528] = {};
 
-    // wait() bookkeeping: when a child exits and wakes this (waiting) parent,
-    // the child's exit code is written to *wait_status_ptr the next time this
-    // Esper's address space is loaded (it is not active at the child's exit).
+    // A program of the native ABI in its wait(): the number of the child is its result already,
+    // and how that has ended is written there when its address space is there the next time.
     uint64_t wait_status_ptr = 0;
     bool has_pending_status = false;
     int64_t pending_status = 0;
-    // When set, the woken waiter is a Linux wait4 and *wait_status_ptr should
-    // receive the Linux-encoded 32-bit status ((code & 0xff) << 8), not the
-    // raw int64 code that Index wait() writes.
-    bool wait_status_is_linux = false;
-    // wait4()'s pid argument while this Esper is parked in wait4: >0 = wait for
-    // exactly that child pid, <=0 = any child. maybe_wake_parent_locked must only
-    // reap-and-return the MATCHING child, or a multi-child parent (dpkg-deb forks
-    // gzip+tar) gets the wrong pid back -- dpkg's subproc_wait checks `r != pid`
-    // and aborts ("wait for tar subprocess failed").
-    int32_t wait4_target_pid = 0;
-    // True for an Esper created by clone(CLONE_VM) -- a thread sharing its
-    // creator's address space. Its mm/images are shared, so teardown must not
-    // free them while siblings still run (mm is refcounted, images too).
-    bool is_thread = false;
     // The address space (Linux mm_struct analogue): the VMA list, brk/mmap
     // bookkeeping and the authoritative ttbr0 all live in this shared,
     // refcounted PersonalReality. Every thread that shares the space (CLONE_VM)
     // points at the SAME PersonalReality, so they all see one consistent VMA
     // map. nullptr for an Index legacy-pool Esper, which has no VMA list --
-    // ensure_user treats a null mm as "already fully mapped" (this replaces the
-    // old vma_count==0 sentinel). e->ttbr0 mirrors mm->ttbr0 as a fast-path
+    // ensure_user treats a null mm as "already fully mapped". e->ttbr0 mirrors mm->ttbr0 as a fast-path
     // cache so the context-switch path needn't dereference mm.
     PersonalReality *mm = nullptr;
     // Thread bookkeeping (Wave F4). clear_child_tid: if non-zero, on exit the
     // kernel writes 0 to *clear_child_tid and futex-wakes it (waking a joiner
-    // in pthread_join). wait_futex/wait_futex_phys mark an Esper blocked in
-    // futex(FUTEX_WAIT) on a particular physical word.
+    // in pthread_join).
     uint64_t clear_child_tid = 0;
-    bool wait_futex = false;
-    uint64_t wait_futex_phys = 0;
+    uint64_t robust_list = 0; // the list of the locks that it has, for the case that it ends with them (set_robust_list())
+    // The futex word this task waits on (IpcWaitKind::Futex). Private memory is identified the way
+    // Linux does it, by (address space, virtual address): wait_futex_mm is the
+    // PersonalReality and wait_futex_key the user VA. Memory that address
+    // spaces genuinely share (MAP_SHARED, SysV shm, a shared file mapping) goes by
+    // what is mapped there (a Shahon) and the offset in that; a device by the physical address.
+    // Keying private memory by its physical page lost wakeups: after a fork
+    // the page is copy-on-write, the first write moves the word to another
+    // page, and the waiter was still listed under the old one.
+    uint64_t wait_futex_key = 0;
+    const void *wait_futex_mm = nullptr;
+    // FUTEX_WAIT_BITSET's bitset (FUTEX_WAIT waits with all bits): a
+    // FUTEX_WAKE_BITSET wakes only the waiters whose bitset meets its own.
+    uint32_t wait_futex_bitset = 0;
+    // The signals that it waits for in rt_sigtimedwait(): it takes them although it may block them. 0: none.
+    uint64_t awaits = 0;
+    // wait4(), waitid(): the child, or the process group, that it asks for (held); nullptr: any.
+    Number *childwait_for = nullptr;
 
-    // rt_sigsuspend bookkeeping. When wait_sigsuspend is true, the Esper is
-    // parked in rt_sigsuspend with sig_mask temporarily replaced by the
-    // user-supplied mask; sigsuspend_saved_mask holds the original mask, to
-    // be restored on signal delivery so the handler (and the post-
-    // rt_sigreturn EL0 state) sees the caller's pre-sigsuspend mask.
-    bool wait_sigsuspend = false;
-    uint64_t sigsuspend_saved_mask = 0;
-
-    // Canonical-mode TTY line accumulator. Linux keeps the in-progress line in
-    // the tty struct (n_tty's read_buf) so park-on-no-input never loses what
-    // the user has typed so far. Our svc retry path otherwise restarts the
-    // read syscall with a fresh stack -> any local `buf[0..n)` would vanish.
-    // console_read_tty stages bytes here as they're read+echoed; the buffer
-    // is drained into the caller's user buffer on newline (complete line).
-    // 256 covers typical shell input (login + busybox interactive).
-    uint32_t tty_line_n = 0;
-    char tty_line_buf[256] = {};
     // Thread-local storage base (TPIDR_EL0). Set by clone(CLONE_SETTLS) and
     // restored on every context load so each thread sees its own TLS.
     uint64_t tpidr = 0;
 
-    // Pipe-blocked bookkeeping: when SYS_read/SYS_write on an Aiwass pipe would
-    // block, the dispatcher rewinds ELR by 4 (so the svc re-executes on wake),
-    // saves the EL0 context, marks this Esper waiting, and records *which*
-    // pipe it is parked on. A waker that frees space (read) or adds data (write)
-    // on that pipe just flips this Esper back to ready; on resume the svc runs
-    // again and the now-unblocked read/write returns its result. -1 means this
-    // Esper is not parked on a pipe (could still be waiting for a child via
-    // wait()).
-    int wait_pipe_idx = -1;
-    bool wait_pipe_is_write = false;
+    // [SpellIntercept] The address the hardware complained about last: a handler finds it in
+    // uc_mcontext.fault_address.
+    uint64_t fault_address = 0;
+    uint32_t page_naps = 0; // so often it has waited for a page from the disk that was gone again when it came (orsola.hpp)
+    // [Uaccess] The kernel took a fault on user memory while serving this
+    // task's system call and could not resolve it (el1_sync_fixup skipped the
+    // access): the call fails with EFAULT when it returns. Set and consumed on
+    // the task's own CPU, between one kernel entry and its exit.
+    bool uaccess_fault = false;
+    bool uaccess_write = false;   // the first such access was a store
+    uint8_t uaccess_logged = 0;   // console lines already spent on this task
+    uint32_t uaccess_count = 0;   // accesses skipped during this entry
+    uint64_t uaccess_pc = 0;      // kernel PC and user address of the first one
+    uint64_t uaccess_far = 0;
+    // Its cgroup has had its share of the CPUs, or of the disk: it rests wherever the timer has
+    // found it, in no call, and only its cgroup wakes it.
+    bool hardcap_park = false;
 
-    // nanosleep/clock_nanosleep parks the Esper with state=waiting and stores
-    // the deadline (in CNTPCT ticks) here. esper_pick_ready scans waiting
-    // Espers and flips ready as soon as cntpct >= wake_cntpct. 0 = not sleeping.
-    uint64_t wake_cntpct = 0;
+    // last_order_ticks() when the slot was created: /proc/<pid>/stat field 22
+    // (starttime). It was always 0, so ps/top showed every process as old as
+    // the machine.
+    uint64_t start_tick = 0;
 
-    // Generic in-kernel IPC park. The svc handler that needs to wait for
-    // another Esper (accept of an incoming connection; recv of bytes/datagrams
-    // not yet produced; connect handshake's reply) saves its EL0 context with
-    // ELR-4 (so the svc re-fires on wake), sets state=waiting, and stores
-    // *what* it's waiting on here. A producer-side function (deliver_tcp,
-    // inc_send, inc_sendto, ...) calls ipc_wake(kind, id) to flip matching
-    // waiters back to ready. -1 / IpcWaitKind::None means not parked.
+    // How a task sleeps that is `waiting`. A call that waits does so on its way out: its context is
+    // saved with the PC on the svc, and when it is woken the call is made again from the top
+    // (way_out.hpp). Nobody who wakes it has to know what it was about to do; who has the answer
+    // for it says so with call_answers_locked(). What it waits for has a bell, and it an ear on that:
+    // see item.hpp.
     enum class IpcWaitKind : uint8_t {
-        None = 0,
-        AntennaAccept = 1,   // listen socket id; wake when an Established child queues
-        AntennaRecv = 2,     // socket id; wake when rx_avail > 0 or peer/state changes
-        AntennaConnect = 3,  // socket id; wake when handshake completes / RST
-        ChannelAccept = 4,   // listen UNIX socket id; wake on inc_connect
-        ChannelRecv = 5,     // UNIX socket id; wake on inc_send / inc_sendto
-        EventfdRead = 6,     // eventfd id; wake when counter > 0
-        EpollWait = 7,       // epoll fd id; wake when any registered fd became ready
-        PtyMasterRead = 8,   // SisterRelay id; wake on slave write
-        PtySlaveRead = 9,    // SisterRelay id; wake on master write
-        ConsoleRead = 10,    // PL011 console; wake on timer-tick PL011 has_input
-        VforkDone = 11,      // child pid; vfork parent suspended until child
-                             // exec/exit (CLONE_VFORK). id = the child's pid.
-        PollWait = 12,       // ppoll/pselect waiter; woken by the 100 Hz
-                             // network_tick after the NIC is drained -- a
-                             // generic "something may be ready" tick, exactly
-                             // how Linux poll() is driven by scheduler+softirq.
-        InotifyRead = 13,    // inotify (Kazakiri) fd id; wake when an FS
-                             // mutation queues an event (kazakiri_notify).
-        PtraceStop = 14,     // ptrace (Mental Out) stop: tracee parked here is
-                             // NOT woken by any generic path -- only the tracer's
-                             // PTRACE_CONT/SYSCALL/SINGLESTEP/DETACH resumes it.
-        JobStop = 15,        // job-control stop (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU):
-                             // parked here, resumed ONLY by SIGCONT. The generic
-                             // wakes skip it (kind-specific), like PtraceStop.
+        None,                // Of a running task: always. A program of the native ABI waits for a child;
+                             // one of a cgroup that has had its share rests (hardcap_park).
+        Sleep,               // nothing but the time (wake_cntpct), or a signal: nanosleep(), sigsuspend()
+        Thing,               // `ear` hangs on a bell: something to read, room to write, a lock...
+        Poll,                // all of `ears` do: it has asked for several things at once
+        Futex,               // `ear` hangs on the bell of the word wait_futex_*
+        Signals,             // rt_sigtimedwait()
+        VforkDone,           // vfork() until `vfork_child` has another program or is over; and some others that wait
+                             // until another task has come to a certain point: nothing but SIGKILL ends that
+        ChildWait,           // wait4(), waitid(): it looks for itself, whoever wakes it
+        PtraceStop,          // Its tracer has it: nobody else lets it go on (mental_out.hpp)
+        JobStop,             // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU have stopped it: only SIGCONT does
     };
     IpcWaitKind ipc_wait_kind = IpcWaitKind::None;
-    int ipc_wait_id = -1;
+    // [Item] The ear with which it sleeps for one thing; those of a poll, which stay where they
+    // are until the call looks again or is over; and has one of these heard something since?
+    Ear ear;
+    Ear *ears = nullptr;
+    uint32_t ears_room = 0, ears_used = 0;
+    bool rung = false;
+    // It has been called alone of all that hear this bell. If it does not come to look, somebody
+    // else has to (item_pass_on_locked()).
+    uint64_t owes_bell = 0;
+    Esper *rung_next = nullptr; // (while a bell rings: the next one that it calls)
+    // [JohannsPen] What this call has done it tells only when the disk has it: fsync(), or a write() with O_SYNC. It
+    // sleeps until then (esper_sleeps_deep()), and is made again; here is what it will say.
+    struct Keeps {
+        bool on = false;
+        bool known = false;    // it has been made: `answer` is what it says
+        bool in_place = false; // it waits for pen_settled(), not for pen_counts()
+        uint32_t ticket = 0;
+        uint64_t answer = 0;
+        // This transaction, and all of it in its place if `all`.
+        void until(uint32_t t, bool all = false) {
+            if (!on || static_cast<int32_t>(t - ticket) > 0) ticket = t;
+            on = true;
+            in_place |= all;
+        }
+    } keeps;
+    // A timed I/O can be woken repeatedly. Socket timeouts and a tty
+    // first-byte wait keep one absolute deadline. Only real input renews
+    // the inter-byte timer of a noncanonical tty read. Timerfd follows
+    // the timer itself, including rearms by another holder.
+    struct IoWait {
+        uint64_t deadline = 0; // absolute CNTVCT, 0 = sampled unlimited
+        uint64_t identity = 0; // of `call.file`, 0 = no call
+        // Nonzero only while a specific eventfd increment cannot fit.
+        uint64_t event_increment = 0;
+        bool terminal = false;
+        bool my_turn = false;      // ... whose foreground group it was in when it began, or since the last stop
+        uint32_t era = 0;          // ... Genten::era of the file
+        bool timed_socket = false; // only socket timeouts prevent SA_RESTART
+        uint8_t minimum = 0, tenths = 0; // slave PTY settings at read entry
+    } io_wait;
+    // DarkMatter copy of the PTY, eventfd or timerfd vector. The current task owns
+    // it across parks. A group kill can clear the replay record while the
+    // task still runs on another CPU: SkillOut reclaims this separately.
+    void *io_iov = nullptr;
+    // What ties it to the semaphores and message queues that it waits at (exterior.cpp). nullptr: nothing.
+    struct Cord *cord = nullptr;
+    // [Accelerator] A stream write, eventfd writev, MSG_WAITALL or PTY read that has
+    // transferred part of its request and sleeps for the rest: the count so far, from which the call
+    // goes on when it is made again. See the [Accelerator] block in usermode.cpp.
+    bool xfer_active = false;
+    bool xfer_sigpipe = false; // one shot: a PIPE lost its reader after part was written
+    uint64_t xfer_done = 0;
+    uint64_t xfer_control = 0; // recvmsg(MSG_WAITALL): its msg_controllen, which the first pass overwrites,
+    bool xfer_knows = false;   // and who has written what it has so far, if the socket wants to know that
+    ChannelCred xfer_writer;   // (what somebody else has written does not come behind it)
+    // sendmmsg, recvmmsg: the messages that came before the one xfer_done is
+    // about, and when recvmmsg's timeout ends (CNTVCT; 0: it was given none).
+    uint32_t xfer_messages = 0;
+    uint64_t xfer_until = 0;
+    bool epipe_quiet = false;  // this call's EPIPE raises no SIGPIPE (it sent a datagram)
     uint32_t last_syscall = 0xffffffff; // [WD] most recent EL0 syscall nr (hang diag)
-    // ppoll/pselect timeout, carried across park-replays: the syscall re-fires
-    // from scratch on every wake, so a local deadline would reset each tick.
+    // The mask that a call has brought with it for as long as it waits: ppoll(), pselect6(),
+    // epoll_pwait(), rt_sigsuspend(). It counts as long as `poll_armed` (signals_poll_begin(),
+    // signals_poll_over()): until the call is over, or, if a signal has cut it short, until that has been seen to.
     bool poll_armed = false;
-    uint64_t poll_deadline = 0; // 0 = infinite; else a last_order_ticks() value
-    // ppoll's effective sigmask (its 4th arg, the sigset swapped in for the
-    // wait), cached on the FIRST entry of a ppoll and reused across every
-    // park-replay. Linux swaps the mask in once via set_user_sigmask; Index
-    // used to re-read frame[3] on every replay, so a single failed prefault of
-    // the user sigset pointer would silently fall back to the (SIGCHLD-blocking)
-    // process mask -> the reaper's ppoll then treats SIGCHLD as masked and never
-    // delivers it -> logout hangs. Reading once removes that per-replay race.
     uint64_t poll_eff_mask = 0;
 
     // Which syscall table this Esper presents to EL0. Set by sniff_abi at
@@ -447,34 +451,20 @@ struct Esper {
     // (The per-process VMA list now lives in the shared PersonalReality `mm`
     // above -- see struct PersonalReality. A null mm == an Index legacy-pool
     // Esper with no VMA list.)
-    // The Esper's ELF file image (kept alive while the Esper is running so
-    // file-backed VMAs can keep reading bytes out of it on each fault). Owned
-    // by the Esper -- freed on exec/exit. Index Espers leave this null.
-    uint8_t *linux_elf_image = nullptr;
-    uint64_t linux_elf_image_size = 0;
-    // For dynamically-linked Linux binaries: the PT_INTERP interpreter
-    // (ld-musl) ELF image, kept resident the same way (its file-backed VMAs
-    // read from it on fault). Null for static binaries and Index Espers.
-    uint8_t *linux_interp_image = nullptr;
-    // (file-backed mmap is demand-paged now -- pages fault in from the
-    // filesystem via lateran_pread; no per-Esper whole-file buffers, no 8-cap.)
     // (brk/mmap bookkeeping -- brk_start/brk_cur/mmap_next -- moved into the
     // shared PersonalReality `mm` so all threads share one heap + mmap arena.)
 
-    // Linux signal handling (Wave F2). Per-signal user-handler VA (0 = SIG_DFL,
-    // 1 = SIG_IGN), the program's restorer trampoline (musl's __restore_rt),
-    // and flags. Only signals 1..kNumSignals-1 are tracked. Set by
-    // rt_sigaction; consulted when a signal is delivered (kill/tgkill/raise).
-    uint64_t sig_handler[64] = {};
-    uint64_t sig_restorer[64] = {};
-    uint64_t sig_flags[64] = {};
-    uint64_t sig_act_mask[64] = {}; // sa_mask: extra signals blocked during handler
-    // Real signal mask + pending queue (item 13). sig_mask is the bitmask of
-    // currently blocked signals (bit i-1 for signal i). sig_pending records
-    // blocked-but-arrived signals waiting for the mask to drop. SIGKILL (9)
-    // and SIGSTOP (19) can't be masked and are always delivered immediately.
+    // sig_mask is the set of the signals it blocks (bit i - 1 for signal i), never SIGKILL
+    // and SIGSTOP; only the task itself changes it. What waits for it is in `own`, and in
+    // the store of its process, Group::signals.
     uint64_t sig_mask = 0;
-    uint64_t sig_pending = 0;
+    SignalsWaiting own;
+    // The record lock it waits for: on which file, from when, and the process that has it (0: it waits
+    // for none). collar_circle().
+    struct LockWait {
+        LateranHandle on;
+        uint32_t seen = 0, holder = 0;
+    } lock_wait;
 
     // sigaltstack (alternate signal stack). When a signal whose handler set
     // SA_ONSTACK fires and ss_flags lacks SS_DISABLE, the sigframe is built on
@@ -485,199 +475,283 @@ struct Esper {
     uint64_t ss_size = 0;
     uint32_t ss_flags = 2; // SS_DISABLE
 
-    // ptrace "Mental Out": debugger control of another Esper. A tracee records
-    // its tracer; a ptrace-stop parks the tracee (state=waiting, ipc_wait_kind=
-    // PtraceStop -- nothing generic wakes that kind, only the tracer's CONT/etc.)
-    // and reports to the tracer's wait4. See mental_out.cpp.
-    int ptrace_tracer = -1;        // tracer's Esper slot, or -1 (not traced)
-    bool ptrace_stopped = false;   // currently in a ptrace-stop (parked)
-    bool ptrace_report = false;    // a stop is pending for the tracer's wait4
-    uint32_t ptrace_options = 0;   // PTRACE_O_* (only TRACESYSGOOD acted on)
-    uint32_t ptrace_event = 0;     // event code for the current stop (PTRACE_EVENT_*)
-    int32_t ptrace_stop_sig = 0;   // signal/cause reported by the current stop
-    int32_t ptrace_pending_stop = 0; // a signal that must trigger a stop at the next safe point (0 = none)
-    bool ptrace_syscall = false;   // resumed via PTRACE_SYSCALL: stop at next syscall entry/exit
-    bool ptrace_singlestep = false;// resumed via PTRACE_SINGLESTEP
-    bool ptrace_in_syscall = false;// syscall-stop toggle: false=>next stop is entry, true=>exit
-    int32_t ptrace_inject_sig = 0; // signal to deliver to the tracee on resume (CONT/SYSCALL data arg)
-    // Tracer-side: a stopped tracee reports a Linux WSTOPPED status. Reuses the
-    // wait machinery but needs the (sig<<8)|0x7f encoding (vs exit's (code&0xff)<<8).
-    bool wait_status_is_stop = false;
-    bool wait_status_is_cont = false; // WIFCONTINUED report (status 0xffff)
-    bool wait_status_is_siginfo = false; // waitid(2): deliver a siginfo_t, return 0 (not the pid)
+    Puppet puppet; // `tracer` has it in its hands: mental_out.hpp
 
-    // ---- Job control (POSIX stop/continue) ----
-    // A SIG_DFL stop signal (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) parks the process
-    // (state=waiting, ipc_wait_kind=JobStop) until SIGCONT; the parent's wait4
-    // (with WUNTRACED) sees WIFSTOPPED, and WCONTINUED sees the resume. This is
-    // the shell job-control (Ctrl-Z / fg / bg) and tmux/gdb stop-the-world path.
-    bool job_stopped = false;          // currently job-control stopped (parked)
-    uint8_t job_stop_sig = 0;          // the stop signal (for the WSTOPPED report)
-    bool job_stop_reported = false;    // this stop already consumed by a wait4
-    bool job_continued = false;        // pending WIFCONTINUED report to a waiter
-    uint8_t job_pending_stop = 0;      // stop signal to apply at the next drain
-    uint32_t wait4_options = 0;        // options of a parked wait4 (WUNTRACED/WCONTINUED)
-
-    Fd fds[kMaxFds] = {};    // 0/1/2 set to console by esper_create
-
-    // Linux working directory (absolute, normalized). Initialised to "/" by
-    // esper_create; chdir installs a new value after validating it's a real
-    // directory. Inherited across fork/clone (CLONE_FS would matter for thread
-    // semantics; we keep it shared per address space, which is what musl asks
-    // for in practice).
-    char cwd[kCwdCap] = {};
-    // chroot(2) jail root for this process. Empty == no chroot (root is "/"),
-    // which keeps path resolution byte-for-byte identical to the no-chroot case.
-    // When set (e.g. "/apt-debian"), every absolute path resolves UNDER it and
-    // ".." can't climb above it (resolve_path floors at root_depth). NOTE: cwd
-    // above is stored as a REAL (root_dir-prefixed) path; getcwd strips root_dir
-    // back off. Inherited across fork/clone and preserved across execve (Linux).
-    char root_dir[kCwdCap] = {};
-    uint32_t root_depth = 0; // path-component count of root_dir (the ".." floor)
-
-    // Pending argv/envp for the next program image built on this slot. Set by
-    // kSysExec / `linuxrun` / linux_execve right before load_elf_into_slot;
-    // consumed by linux_build_startup_stack which writes the SysV initial
-    // stack from these. Reset to {} on consume; empty argv falls back to a
-    // single argv[0] = e->name (preserves the old single-shot behaviour).
-    const char *exec_argv[kExecArgvCap] = {};
-    uint32_t exec_argc = 0;
-    const char *exec_envp[kExecEnvpCap] = {};
-    uint32_t exec_envc = 0;
-
-    // POSIX real-time signals (sigqueue / rt_sigqueueinfo): a FIFO queue of pending
-    // instances, each with its own si_value. Multiple sends of the same RT signal
-    // queue up and deliver separately (SI_QUEUE + value); standard signals still
-    // coalesce via the sig_pending bit. rt_seq orders instances FIFO.
-    RtSigEnt rt_queue[kRtQueueMax] = {};
-    uint32_t rt_seq = 0;
+    // ---- Job control ----
+    // A stop signal that nobody catches stops the process, SIGCONT continues it. Every thread stops by
+    // itself, on its way out of the kernel (job_pending_stop: because of this signal), and has taken its
+    // part in it then: job_stopped, until SIGCONT comes. (One that is traced stops for its tracer
+    // instead, who may let it go on although its process has stopped.) See Group::all_stopped.
+    bool job_stopped = false;
+    uint8_t job_stop_sig = 0;
+    uint8_t job_pending_stop = 0;
 };
 
-// ---- RT signal queue helpers (operate on Esper::rt_queue). Standard signals
-// (1..33) never touch the queue; only RT signals (34..64) use it. --------------
-inline bool rt_sig_has(const Esper *e, int sig) {
-    for (uint32_t i = 0; i < kRtQueueMax; ++i)
-        if (e->rt_queue[i].used && e->rt_queue[i].signo == sig) return true;
+inline SignalsWaiting &signals_of_process(const Esper *e) { return e->group->signals; }
+inline uint64_t signals_waiting(const Esper *e) {
+    return __atomic_load_n(&e->own.set, __ATOMIC_ACQUIRE) | __atomic_load_n(&signals_of_process(e).set, __ATOMIC_ACQUIRE);
+}
+// What it blocks now: ppoll(), pselect(), epoll_pwait() and sigsuspend() bring a mask of their own.
+inline uint64_t signals_blocked(const Esper *e) { return e->poll_armed ? e->poll_eff_mask : e->sig_mask; }
+
+// ---- numbers, as they are known where `who` is [SerialNumber] ----
+inline NumberSpace &esper_space(const Esper &e) { return *e.number->at[e.number->level].space; }
+inline uint32_t number_seen(const Number *n, const Esper *who) { return number_in(n, esper_space(*who)); }
+inline uint32_t NumberRef::seen(const Esper *who) const { return number_seen(n_, who); }
+// Whom, or what process group, `who` means by this number. nullptr: nothing goes by it there.
+inline Number *number_meant_locked(const Esper *who, int64_t n) {
+    return n > 0 && n <= UINT32_MAX ? number_find_locked(esper_space(*who), static_cast<uint32_t>(n)) : nullptr;
+}
+// What `who` calls the process that is `pid` to the machine. 0: it is not to be seen from there, or gone.
+uint32_t esper_seen(uint32_t pid, const Esper *who);
+// The thread, and the process, with that number.
+inline Esper *esper_meant_locked(const Esper *who, int64_t n) {
+    const Number *const m = number_meant_locked(who, n);
+    return m != nullptr ? m->task : nullptr;
+}
+inline Group *group_meant_locked(const Esper *who, int64_t n) {
+    const Number *const m = number_meant_locked(who, n);
+    return m != nullptr ? m->process : nullptr;
+}
+
+// ---- the beginning of a task ----
+constexpr uint64_t kCloneParent = 0x8000, kCloneThread = 0x10000, kCloneNewPid = 0x20000000;
+// How many there are, those that nobody has asked about yet included, and how many there can be.
+uint32_t esper_count();
+uint32_t esper_most();
+bool esper_set_most(uint32_t most); // kernel.threads-max. false: not so many, or none at all
+// A new one, that nobody but the caller knows of: made by `parent`, which runs here, or by the
+// kernel (nullptr). `flags` are clone()'s: whether it belongs to the caller's process, and whether
+// a new pid namespace begins with it. Its slot, or what clone() says: -11 (-EAGAIN), there are
+// too many, altogether, or of this user (RLIMIT_NPROC), or in this cgroup (pids.max), or all numbers
+// are given; -12 (-ENOMEM); -28 (-ENOSPC), a pid namespace too deep inside others.
+// Or kSignalFirst: nothing has been begun, for something waits for the parent that it has to see to
+// before (Linux copy_process(): -ERESTARTNOINTR). What is sent to a whole process group must not
+// miss a child: either it comes before the call, or the child gets it as well (Esper::for_child).
+int esper_create(const char *name, Esper *parent = nullptr, uint64_t flags = 0);
+constexpr int kSignalFirst = -513;
+// It is not going to be: what it has already goes the way of what a dead task has.
+void esper_abort_create(int slot);
+// All that is to be known of it has been said: everybody finds it from now on, and it can run.
+// `flags` as above. Else what clone() says: its parent has been ended meanwhile (-4), or the pid
+// namespace that it was to be in (-12). It is not to be, then: esper_abort_create().
+int esper_born_locked(Esper &e, Esper *parent, uint64_t flags);
+int esper_born(int slot, Esper *parent = nullptr, uint64_t flags = 0);
+// It is somebody else's from now on: `uid`, its real user id, has one task more, and the one before
+// one less. false: there is no memory to count them. (`too_many`: see there.)
+bool esper_owned_by(Esper &me, uint32_t uid);
+
+uint64_t esper_births(); // how many tasks there have been so far
+// nullptr: there is no task in this slot. (Under g_esper_lock, or the caller's own.)
+Esper *esper_at(uint32_t slot);
+// The first one from this slot on, also one that is being made:
+//     for (Esper *e = esper_next_locked(0); e != nullptr; e = esper_next_locked(e->slot + 1))
+Esper *esper_next_locked(uint32_t slot);
+
+// Is there anybody alive of whom this is so? (Under g_esper_lock.)
+template <typename F> bool esper_any_locked(F is) {
+    for (Esper *e = esper_next_locked(0); e != nullptr; e = esper_next_locked(e->slot + 1))
+        if (e->state != EsperState::making && e->state != EsperState::dead && is(*e)) return true;
     return false;
 }
-// Index of the OLDEST queued instance of `sig` (lowest seq), or -1; writes its
-// value to *val if given. Does NOT remove it (peek).
-inline int rt_sig_peek(const Esper *e, int sig, int32_t *val) {
-    int best = -1; uint32_t best_seq = 0;
-    for (uint32_t i = 0; i < kRtQueueMax; ++i) {
-        const RtSigEnt &q = e->rt_queue[i];
-        if (q.used && q.signo == sig && (best < 0 || q.seq < best_seq)) { best = static_cast<int>(i); best_seq = q.seq; }
-    }
-    if (best >= 0 && val != nullptr) *val = e->rt_queue[best].value;
-    return best;
-}
-inline void rt_sig_dequeue(Esper *e, int sig) {
-    const int i = rt_sig_peek(e, sig, nullptr);
-    if (i >= 0) e->rt_queue[i].used = false;
-}
-inline bool rt_sig_enqueue(Esper *e, int sig, int32_t value) {
-    for (uint32_t i = 0; i < kRtQueueMax; ++i)
-        if (!e->rt_queue[i].used) { e->rt_queue[i] = RtSigEnt{ static_cast<uint8_t>(sig), value, e->rt_seq++, true }; return true; }
-    return false; // queue full -> drop (matches Linux SIGQUEUE_MAX overflow)
-}
-// Consume one delivery of `sig`. For an RT signal (34..64): remove the oldest
-// queued instance and KEEP the pending bit if more remain, else clear it. For a
-// standard signal this is EXACTLY the old `sig_pending &= ~bit` -- zero change.
-inline void sig_consume_pending(Esper *e, int sig) {
-    const uint64_t bit = 1ULL << (sig - 1);
-    if (sig >= 34 && sig <= 64) {
-        rt_sig_dequeue(e, sig);
-        if (rt_sig_has(e, sig)) return; // more queued -> stay pending
-    }
-    e->sig_pending &= ~bit;
+
+// It sleeps until then (0: until something happens), or, if it is not asleep yet, will.
+void esper_sleep_until_locked(Esper &e, uint64_t deadline);
+
+// It has stopped, for its tracer or with its process, and is not to be woken but by them.
+inline bool esper_lies_stopped(const Esper &e) {
+    return e.state == EsperState::waiting && (e.ipc_wait_kind == Esper::IpcWaitKind::PtraceStop || e.ipc_wait_kind == Esper::IpcWaitKind::JobStop);
 }
 
-constexpr uint32_t kMaxEspers = 64; // global Esper pool (processes + threads).
-// Was 16, which openjdk25 overran: its default G1 GC + C1/C2 JIT compiler +
-// VM service threads create >16 native threads, exhausting the pool -> clone
-// fails -> "OutOfMemoryError: unable to create native thread". 64 covers a JVM's
-// thread set plus the system (init/sshd/login/sh). Scheduler loops scale with
-// this constexpr; 64 is still cheap. (openjdk8's Parallel GC stayed under 16.)
+// Nothing ends this sleep but what it waits for, or SIGKILL: that of a vfork(), until the child has another program, and
+// that of whoever waits for the disk (Linux TASK_KILLABLE and TASK_UNINTERRUPTIBLE, 'D' for ps).
+inline bool esper_sleeps_deep(const Esper &e) {
+    return e.ipc_wait_kind == Esper::IpcWaitKind::VforkDone ||
+           (e.ipc_wait_kind == Esper::IpcWaitKind::Thing && thing_is_deep(thing_of(e.ear.bell)));
+}
 
-// Create an Esper. Returns its table slot index, or -1 if full. The slot
-// starts in EsperState::waiting (no wait predicate set, so the scheduler
-// will not pick it) so the caller can populate ttbr0 / regs / entry / etc.
-// without racing a concurrent picker on another CPU. Once setup is done,
-// call esper_make_ready(slot) to atomically transition the slot to ready;
-// only then does it become eligible for scheduling.
-int esper_create(const char *name);
-uint32_t esper_count_uid(uint32_t uid); // live process count for one uid (RLIMIT_NPROC)
+// A program of the native ABI in its wait(): nothing at all is said of what it waits for.
+inline bool esper_waiting_for_child(const Esper &p) {
+    return p.state == EsperState::waiting && p.ipc_wait_kind == Esper::IpcWaitKind::None && p.abi == Abi::Index && !p.hardcap_park;
+}
 
-// cgroup v2 (minimal: the pids controller). A cgroup is keyed by its sysfs dir
-// path; writing pids.max sets its process cap, writing cgroup.procs moves a pid
-// into it, and a fork by a member is denied once the cap is reached.
-int  cgroup_find_or_create(const char *path); // -> index, or -1 if the table is full
-void cgroup_set_pids_max(int idx, int max);   // max < 0 = "max" (unlimited)
-void cgroup_assign_pid(uint32_t pid, int idx); // move that pid's process into the cgroup
-bool cgroup_can_fork(const Esper *p);          // false if p's cgroup is at pids.max
-uint32_t cgroup_count(int idx);                // live members of a cgroup
-// memory controller (RSS): memory.max in bytes (<0 = unlimited). cgroup_charge_page
-// is called from the page-fault path before allocating a page -- it returns false
-// (denying the fault -> the over-limit process faults/dies) if the charge would
-// exceed memory.max, else charges one page. cgroup_uncharge releases a process's
-// charge on exit.
-void cgroup_set_memory_max(int idx, int64_t max);
-bool cgroup_charge_page(Esper *e);
-void cgroup_uncharge(Esper *e);
-// cpu controller (cpu.max = "$QUOTA $PERIOD" microseconds; quota < 0 = "max").
-// cgroup_charge_cpu_tick_locked charges the running task one 100 Hz tick from the
-// preempt path; cgroup_cpu_throttled_locked is consulted by the pick scans to skip
-// a task that is over its quota this period (enforced under contention). Both are
-// no-ops for a process outside a cpu.max cgroup. Callers hold g_esper_lock.
-void cgroup_set_cpu_max(int idx, int64_t quota_us, int64_t period_us);
-void cgroup_charge_cpu_tick_locked(Esper *e);
-bool cgroup_cpu_throttled_locked(Esper *e);
-// io controller (io.max = rbps/wbps bytes per second; <0 = unlimited). File-io
-// bytes are charged with cgroup_io_charge (takes g_esper_lock only for a limited
-// cgroup -- unconstrained io is lock-free and unchanged); the pick scans consult
-// cgroup_io_throttled_locked to skip an over-budget task (same mechanism as cpu.max).
-void cgroup_set_io_max(int idx, int64_t rbps, int64_t wbps);
-void cgroup_io_charge(Esper *e, uint64_t bytes, bool is_write);
-bool cgroup_io_throttled_locked(Esper *e);
-// Hard cap: returns a cntpct park deadline if e is over its cpu.max/io.max budget
-// (0 = within budget). The IRQ tick parks an over-budget task until this deadline
-// so the cap holds against an otherwise-idle core. Takes g_esper_lock internally.
-uint64_t cgroup_hardcap_park_deadline(Esper *e, uint64_t now_cntpct, uint64_t cntfrq);
-bool cgroup_at_limit(Esper *e); // cgroup is at memory.max (fault handler -> OOM-kill)
-const char *cgroup_path_for(int idx); // sysfs path of a cgroup index ("/" if none) -- /proc/<pid>/cgroup
-Esper *esper_at(uint32_t index);
+inline bool esper_task_alive(const Esper &e) {
+    return e.state == EsperState::ready || e.state == EsperState::running || e.state == EsperState::waiting;
+}
+inline bool esper_is_group_leader(const Esper &e) { return e.group->leader == &e; }
+// The caller is the only thread of its process that lives. (Nobody else can change that.)
+inline bool esper_alone(const Esper *me) { return __atomic_load_n(&me->group->living, __ATOMIC_ACQUIRE) == 1; }
+// The CPUs that run this task, or any thread of this process (a bit for each): with
+// esper_kick_cpus() they come into the kernel now, not at their next beat, and see what has become
+// of it.
+uint32_t esper_cpus_of_locked(const Esper &e);
+uint32_t esper_cpus_of_locked(const Group &g);
+void esper_kick_cpus(uint32_t cpus);
+// On which CPUs there is a task with this memory; or (nullptr) with any that has registered for one of `barriers`, or, if that is 0, with any at all.
+uint32_t esper_cpus_with_locked(const PersonalReality *mm, uint32_t barriers);
 
-// Atomic state transition: EsperState::waiting -> EsperState::ready.
-// Used by clone/fork/spawn after the new Esper's fields are fully written.
-// Takes g_esper_lock so the write is a release-ordered publication: any
-// CPU that subsequently observes state=ready via the lock also observes
-// every prior field write on this CPU.
-void esper_make_ready(int idx);
+// ---- [Lethe] (忘却の河: who has died drinks from it, and lets go of everything it had.)
+// A death has two halves. MARKED: under g_esper_lock, by whoever ends the task -- status
+// recorded, never picked again, `remains` owing. LET GO OF: outside every lock, by the CPU
+// that leaves the task, or by any CPU on its way back to user mode or to its idle loop once
+// no CPU refers to the task (skill_out_reap, usermode.cpp). Only when every task of a
+// process has been through both is the process over: then its session, its children, its
+// parent hear of it. So whoever has waited for a child finds its locks, ports, pipes and
+// memory free. (The parent used to be woken by the first half.)
+bool esper_remains(); // somebody may still have some: look (no lock needed)
+bool esper_leaving(); // and: has somebody some, or is a CPU letting go of it just now?
+// The next dead task whose remains can be let go of now: it is the caller's until
+// esper_settle_locked(). nullptr: there is none.
+Esper *esper_take_remains_locked();
+// Nothing is left of it. Unless it is the leader of its process, it is gone after this.
+void esper_settle_locked(Esper &e);
+// Marks it, and nothing else: whoever calls this sees to its process. And: it is gone, nobody
+// finds it any more, or its numbers. (Both for group.cpp.)
+void esper_bury_locked(Esper &e);
+void esper_vanish_locked(Esper &e);
+// The running task ends (exit(2)): it alone, and with the last one its process. It is only
+// marked; the caller goes on with skill_out_leave().
+void esper_exit_task(Esper &me, int32_t code);
+// ... with its whole thread group (exit_group, a fatal signal, a fatal fault) -- NOT every
+// sharer of its address space. term_sig = the fatal signal, so that the parent's wait says
+// WIFSIGNALED(term_sig); 0 for a voluntary exit_group (WIFEXITED).
+void esper_group_exit(Esper &me, int32_t code, int32_t term_sig);
+// The same in the scheduler's loop, before the task has been resumed: this CPU has left it
+// with that, too, and the caller just returns to the loop.
+void esper_fault_current(Esper &e, int32_t term_sig);
+// It has another program now, or is over: the parent that has made it with vfork() may go on,
+// nobody uses its stack any more.
+void esper_vfork_over_locked(Esper &child);
+// This CPU has nothing more to do with this task. (If that is dead it may be gone right after this.)
+void esper_left(Esper &e);
+// [SkillOut] Does any CPU still refer to it: the scheduler's claim, the hardware's truth, a look at
+// it? What a dead task had is not taken from it before.
+bool esper_in_use_locked(const Esper &e);
+// This CPU looks at a task that is not its own (a tracer at its tracee): until it looks away
+// nobody takes the task's memory from it, nor is the task gone. One at a time; interrupts stay
+// off, and the system call does not go to sleep meanwhile.
+void esper_look_locked(Esper &e);
+void esper_look_away();
+// The memory of tasks that were gone while a CPU still looked at them. (skill_out_reap)
+void esper_sweep_locked();
 
-// Per-CPU "what is this CPU running" lookup. Reads only this CPU's slot, so
-// it is a lock-free snapshot of an exclusive writer; safe in any context.
-int esper_running_index();
+// For a task that has none of its own these say what is usual, and are not to be changed.
+SighandTable *esper_sigh(Esper *e);
+FsState &esper_fs(const Esper *e);
+// Another task's (g_esper_lock is held): it stays until esper_fs_put(), which takes the locks
+// it needs. nullptr: that one has none any more.
+FsState *esper_fs_get_locked(const Esper *e);
+void esper_fs_put(FsState *fs);
+// pivot_root(): whoever has `was` for a root or works in it has `now`. (In a LateranSection.)
+void esper_fs_replace(const Place &was, const Place &now);
+// What a program has that the kernel starts itself: the console for 0, 1 and 2, nothing
+// special about signals, and the root of everything. false: there is no memory.
+bool esper_tables_begin(Esper *e);
+// fork(), clone(): the child has the same ones, or copies. 0, -12, or -3: one of the two has been killed.
+int esper_tables_clone(Esper *parent, Esper *child, bool share_files, bool share_actions, bool share_fs);
+// unshare(), by the task itself: 0 or -12.
+int esper_fs_unshare(Esper *e);
+int esper_files_unshare(Esper *e);
+// execve() leaves to the others what it has in common with them. The copies are made while
+// it can still fail, and take effect when nothing can go wrong any more; whatever is left in
+// here at the end is let go of.
+struct ExecTables {
+    Mokuroku *files = nullptr;
+    SighandTable *actions = nullptr;
+    bool prepare(const Esper *e); // false: there is no memory
+    void commit(Esper *e);
+    ExecTables() = default;
+    ~ExecTables();
+    ExecTables(const ExecTables &) = delete;
+    ExecTables &operator=(const ExecTables &) = delete;
+};
+// All of it, of a dead task or one that was never finished.
+struct EsperTables {
+    Mokuroku *files = nullptr;
+    SighandTable *actions = nullptr;
+    FsState *fs = nullptr;
+};
+EsperTables esper_tables_take_locked(Esper *e);
+void esper_tables_put(const EsperTables &had); // (no lock is held)
 
-// [WD] SMP hang watchdog: dump every non-free Esper's state + what it is parked
-// on (ipc_wait_kind/id, pipe idx) + resume PC. Called periodically from
-// network_tick while diagnosing the post-auth SSH hang.
-void esper_watchdog_dump();
+// ---- whose turn it is ----
+// Every transition to ready, and every one to waiting, goes through these two: they keep the lines
+// in which the ready ones stand and the calendar of those that sleep. The first also ends all
+// that belongs to the sleep: what it was for, its ear, its deadline. Who wakes a task sees to
+// nothing but what that shall find: a CPU for it is called when this one goes on (esper_goes_on()).
+void esper_publish_ready_locked(Esper &e);
+void esper_publish_waiting_locked(Esper &e);
+
+// A CPU has nothing to do: it says so with interrupts masked, looks for the last time whether
+// somebody could run, and lies down. From then on it is called when there is something for it. It
+// takes that back when it is up again, and when it finds other work; taking up a task does so by
+// itself.
+void esper_rests(bool on);
+// Does nobody wait whom this CPU could take? A true answer after esper_rests(true) is enough for a
+// secondary to lie down: whoever becomes ready later has it called. A false one requires a normal
+// locked pick; never infer that a task is claimable here.
+bool esper_no_ready_observed();
+// How many run or could: what the load is made of.
+uint32_t esper_able_locked();
+uint32_t esper_deep_locked(); // tasks that esper_sleeps_deep(): they are part of the load
+
+// Whom this CPU runs. (Only it changes that: no lock is needed.)
+Esper *esper_running();
+int esper_running_index(); // -1: nobody
+Esper *esper_running_on_locked(uint32_t cpu);
+// How many tasks this CPU has taken up so far. Is it still what it was, then it has had the same one
+// in its hands all the time. (The slot does not say that: when a task has died in the middle of its
+// call, somebody new can have it and run here already.)
+uint64_t esper_shifts();
 
 // --- SMP multi-core EL0 plumbing ---
 // Tell the scheduler how many CPUs participate in EL0 (set by misaka_network
 // once secondaries are online) and how to wake a specific secondary from WFI
-// (the GICv3 reschedule SGI). esper_kick_secondaries pulses all secondaries
-// to re-scan after an Esper becomes runnable, so work spreads across cores.
+// (the GICv3 reschedule SGI).
 void esper_set_online_cpus(uint32_t n);
 void esper_set_kick(void (*fn)(uint32_t cpu));
+// This CPU goes on with its program, or with something else that takes a while: CPUs that have
+// nothing to do take up whom it has made ready, whom it has left behind when it last looked for a
+// task, and whom it has been called for. (Does nothing, and quickly, if there is nobody. With any lock
+// or without.)
+void esper_goes_on();
+// The same on the way back to EL0 (no lock is held): if for somebody who has been woken no CPU was
+// found that had nothing to do, the one is told to look whose task has less right to it. True: that is this one -- somebody
+// more urgent than its task waits, or the task may not be here any more.
+bool esper_calls();
+// This CPU has looked and found nobody for itself: before it lies down it calls others for those whom only they can take. (Not because it
+// has been called itself meanwhile: it comes, and does not send anybody in its place.)
+void esper_leaves_to_others();
+// The same system call has woken somebody, and may wake others: from the second time on they are
+// called at once. (The first one is left for this CPU: who has written an answer often waits for
+// the next question, and then nobody has to get up.)
 void esper_kick_secondaries();
-int esper_running_on(uint32_t cpu); // [dbg] g_running[cpu]
+// [far deadline] CPU 0 is the one that notices deadlines (wake_sleepers_locked
+// runs there), and an idle CPU 0 has decided how long to sleep. A deadline
+// armed on ANOTHER CPU after that decision -- a task going to sleep there, a
+// timer being set there -- that falls before CPU 0's planned wake-up must be
+// told to it. This applies while CPU 0 is running a task as well. The
+// IPI prompts another pick, where CPU 0 advances its own timer. For an
+// arm on CPU 0 itself, program it directly: the task need not block.
+// Both routines are called with g_esper_lock held.
+//   esper_cpu0_sleeps_until_locked: CPU 0's idle loop, when it programs its
+//     wake-up (the counter value it will next look at deadlines at);
+//   esper_deadline_armed_locked: wherever a wake_cntpct / timer deadline is
+//     set. 0 = no deadline: nothing to do.
+// It used to be covered only by "while any task is running, CPU 0 idles one
+// timer beat at a time": such a deadline was noticed up to a beat late (a 3 ms
+// sleep on another CPU took 12 ms; userprog/smpsleep.c).
+void esper_cpu0_sleeps_until_locked(uint64_t cntpct);
+void esper_deadline_armed_locked(uint64_t deadline_cntpct);
+void esper_deadline_armed(uint64_t deadline_cntpct); // (without the lock)
+// When CPU 0 has something to do next for somebody who waits for a time: a sleeper, a timer of
+// any kind, the network. 0: nothing is due. It may have gone by.
+uint64_t esper_next_due_locked();
 // [HWEXEC] hardware-execution truth: a core sets this right before eret'ing into
-// an Esper, clears it on leave_user. esper_create won't recycle a still-executing
-// slot (the smp=8 slot-reuse-while-running FAULTLOOP root).
-void esper_set_active_esper(int idx);
+// an Esper, clears it on leave_user. Nobody takes away what a task has that is still executing.
+void esper_set_active_esper(Esper *e);
 void esper_clear_active_esper();
-int esper_index(const Esper *e);
+inline int esper_index(const Esper *e) { return e != nullptr ? static_cast<int>(e->slot) : -1; }
 
 // --- SMP-safe scheduler primitives (g_esper_lock held internally) ---
 //
@@ -688,119 +762,51 @@ int esper_index(const Esper *e);
 // pattern of holding rq->lock across pick_next_task + activate, exit + wake
 // parent, and the preempt save+pick+switch.
 
-// Pick a ready Esper (round-robin from after+1) and ATOMICALLY claim it as
-// running on the current CPU (state=running, g_running[cpu]=idx). Returns
-// the Esper index, or -1 if none ready. Replaces the legacy pick_ready ->
-// set_running pair: those left an inter-lock window in which another CPU
-// could claim the same idx.
-int esper_pick_and_claim(int after);
+// The one whose turn it is: it runs on this CPU from now on. Its slot, or -1: there is none.
+int esper_pick_and_claim();
 
-// Mark cur_idx as waiting (caller has already populated the wait predicate
-// fields -- wait_pipe_idx / ipc_wait_kind / wake_cntpct / wait_futex /
-// wait_status_ptr / regs -- which are private to cur_idx so no lock is
-// needed for those writes), clear g_running[cpu], then pick + claim next.
-// Returns next idx or -1 if no one else is ready (caller does leave_user).
-int esper_park_and_pick(int cur_idx);
-// Like esper_park_and_pick, but on no-successor atomically keeps cur running
-// (no park->unpark window). Used by blocking wait4 to avoid double-scheduling.
-int esper_park_and_pick_keep(int cur_idx);
+// `cur` waits from now on for what its owner has written down before (ipc_wait_kind, wake_cntpct,
+// regs...), and this CPU takes up the next one: its slot, or -1 (the caller does leave_user()).
+// A task that has been ended meanwhile does not wait, but is left all the same.
+int esper_park_and_pick_locked(int cur);
 
 // IRQ preemption: cur_idx was running; caller has already saved its EL0
 // registers into cur->regs/elr/spsr/sp_el0/tpidr from the IRQ frame.
-// If a DIFFERENT ready Esper exists, flip cur to ready + pick + claim it,
-// returning its idx. Otherwise return -1 and leave cur as running (no
-// preempt needed). This avoids the gratuitous self-flip when cur is the
-// only runnable Esper on its CPU.
+// If somebody else's turn has come, cur waits for a CPU again and that one is taken up: its slot.
+// Otherwise -1: cur goes on.
 //
-// [SkillOut] Returns kEsperCurDead when cur was found DEAD (exited/faulted/
-// free) while this CPU's run slot still claimed it -- a cross-CPU kill /
-// group-exit victim whose core kept executing it at EL0 until this tick --
-// and nothing else is runnable. The caller must NOT eret back into the
-// corpse (the old "ghost resume"): it must leave_user() so this CPU's
-// active-mm/active-esper slots clear and the reality_unref release barrier
-// can terminate. With a successor available the dead cur is simply dropped
-// (run slot cleared, no ready-flip) and the successor's idx is returned.
-int esper_preempt_and_pick(int cur_idx);
-// esper_preempt_and_pick sentinel: cur is dead and nothing is runnable --
-// the caller must abandon the interrupted EL0 context via leave_user().
-constexpr int kEsperCurDead = -2;
+// kEsperCurDead: cur has been ended by another CPU meanwhile. Nothing was picked, and this CPU
+// still has it. The caller must not go back to it, but leave it (skill_out_leave).
+// kEsperCurRests: it has had what its cgroup allows (cpu.max, io.max), and nobody else is there:
+// the caller does leave_user().
+int esper_preempt_and_pick(int cur_idx, bool charge);
+constexpr int kEsperCurDead = -2, kEsperCurRests = -3;
 
-// Exit + wake wait-blocked parent + pick next, all under g_esper_lock.
-// Caller has already released pipe / image / address-space refs outside the
-// lock. Sets me=exited+code, clears g_running[cpu], wakes a wait4-blocked
-// parent (matches the legacy "wait_pipe_idx < 0" predicate so a nanosleep /
-// IPC / futex blocker is NOT wrongly woken), and picks+claims the next
-// Esper. Returns next idx, or -1 if no one runnable (caller does leave_user).
-int esper_exit_and_pick(int me_idx, int64_t code);
-// Canonical parent-notification for an already-marked-exited child (wait4 wake
-// with pid-match / SIGCHLD delivery / SIG_IGN auto-reap / reparent+ptrace+PollWait
-// guards). Caller holds g_esper_lock and set child.state=exited + exit_code/
-// term_signal. Used by fortis931's signal-kill path so it doesn't duplicate the
-// wait4-vs-nanosleep/futex/IPC parent predicate (the source of a mis-reap bug).
-void esper_notify_parent_of_exit_locked(Esper &child);
-// Thread-group exit for a fatal signal (SIGSEGV) in one CLONE_VM thread: marks
-// every Esper sharing `mm` exited + wakes their parents, then picks next once.
-// term_sig = the fatal signal (SIGSEGV/SIGBUS/SIGKILL) so wait4 reports
-// WIFSIGNALED(term_sig); pass 0 for a voluntary exit_group (WIFEXITED).
-int esper_group_exit_and_pick(int fault_idx, const void *mm, int64_t code, int term_sig);
-
-// ptrace "Mental Out": detach all tracees of a dying tracer (slot dead_tracer)
-// so none is orphaned (a ptrace-stopped tracee would never resume otherwise).
-// Untraces each + wakes any that is stopped. Caller MUST hold g_esper_lock.
-// Called from every tracer-death path (exit, fault, fatal-signal kill).
-void esper_detach_tracees_locked(int dead_tracer);
-
-// [SkillOut] Reparent a dying Esper's children to init + reap its unreaped
-// zombie children. One canonical death-path helper (voluntary exit, fault,
-// group exit, AND fortis931's fatal signal-kill). Caller holds g_esper_lock.
-void esper_reparent_children_locked(int dying_idx);
-
-// [SkillOut] True while ANY cpu still references slot `idx` (scheduler claim
-// g_running[] or hardware-execution truth g_cpu_active_esper[]). Gate for the
-// fatal-kill mm strip: a referenced victim's space must not be pulled from
-// under it -- defer to the skill_out sweep instead. Caller holds g_esper_lock.
-bool esper_slot_in_use_locked(int idx);
-
-// Same as exit_and_pick but transitions to faulted (parent is NOT woken --
-// matches existing single-core behaviour where esper_fault never woke
-// wait4; the parent reaps the fault via its next wait4 syscall).
-int esper_fault_and_pick(int me_idx);
-
-// Fault the running Esper WITHOUT picking a successor (caller's scheduler loop
-// re-picks). For the resume-time corrupt-context guard in run_one_esper.
-void esper_fault_current(int me_idx);
-
-// "Already-locked" variants: caller holds g_esper_lock via
-// anti_skill_lock_irqsave and wants to combine the pick / park / claim with
-// additional reads or writes inside the same critical section (futex
-// WAIT's value-check is the canonical user). Do NOT acquire or release
-// the lock themselves.
-int esper_pick_and_claim_locked(int after);
-int esper_park_and_pick_locked(int cur_idx);
-
-// vfork hand-off: atomically make the child runnable, park the parent (its
-// wait predicate + saved context must already be set by the caller), and pick
-// the next Esper on this CPU (claiming the child). Does NOT kick secondaries:
-// parent and child share one stack (vfork child_stack=0), so execution must
-// stay serial -- the child runs here while the parent is suspended.
-int esper_vfork_handoff(int parent_idx, int child_idx);
-
-// --- Legacy single-step primitives ---
-// These DO NOT atomically claim the Esper and are only safe during init,
-// before SMP EL0 scheduling is active. After misaka_network_set_user_mode
-// is true, every caller MUST use the *_and_pick variants instead -- otherwise
-// the pick_ready -> set_running window is open and two CPUs can race.
-void esper_set_running(int index);
-int esper_pick_ready(int after); // round-robin from after+1; -1 if none
-
-// Identity + lifecycle of the running Esper.
-uint32_t esper_current_pid();
-void esper_exit(int64_t code); // running -> exited (legacy; prefer exit_and_pick)
-void esper_fault();            // running -> faulted (legacy; prefer fault_and_pick)
-
-// fork/wait helpers (read-only scans; safe to call without lock).
-int esper_find_exited_child(int parent_index); // an exited/faulted child slot, or -1
-int esper_child_count(int parent_index);       // live children (ready/running/waiting)
+// sched_yield: cur (running; its EL0 context already saved by the caller) gives
+// the CPU to the OTHER ready task that has waited longest, whether or not that
+// task has run less than cur. Returns its idx, -1
+// when nobody else is ready (cur simply keeps running), or kEsperCurDead as
+// esper_preempt_and_pick does. A voluntary yield is not a timer tick: it
+// charges no cgroup CPU time.
+int esper_yield_and_pick(int cur_idx);
+// What somebody may say about that: how nice it is, how urgent, on which CPUs it is to be. It counts from now on; what
+// it has had until now counts at the old weight. (The CPU that it is on is told to look: it may have to go. The caller
+// does esper_goes_on(), and waits until it has gone if that matters.)
+struct TurnWish {
+    uint8_t cpus, policy, urgency;
+    int8_t nice;
+    explicit TurnWish(const Turn &t) : cpus(t.cpus), policy(t.policy), urgency(t.urgency), nice(t.nice) {}
+};
+void esper_wishes_locked(Esper &e, const TurnWish &wish);
+// `gone` has ended, and `heir` goes on from where that had come [MeasureHeart].
+void esper_inherits_locked(Esper &heir, const Esper &gone);
+// SCHED_RR's round; and how much of each period those who are urgent may have. In microseconds; ~0: all of it.
+struct TurnRules { uint64_t round, period, most; };
+TurnRules esper_turn_rules();
+// This one is to be so long from now on. False: that does not go together with the others.
+bool esper_set_turn_rule(uint64_t TurnRules::*which, uint64_t us);
+// The calls about all that, sched_setparam() to sched_rr_get_interval(), sched_setattr() and sched_getattr() (measure_heart.cpp).
+int64_t esper_turn_call(Esper *me, uint64_t nr, const uint64_t *args);
 
 void esper_report();
 

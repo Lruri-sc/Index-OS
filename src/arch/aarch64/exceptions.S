@@ -23,7 +23,10 @@ exception_vectors:
     VIRQ   irq_current_sp0
     VENTRY fiq_current_sp0,        2
     VENTRY serror_current_sp0,     3
-    VENTRY sync_current_spx,       4
+.align 7
+sync_current_spx:
+    b       el1_sync_entry
+    .space  128 - (. - sync_current_spx)
     VIRQ   irq_current_spx
     VENTRY fiq_current_spx,        6
     VENTRY serror_current_spx,     7
@@ -73,6 +76,94 @@ exception_common:
 4:
     wfe
     b       4b
+
+/*
+ * Synchronous exception taken IN the kernel (EL1h). Almost always that is the
+ * kernel's own bug and ends in exception_report. One case is not: a data abort
+ * on USER memory while a system call is being served -- a buffer the caller
+ * may not write, or one a sibling thread remapped, write-protected (fork's
+ * copy-on-write) or unmapped under the call. el1_sync_fixup resolves or skips
+ * that access; then execution continues where it was.
+ *
+ * The return is not an eret. This exception overwrote ELR_EL1/SPSR_EL1, which
+ * still held the EL0 return state the system call path erets with (it does not
+ * keep a copy). el1_sync_fixup puts that state back from its per-CPU shadow,
+ * so the two registers must not be used again here: NZCV and DAIF are restored
+ * by hand and the jump goes through x18, which no compiled kernel code uses
+ * (-ffixed-x18).
+ */
+.global el1_sync_entry
+.type el1_sync_entry, %function
+el1_sync_entry:
+    sub     sp, sp, #272
+    stp     x0, x1,   [sp, #16 * 0]
+    stp     x2, x3,   [sp, #16 * 1]
+    stp     x4, x5,   [sp, #16 * 2]
+    stp     x6, x7,   [sp, #16 * 3]
+    stp     x8, x9,   [sp, #16 * 4]
+    stp     x10, x11, [sp, #16 * 5]
+    stp     x12, x13, [sp, #16 * 6]
+    stp     x14, x15, [sp, #16 * 7]
+    stp     x16, x17, [sp, #16 * 8]
+    stp     x18, x19, [sp, #16 * 9]
+    stp     x20, x21, [sp, #16 * 10]
+    stp     x22, x23, [sp, #16 * 11]
+    stp     x24, x25, [sp, #16 * 12]
+    stp     x26, x27, [sp, #16 * 13]
+    stp     x28, x29, [sp, #16 * 14]
+    str     x30,      [sp, #16 * 15]
+    mrs     x0, elr_el1
+    mrs     x1, spsr_el1
+    stp     x0, x1,   [sp, #256]
+
+    mov     x0, sp
+    bl      el1_sync_fixup
+    cbz     w0, .Lel1_sync_fatal
+
+    ldp     x18, x0,  [sp, #256]       // x18 = where to continue, x0 = interrupted PSTATE
+    msr     nzcv, x0
+    msr     daif, x0
+    ldp     x0, x1,   [sp, #16 * 0]
+    ldp     x2, x3,   [sp, #16 * 1]
+    ldp     x4, x5,   [sp, #16 * 2]
+    ldp     x6, x7,   [sp, #16 * 3]
+    ldp     x8, x9,   [sp, #16 * 4]
+    ldp     x10, x11, [sp, #16 * 5]
+    ldp     x12, x13, [sp, #16 * 6]
+    ldp     x14, x15, [sp, #16 * 7]
+    ldp     x16, x17, [sp, #16 * 8]
+    ldr     x19,      [sp, #16 * 9 + 8]
+    ldp     x20, x21, [sp, #16 * 10]
+    ldp     x22, x23, [sp, #16 * 11]
+    ldp     x24, x25, [sp, #16 * 12]
+    ldp     x26, x27, [sp, #16 * 13]
+    ldp     x28, x29, [sp, #16 * 14]
+    ldr     x30,      [sp, #16 * 15]
+    add     sp, sp, #272
+    br      x18
+
+.Lel1_sync_fatal:
+    // Not recoverable: put everything back and report it as before (ELR_EL1,
+    // SPSR_EL1, ESR_EL1 and FAR_EL1 still describe this exception).
+    ldp     x0, x1,   [sp, #16 * 0]
+    ldp     x2, x3,   [sp, #16 * 1]
+    ldp     x4, x5,   [sp, #16 * 2]
+    ldp     x6, x7,   [sp, #16 * 3]
+    ldp     x8, x9,   [sp, #16 * 4]
+    ldp     x10, x11, [sp, #16 * 5]
+    ldp     x12, x13, [sp, #16 * 6]
+    ldp     x14, x15, [sp, #16 * 7]
+    ldp     x16, x17, [sp, #16 * 8]
+    ldp     x18, x19, [sp, #16 * 9]
+    ldp     x20, x21, [sp, #16 * 10]
+    ldp     x22, x23, [sp, #16 * 11]
+    ldp     x24, x25, [sp, #16 * 12]
+    ldp     x26, x27, [sp, #16 * 13]
+    ldp     x28, x29, [sp, #16 * 14]
+    ldr     x30,      [sp, #16 * 15]
+    add     sp, sp, #272
+    mov     x0, #4
+    b       exception_common
 
 .global install_exception_vectors
 .type install_exception_vectors, %function
@@ -138,22 +229,24 @@ irq_entry:
     // [ELRGUARD] If this IRQ is about to return to EL0 (saved SPSR M[3:0]==0)
     // with a kernel-range PC, the interrupted EL0 context is corrupt (the
     // residual SMP wild-write that lands a secondary core in resume_user_eret).
-    // Don't eret into kernel text at EL0: reset TTBR0, fault this CPU's Esper,
+    // Don't eret into kernel text at EL0: fault this CPU's Esper,
     // and unwind to the scheduler via leave_user (the Esper was resumed via
     // enter_user/resume_user_eret so the per-CPU kctx slot unwinds cleanly --
     // identical divert to resume_user_eret). EL1-interrupt returns (M!=0, a
     // legitimate kernel PC) skip the check. x2/x3 are restored below.
     and     x2, x1, #0xf
     cbnz    x2, .Lirq_eret_ok          // returning to EL1 -> kernel PC is fine
+    // The signal builder reads/writes the live PC and PSTATE. Start with
+    // the selected task's, then use its possibly changed values for eret.
+    msr     elr_el1, x0
+    msr     spsr_el1, x1
+    mov     x0, sp
+    bl      el0_return_to_user
+    mrs     x0, elr_el1
+    mrs     x1, spsr_el1
     movz    x2, #0x80, lsl #32         // 0x80_0000_0000 = 39-bit EL0 VA ceiling
     cmp     x0, x2
     blo     .Lirq_eret_ok              // EL0 PC is a user VA -> normal return
-    bl      kernel_ttbr0_phys
-    msr     ttbr0_el1, x0
-    dsb     ish
-    tlbi    vmalle1is
-    dsb     ish
-    isb
     bl      resume_user_elr_corrupt    // fault the corrupt Esper (logs [ELRGUARD-asm])
     b       leave_user                 // unwind to scheduler; re-pick a clean Esper
 .Lirq_eret_ok:
@@ -210,22 +303,23 @@ el0_sync_entry:
     mov     x1, sp
     bl      el0_sync_dispatch
 
+    // Scheduled and synchronous returns share the 256-byte frame. The
+    // dispatcher may have selected a completely different process.
+.global el0_user_return
+el0_user_return:
+    mov     x0, sp
+    bl      el0_return_to_user
+
     // [ELRGUARD] el0_sync_entry erets to EL0 via the LIVE elr_el1 (svc+4, or a
     // signal-handler entry the dispatcher MSR'd). If that is a kernel-range PC,
     // the EL0 return context is corrupt (the residual SMP wild-write) -- don't
-    // eret into kernel text: reset TTBR0, fault this CPU's Esper, and unwind via
+    // eret into kernel text: fault this CPU's Esper, and unwind via
     // leave_user (same divert as resume_user_eret). Always an EL0 return here so
     // no SPSR check is needed. x9/x10 are restored from the frame below.
     mrs     x9, elr_el1
     movz    x10, #0x80, lsl #32        // 0x80_0000_0000 = 39-bit EL0 VA ceiling
     cmp     x9, x10
     blo     .Lel0_sync_ok             // EL0 PC is a user VA -> normal return
-    bl      kernel_ttbr0_phys
-    msr     ttbr0_el1, x0
-    dsb     ish
-    tlbi    vmalle1is
-    dsb     ish
-    isb
     bl      resume_user_elr_corrupt    // fault the corrupt Esper (logs [ELRGUARD-asm])
     b       leave_user                 // unwind to scheduler; re-pick a clean Esper
 .Lel0_sync_ok:

@@ -6,8 +6,9 @@ namespace index::mmio {
 
 // Added to every device address before access. It is 0 while the MMU is off
 // (addresses are physical) and becomes the high-half base once the MMU is on,
-// so device MMIO goes through the kernel's TTBR1 mapping and keeps working even
-// when TTBR0 holds a user process's private address space. Set in teleport.cpp.
+// so device MMIO goes through the kernel's TTBR1 mapping: nothing of the kernel's is
+// in the low half, which belongs to whoever runs. Set in teleport.cpp. (Every access to a
+// device goes through the functions below; a pointer of one's own to it is a mistake.)
 extern uint64_t g_mmio_offset;
 
 inline uint32_t read32(uint64_t addr) {
@@ -36,6 +37,11 @@ inline uint16_t read16(uint64_t addr) {
 
 inline void write16(uint64_t addr, uint16_t value) {
     *reinterpret_cast<volatile uint16_t *>(addr | g_mmio_offset) = value;
+    asm volatile("dsb sy" ::: "memory");
+}
+
+inline void write64(uint64_t addr, uint64_t value) {
+    *reinterpret_cast<volatile uint64_t *>(addr | g_mmio_offset) = value;
     asm volatile("dsb sy" ::: "memory");
 }
 

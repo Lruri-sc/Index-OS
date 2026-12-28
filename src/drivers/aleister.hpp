@@ -16,7 +16,9 @@ namespace index::drivers {
 //     its own redistributor (GICR) frame. REQUIRED by Apple HVF, which has no
 //     GICv2. SPIs/IPIs aren't needed here -- the only interrupt is the per-core
 //     virtual-timer PPI (27) -- so only the SGI/PPI redistributor path is wired.
-using IrqHandler = void (*)(void *ctx);
+//
+// A device's line may be shared: everybody who listens to it is asked, and says whether it was for them.
+using IrqHandler = bool (*)(void *ctx);
 
 enum class GicVersion : uint8_t { v2, v3 };
 
@@ -39,15 +41,26 @@ void aleister_init_cpu_interface();
 
 // Route + unmask one interrupt ID at the given priority (lower value = higher).
 void aleister_enable(uint32_t intid, uint8_t priority);
+void aleister_disable(uint32_t intid); // (a shared one, 32 and up)
 
-// Bind a C handler to an interrupt ID. Called from IRQ context on each arrival.
-void aleister_register(uint32_t intid, IrqHandler handler, void *ctx);
+// `handler` is asked from now on whenever this interrupt comes, after those that were there before.
+void aleister_register(uint32_t intid, IrqHandler handler, void *ctx, const char *name = nullptr);
+// A line that has called ten thousand times in a row for none of them is held up by somebody we do not
+// know, for good: it is not listened to any more. Has that happened?
+bool aleister_gave_up(uint32_t intid);
+
+// For /proc/interrupts: how often this interrupt has come to that CPU, who listens to it (the `n`-th,
+// from 0; nullptr: there are no more), and what the controller is.
+constexpr uint32_t kMaxHandlers = 96; // (the last of the board's virtio-mmio places has 79)
+uint32_t aleister_irq_count(uint32_t cpu, uint32_t intid);
+const char *aleister_name(uint32_t intid, uint32_t n = 0);
+const char *aleister_chip();
 
 // Hook run from IRQ context *after* the interrupt is EOI'd at the GIC, passed
-// the saved register frame (so it can preempt an interrupted EL0 process). This
+// the saved register frame and the decoded interrupt number. This
 // is where rescheduling happens: doing it post-EOI keeps the GIC's active state
 // correct even when the hook switches away and never returns here.
-void aleister_set_after_eoi(void (*hook)(uint64_t *frame));
+void aleister_set_after_eoi(void (*hook)(uint64_t *frame, uint32_t intid));
 
 // Send a software-generated interrupt (SGI / IPI, INTID 0..15) to the PE with
 // the given MPIDR. GICv3 only (the multi-core EL0 reschedule IPI). No-op on

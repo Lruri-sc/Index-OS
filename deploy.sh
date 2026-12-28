@@ -9,7 +9,18 @@ set -e
 UTM="/Users/lruri/Library/Containers/com.utmapp.UTM/Data/Documents/Index.utm/Data"
 HERE="/Users/lruri/Desktop/Index/arm-Index"
 
-if pgrep -x qemu-system-aarch64 >/dev/null 2>&1 || pgrep -x QEMUHelper >/dev/null 2>&1; then
+# The VM itself runs in QEMULauncher (UTM) or qemu-system-aarch64 (local runs).
+# UTM's QEMUHelper XPC service stays alive after the VM stops, idle; it only
+# counts while it still holds files of the bundle open.
+vm_busy() {
+  pgrep -x qemu-system-aarch64 >/dev/null 2>&1 && return 0
+  pgrep -x QEMULauncher >/dev/null 2>&1 && return 0
+  for p in $(pgrep -x QEMUHelper 2>/dev/null); do
+    lsof -p "$p" 2>/dev/null | grep -q "Index.utm" && return 0
+  done
+  return 1
+}
+if vm_busy; then
   echo "deploy: Index VM is running -- stop it in UTM, then re-run."
   exit 2
 fi

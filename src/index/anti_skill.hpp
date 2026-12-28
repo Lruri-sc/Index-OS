@@ -13,7 +13,7 @@ namespace index {
 // must NOT sleep, because it guards the scheduler and the allocators themselves
 // (the very machinery a sleeping lock would need). A core that loses the race
 // spins -- parking on WFE so it does not hammer the interconnect -- until the
-// holder releases with a store-release and an SEV.
+// holder releases with a store-release, which is the event it waits for.
 //
 // On a single core the lock is always uncontended; the irqsave variant still
 // masks IRQs so the critical section stays atomic against this core's own
@@ -30,6 +30,12 @@ void anti_skill_init(AntiSkill &m);
 // are already masked (e.g. inside the scheduler's switch path).
 void anti_skill_lock(AntiSkill &m);
 void anti_skill_unlock(AntiSkill &m);
+// One attempt: true if the lock was free and is now held by the caller. For
+// the rare path that must not wait behind a lock order it cannot honour.
+bool anti_skill_trylock(AntiSkill &m);
+// Does this CPU have it? May be asked at any time: whatever else is read there meanwhile, it is
+// not this CPU's own number.
+bool anti_skill_mine(const AntiSkill &m);
 
 // Acquire after masking IRQs on this core (returns the prior DAIF to restore);
 // release then restore that DAIF. This is the form the scheduler, allocators,

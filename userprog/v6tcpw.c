@@ -13,6 +13,9 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <errno.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <sys/wait.h>
 
 #define SPORT 18100
@@ -51,7 +54,26 @@ static int writen(int fd, const unsigned char *buf, int n) {
     return 0;
 }
 
+/* An address for lo, as `ip addr add IP/BITS dev lo` gives it one. (Nobody can bind to what is not his.) */
+static int lo_has(int family,const char *ip,int bits) {
+    struct { struct nlmsghdr n; struct ifaddrmsg a; struct rtattr r; unsigned char ip[16]; } q;
+    struct { struct nlmsghdr n; struct nlmsgerr e; char more[200]; } a;
+    memset(&q,0,sizeof q);
+    q.n=(struct nlmsghdr){.nlmsg_type=RTM_NEWADDR,.nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK|NLM_F_CREATE|NLM_F_EXCL,.nlmsg_seq=1};
+    q.a=(struct ifaddrmsg){.ifa_family=family,.ifa_prefixlen=bits,.ifa_flags=IFA_F_NODAD,.ifa_index=1};
+    q.r.rta_type=IFA_LOCAL;
+    q.r.rta_len=RTA_LENGTH(family==AF_INET?4:16);
+    q.n.nlmsg_len=NLMSG_LENGTH(sizeof q.a)+q.r.rta_len;
+    inet_pton(family,ip,q.ip);
+    int s=socket(AF_NETLINK,SOCK_RAW,NETLINK_ROUTE);
+    int ok=s>=0 && send(s,&q,q.n.nlmsg_len,0)==(ssize_t)q.n.nlmsg_len && recv(s,&a,sizeof a,0)>=(ssize_t)NLMSG_LENGTH(4)
+        && a.n.nlmsg_type==NLMSG_ERROR && (!a.e.error || a.e.error==-EEXIST);
+    close(s);
+    return ok;
+}
+
 int main(void) {
+    if (!lo_has(AF_INET6, SADDR, 128) || !lo_has(AF_INET6, CADDR, 128)) { printf("V6TCPW FAIL addresses for lo\n"); return 1; }
     for (int i = 0; i < N; ++i) c2s[i] = (unsigned char)((i * 37 + 11) & 0xff);
     for (int i = 0; i < N; ++i) s2c[i] = (unsigned char)((i * 53 + 7) & 0xff);
 

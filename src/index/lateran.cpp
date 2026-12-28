@@ -2,11 +2,17 @@
 #include "index/imaginary_number_district.hpp"
 
 #include "arch/aarch64/cpu.hpp" // arch::this_cpu_id for the re-entrant FsGuard
+#include "index/artificial_heaven.hpp" // kMaxCpus
 #include "drivers/stiyl_magnus.hpp"
 #include "drivers/underline.hpp"
+#include "index/dark_matter.hpp"
+#include "index/event_queue.hpp" // linux_timerfd_now_ns
 #include "index/anti_skill.hpp" // serialise the shared ext2/lateran block scratch
 #include "index/ext2.hpp"
+#include "index/personal_reality_v2.hpp" // pr2_held
+#include "index/pilgrimage.hpp"
 #include "index/procfs.hpp"
+#include "index/shahon.hpp"    // what of a file is mapped
 #include "index/testament.hpp" // tmpfs (in-memory) mounts: /tmp, /dev/shm
 
 namespace {
@@ -311,6 +317,109 @@ bool resolve_parent(const char *path, DirLoc *parent, char *leaf, uint32_t leafc
     }
 }
 
+// The entry of `name`, which lies in g_sector then. nullptr: there is none.
+const uint8_t *fat_entry(const char *name) {
+    DirLoc parent;
+    char leaf[16];
+    uint32_t sector = 0, off = 0;
+    if (!g_fs.mounted || !resolve_parent(name, &parent, leaf, sizeof(leaf)) || !dir_find(parent, leaf, &sector, &off) ||
+        !read_sector(sector)) return nullptr;
+    return &g_sector[off];
+}
+
+int64_t fat_pread(const char *name, uint64_t off, char *buf, uint32_t len) {
+    const uint8_t *const entry = fat_entry(name);
+    if (entry == nullptr || (entry[11] & 0x10) != 0) return -1; // (a directory)
+    uint16_t cluster = rd16(&entry[26]);
+    const uint32_t size = rd32(&entry[28]), unit = g_fs.sectors_per_cluster * kSector;
+    if (off >= size) return 0;
+    if (len > size - off) len = static_cast<uint32_t>(size - off);
+    uint32_t done = 0;
+    uint64_t begin = 0; // of this cluster in the file
+    for (uint32_t guard = 0; done < len && cluster >= 2 && cluster < 0xFFF8 && guard < 100000; ++guard) {
+        while (done < len && off + done < begin + unit) {
+            const uint32_t in = static_cast<uint32_t>(off + done - begin), at = in % kSector;
+            if (!read_sector(cluster_first_sector(cluster) + in / kSector)) return done != 0 ? static_cast<int64_t>(done) : -1;
+            const uint32_t n = len - done < kSector - at ? len - done : kSector - at;
+            __builtin_memcpy(buf + done, &g_sector[at], n);
+            done += n;
+        }
+        begin += unit;
+        if (done < len) cluster = fat_next(cluster);
+    }
+    return done;
+}
+
+int64_t fat_write_file(const char *name, const char *buf, uint32_t len) {
+    DirLoc parent;
+    char leaf[16];
+    if (!g_fs.mounted || !resolve_parent(name, &parent, leaf, sizeof(leaf))) {
+        return -1; // a path component is missing / not a directory
+    }
+    // Find the existing entry (free its old chain) or claim a fresh slot.
+    uint32_t dsec = 0, doff = 0;
+    if (dir_find(parent, leaf, &dsec, &doff)) {
+        if (!read_sector(dsec)) return -1;
+        free_chain(rd16(&g_sector[doff + 26]));
+    } else if (!dir_free_slot(parent, &dsec, &doff)) {
+        return -1; // directory full
+    }
+
+    // Allocate a cluster chain and write the data into it.
+    uint16_t first = 0, prev = 0;
+    uint32_t written = 0;
+    while (written < len) {
+        const uint16_t c = alloc_cluster();
+        if (c == 0) {
+            if (first != 0) free_chain(first); // disk full: roll back
+            return -28;
+        }
+        if (first == 0) {
+            first = c;
+        } else {
+            fat_set(prev, c); // link previous cluster to this one
+        }
+        prev = c;
+        for (uint8_t s = 0; s < g_fs.sectors_per_cluster && written < len; ++s) {
+            uint32_t n = len - written;
+            if (n > kSector) n = kSector;
+            for (uint32_t i = 0; i < kSector; ++i) {
+                g_sector[i] = i < n ? static_cast<uint8_t>(buf[written + i]) : 0;
+            }
+            if (!write_sector(cluster_first_sector(c) + s)) return -1;
+            written += n;
+        }
+    }
+
+    // Write the directory entry (8.3 leaf name, archive attr, first cluster, size).
+    if (!read_sector(dsec)) return -1;
+    uint8_t *ent = &g_sector[doff];
+    to_83(leaf, ent);
+    ent[11] = 0x20; // ATTR_ARCHIVE
+    for (uint32_t i = 12; i < 26; ++i) ent[i] = 0; // clear reserved + time/date
+    wr16(&ent[26], first);
+    wr32(&ent[28], len);
+    if (!write_sector(dsec)) return -1;
+    return static_cast<int64_t>(len);
+}
+
+// (Each file there is written anew as a whole.)
+int64_t fat_pwrite(const char *name, uint64_t off, const char *buf, uint32_t len) {
+    const uint8_t *const entry = fat_entry(name);
+    if (entry != nullptr && (entry[11] & 0x10) != 0) return -1;
+    const uint32_t size = entry != nullptr ? rd32(&entry[28]) : 0;
+    if (off > kDarkMatterMost || off + len > kDarkMatterMost || size > kDarkMatterMost) return -27; // -EFBIG
+    const uint32_t end = off + len > size ? static_cast<uint32_t>(off + len) : size;
+    auto *const all = static_cast<char *>(dark_matter_alloc(end != 0 ? end : 1));
+    if (all == nullptr) return -12;
+    __builtin_memset(all, 0, end);
+    int64_t n = fat_pread(name, 0, all, size) == size || size == 0 ? 0 : -1;
+    __builtin_memcpy(all + off, buf, len);
+    if (n == 0) n = fat_write_file(name, all, end);
+    dark_matter_free(all);
+    return n < 0 ? n : static_cast<int64_t>(len);
+}
+
 } // namespace
 
 namespace {
@@ -334,30 +443,143 @@ namespace {
 // path. underline_read polls memory (DMA-updated used ring), so it completes
 // fine with IRQs enabled.
 AntiSkill g_lateran_lock;
-volatile int32_t g_lateran_owner = -1; // CPU currently inside Lateran, -1 = none
+int32_t g_lateran_owner = -1; // CPU currently inside Lateran, -1 = none (read by others without the lock)
 
-struct FsGuard {
-    bool owns;
-    FsGuard() {
-        const int32_t cpu = static_cast<int32_t>(arch::this_cpu_id());
-        if (g_lateran_owner == cpu) { // already inside on this CPU -> re-entrant
-            owns = false;
-            return;
+using FsGuard = LateranSection;
+
+} // namespace
+
+bool lateran_held() { return __atomic_load_n(&g_lateran_owner, __ATOMIC_RELAXED) == static_cast<int32_t>(arch::this_cpu_id()); }
+bool lateran_enter() {
+    if (lateran_held()) return false;
+    if (pr2_held()) { // the wrong way round (shahon.hpp): sooner or later two CPUs wait for each other
+        imaginary_number_district::write("[SHAHON] the file system with the VM lock held, from ");
+        imaginary_number_district::hex(reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+        imaginary_number_district::writeln("");
+    }
+    anti_skill_lock(g_lateran_lock);
+    __atomic_store_n(&g_lateran_owner, static_cast<int32_t>(arch::this_cpu_id()), __ATOMIC_RELAXED);
+    return true;
+}
+void lateran_leave(bool entered) {
+    if (!entered) return;
+    __atomic_store_n(&g_lateran_owner, -1, __ATOMIC_RELAXED);
+    anti_skill_unlock(g_lateran_lock);
+}
+
+// ---- a file, and the copy of it that is mapped ----------------------------------
+int64_t lateran_raw_pread(const LateranHandle &h, uint64_t off, char *buf, uint32_t len, bool touched) {
+    if (h.fs == kLateranHandleTmpfs) return tmpfs_pread_h(h.id, off, buf, len);
+    if (h.fs == kLateranHandleExt2) return ext2_pread_ino(h.id, off, buf, len, touched);
+    return -1;
+}
+int64_t lateran_raw_pwrite(const LateranHandle &h, uint64_t off, const char *buf, uint32_t len) {
+    if (h.fs == kLateranHandleTmpfs) return tmpfs_pwrite_h(h.id, off, buf, len);
+    if (h.fs == kLateranHandleExt2) return ext2_pwrite_ino(h.id, off, buf, len);
+    return -1;
+}
+bool lateran_raw_size(const LateranHandle &h, uint64_t *size) {
+    if (h.fs == kLateranHandleTmpfs) return tmpfs_size_h(h.id, size);
+    if (h.fs == kLateranHandleExt2) return ext2_size_ino(h.id, size);
+    return false;
+}
+bool lateran_raw_last(const LateranHandle &h) { return h.fs == kLateranHandleExt2 && ext2_last_user(h.id); }
+
+LateranTime lateran_now() {
+    const uint64_t now = linux_timerfd_now_ns(true);
+    return {static_cast<int64_t>(now / 1000000000u), static_cast<uint32_t>(now % 1000000000u)};
+}
+
+namespace {
+
+// What is at `path`, if it is of that type, without a reference: for as long as the lock is
+// held.
+bool handle_at(const char *path, LateranHandle *out, uint32_t type = kTypeFile) {
+    LateranEntry st;
+    *out = LateranHandle{};
+    if (path == nullptr || strip_host_prefix(path) != nullptr || procfs_owns_path(path)) return false;
+    if (!(tmpfs_owns_path(path) ? tmpfs_stat(path, &st) : g_backend == Backend::ext2 && ext2_stat(path, &st))) return false;
+    if ((st.mode & kTypeMask) == type) *out = st.handle;
+    return out->fs != 0;
+}
+
+// What is in the file: a page that has been stored to through a mapping, and has not
+// been written back, comes from there.
+int64_t read_handle(const LateranHandle &h, uint64_t off, char *buf, uint32_t len) {
+    const Shahon *copy = shahon_find(h);
+    uint32_t n = len;
+    if (copy == nullptr || len == 0 || (shahon_newer(copy, off, n) == nullptr && n == len))
+        return lateran_raw_pread(h, off, buf, len);
+    uint64_t size = 0;
+    if (!lateran_raw_size(h, &size)) return -1;
+    if (off >= size) return 0;
+    if (len > size - off) len = static_cast<uint32_t>(size - off);
+    uint32_t done = 0;
+    while (done < len) {
+        n = len - done;
+        if (const uint8_t *newer = shahon_newer(copy, off + done, n)) {
+            __builtin_memcpy(buf + done, newer, n);
+        } else {
+            const int64_t got = lateran_raw_pread(h, off + done, buf + done, n);
+            if (got <= 0) return done != 0 ? done : got;
+            n = static_cast<uint32_t>(got);
         }
-        anti_skill_lock(g_lateran_lock);
-        g_lateran_owner = cpu;
-        owns = true;
+        done += n;
     }
-    ~FsGuard() {
-        if (!owns) return;
-        g_lateran_owner = -1;
-        anti_skill_unlock(g_lateran_lock);
+    return done;
+}
+
+// A time for the disk, which has 32 bits for the seconds. -1: it is not to be changed.
+int64_t disk_time(const LateranTime &t) {
+    return t.omitted() ? -1 : t.seconds < 0 ? 0 : t.seconds > 0xffffffffll ? 0xffffffffll : t.seconds;
+}
+
+// A file that is about to be changed, and what its copy has to hear about it.
+struct Change {
+    Shahon *copy;
+    uint64_t size = 0; // before
+    explicit Change(const LateranHandle &h) : copy(shahon_find(h)) {
+        if (copy != nullptr) lateran_raw_size(h, &size);
     }
-    FsGuard(const FsGuard &) = delete;
-    FsGuard &operator=(const FsGuard &) = delete;
+    // Each takes the result of the change, and returns it.
+    int64_t wrote(uint64_t off, int64_t n) const {
+        if (copy != nullptr && n > 0) shahon_written(copy, size, off, static_cast<uint64_t>(n));
+        return n;
+    }
+    int64_t resized(uint64_t to, int64_t result) const {
+        if (copy != nullptr && result == 0) shahon_resized(copy, size, to);
+        return result;
+    }
+    int64_t replaced(int64_t n) const {
+        if (n >= 0) resized(static_cast<uint64_t>(n), 0);
+        return wrote(0, n);
+    }
 };
 
 } // namespace
+
+const char *lateran_anchored(const char *path, LateranHandle *at) {
+    if (path == nullptr || path[0] != '/' || path[1] != '/' || (path[2] != '1' && path[2] != '2') || path[3] != ':') return nullptr;
+    at->fs = static_cast<uint8_t>(path[2] - '0');
+    at->id = 0;
+    const char *p = path + 4;
+    while (*p >= '0' && *p <= '9') at->id = at->id * 10 + static_cast<uint32_t>(*p++ - '0');
+    return p;
+}
+
+uint32_t lateran_anchor(char *to, const LateranHandle &at) {
+    uint32_t n = 0;
+    to[n++] = '/';
+    to[n++] = '/';
+    to[n++] = static_cast<char>('0' + at.fs);
+    to[n++] = ':';
+    char digits[10];
+    uint32_t k = 0, id = at.id;
+    do digits[k++] = static_cast<char>('0' + id % 10); while ((id /= 10) != 0);
+    while (k != 0) to[n++] = digits[--k];
+    to[n] = 0;
+    return n;
+}
 
 bool lateran_mount() {
     g_backend = Backend::none;
@@ -416,7 +638,8 @@ const char *lateran_format() {
 uint32_t lateran_list(LateranEntry *out, uint32_t max) {
     FsGuard _g;
     if (g_backend == Backend::ext2) {
-        return ext2_list_dir("/", out, max);
+        uint64_t at = 0;
+        return ext2_names("/", &at, out, max);
     }
     if (!g_fs.mounted) {
         return 0;
@@ -457,230 +680,321 @@ uint32_t lateran_list(LateranEntry *out, uint32_t max) {
     return count;
 }
 
-int64_t lateran_read_file(const char *name, char *buf, uint32_t cap) {
+// Is this one of procfs's files? (tmpfs comes first: something may be mounted
+// there.) What is in them is put together without the file system's lock, from
+// what other locks guard -- the scheduler's among them, whose holders may be waiting
+// for the file system.
+bool procfs_path(const char *path) {
+    if (!procfs_owns_path(path)) return false;
     FsGuard _g;
-    if (tmpfs_owns_path(name)) return tmpfs_read_file(name, buf, cap);
-    if (const char *sub = strip_host_prefix(name)) {
-        return drivers::stiyl_read_file(sub, buf, cap);
-    }
-    if (procfs_owns_path(name)) {
-        return procfs_read_file(name, buf, cap);
-    }
-    if (g_backend == Backend::ext2) {
-        return ext2_read_file(name, buf, cap);
-    }
-    if (!g_fs.mounted) {
-        return -1;
-    }
-
-    // Resolve the path to (parent directory, leaf) and locate the file's entry.
-    DirLoc parent;
-    char leaf[16];
-    if (!resolve_parent(name, &parent, leaf, sizeof(leaf))) {
-        return -1;
-    }
-    uint32_t dsec = 0, doff = 0;
-    if (!dir_find(parent, leaf, &dsec, &doff)) {
-        return -1;
-    }
-    if (!read_sector(dsec)) return -1;
-    const uint8_t *fe = &g_sector[doff];
-    if (fe[11] & 0x10) return -1; // it's a directory, not a file
-    uint16_t cluster = rd16(&fe[26]);
-    uint32_t size = rd32(&fe[28]);
-    const bool found = true;
-    if (!found) {
-        return -1;
-    }
-
-    uint32_t remaining = size < cap ? size : cap;
-    uint32_t written = 0;
-    uint32_t guard = 0;
-    while (cluster >= 2 && cluster < 0xFFF8 && remaining > 0 && guard < 100000) {
-        ++guard;
-        for (uint32_t s = 0; s < g_fs.sectors_per_cluster && remaining > 0; ++s) {
-            const uint32_t sector =
-                g_fs.data_start + (static_cast<uint32_t>(cluster) - 2) * g_fs.sectors_per_cluster + s;
-            if (!read_sector(sector)) {
-                return static_cast<int64_t>(written);
-            }
-            uint32_t n = remaining < kSector ? remaining : kSector;
-            for (uint32_t i = 0; i < n; ++i) {
-                buf[written + i] = static_cast<char>(g_sector[i]);
-            }
-            written += n;
-            remaining -= n;
-        }
-        cluster = fat_next(cluster);
-    }
-    return static_cast<int64_t>(written);
+    return !tmpfs_owns_path(path) && strip_host_prefix(path) == nullptr;
 }
 
-// Demand-paging read primitive (file-backed mmap fault path). Routes like
-// lateran_read_file but seeks to `offset`. ext2 + tmpfs support it; host-9p /
-// FAT return -1 (those mmaps still slurp the whole file via lateran_read_file).
-int64_t lateran_pread(const char *name, uint64_t offset, char *buf, uint32_t len) {
+int64_t lateran_pread(const char *name, uint64_t off, char *buf, uint32_t len) {
+    if (procfs_path(name)) return procfs_read(name, off, buf, len);
     FsGuard _g;
-    if (tmpfs_owns_path(name)) return tmpfs_pread(name, offset, buf, len);
-    if (procfs_owns_path(name)) return -1; // synthesized, not mmap-backed
-    if (g_backend == Backend::ext2) return ext2_pread(name, offset, buf, len);
-    return -1;
-}
-
-// Read a demand-paged mmap by its cached ext2 inode (set at mmap time), bypassing
-// path resolution -- immune to concurrent directory churn. Only valid for plain
-// ext2-backed mmaps (file_ino==0 means "use the path", e.g. tmpfs/9p).
-int64_t lateran_pread_ino(uint32_t ino, uint64_t offset, char *buf, uint32_t len) {
-    FsGuard _g;
-    if (g_backend == Backend::ext2) return ext2_pread_ino(ino, offset, buf, len);
-    return -1;
-}
-
-// Resolve an mmap path to a STABLE ext2 inode for the per-VMA cache. Returns 0
-// for tmpfs / 9p / proc / non-ext2 paths (their fault path keeps using the path).
-uint32_t lateran_resolve_disk_ino(const char *path) {
-    FsGuard _g;
-    if (tmpfs_owns_path(path)) return 0;
-    if (strip_host_prefix(path) != nullptr) return 0;
-    if (procfs_owns_path(path)) return 0;
-    if (g_backend == Backend::ext2) return ext2_resolve_ino(path);
-    return 0;
+    LateranHandle file;
+    if (handle_at(name, &file)) return read_handle(file, off, buf, len);
+    if (tmpfs_owns_path(name)) return -1; // a directory, or nothing
+    if (const char *sub = strip_host_prefix(name)) return drivers::stiyl_pread(sub, off, buf, len);
+    return g_backend == Backend::fat ? fat_pread(name, off, buf, len) : -1;
 }
 
 int64_t lateran_pwrite(const char *name, uint64_t off, const char *buf, uint32_t len) {
     FsGuard _g;
-    // Incremental (offset-based) write so the caller never falls back to the
-    // whole-file read-modify-write, which is capped at kElfReadCap (4 MiB) and
-    // would clamp larger writes. tmpfs routes to its own offset pwrite (Testament
-    // grows the node on demand) -- needed because apt's pkgcache.bin /
-    // srcpkgcache.bin (~5-6 MiB for a real suite) live on the tmpfs idxapt mounts
-    // over /var/cache/apt; without this apt died "write, still have N to write but
-    // couldn't" / "IO Error saving source cache". 9p and FAT have no incremental
-    // path -> -2 (whole-file fallback; those writes are small / in-memory).
-    if (tmpfs_owns_path(name)) {
-        return tmpfs_append_file(name, buf, len, off);
+    LateranHandle file;
+    handle_at(name, &file); // none: it is made now, and nobody has it mapped
+    const Change change(file);
+    if (tmpfs_owns_path(name)) return tmpfs_pwrite(name, off, buf, len);
+    if (const char *sub = strip_host_prefix(name)) return drivers::stiyl_pwrite(sub, off, buf, len);
+    if (g_backend == Backend::ext2) return change.wrote(off, ext2_pwrite(name, off, buf, len));
+    return g_backend == Backend::fat ? fat_pwrite(name, off, buf, len) : -1;
+}
+
+// O_APPEND. Finding the end of the file and writing there happen under ONE
+// hold of the filesystem lock, so two appenders -- two descriptions, two
+// processes -- can never pick the same offset. (The lock is re-entrant on a
+// CPU; the calls below take it again.)
+int64_t lateran_pwrite_append(const char *name, const char *buf, uint32_t len, uint64_t *landed) {
+    if (procfs_path(name)) return -1; // (nothing appends to those)
+    FsGuard _g;
+    LateranEntry st;
+    if (!lateran_stat(name, &st)) return -1;
+    if (landed != nullptr) *landed = st.size;
+    return lateran_pwrite(name, st.size, buf, len);
+}
+
+// ---- creation attributes (see lateran.hpp) ------------------------------------
+namespace {
+LateranCreate g_create[kMaxCpus];
+LateranCreate &create_slot() {
+    const uint32_t cpu = arch::this_cpu_id();
+    return g_create[cpu < kMaxCpus ? cpu : 0];
+}
+} // namespace
+void lateran_set_create(uint32_t uid, uint32_t gid, uint32_t mode) {
+    LateranCreate &c = create_slot();
+    c.uid = uid;
+    c.gid = gid;
+    c.mode = mode;
+}
+void lateran_reset_create() { create_slot() = LateranCreate{}; }
+const LateranCreate &lateran_create() { return create_slot(); }
+uint32_t lateran_create_mode(uint32_t fallback) {
+    const uint32_t m = create_slot().mode;
+    return m == kLateranDefaultMode ? fallback : (m & 07777u);
+}
+
+// ---- handles (see lateran.hpp) ----------------------------------------------
+bool lateran_handle_open(const char *path, LateranHandle *out, uint32_t type) {
+    FsGuard _g;
+    if (handle_at(path, out, type) && lateran_handle_dup(*out)) return true;
+    *out = LateranHandle{};
+    return false;
+}
+
+bool lateran_lookup(const LateranHandle &dir, const char *name, LateranEntry *out) {
+    FsGuard _g;
+    return dir.fs == kLateranHandleTmpfs ? tmpfs_lookup(dir.id, name, out)
+         : dir.fs == kLateranHandleExt2 && ext2_lookup(dir.id, name, out);
+}
+
+bool lateran_above(const LateranHandle &dir, LateranHandle *up) {
+    FsGuard _g;
+    const LateranHandle from = dir;
+    *up = {from.fs, 0};
+    if (from.fs == kLateranHandleTmpfs) return tmpfs_above(from.id, &up->id);
+    if (from.fs == kLateranHandleExt2) up->id = ext2_above(from.id);
+    return up->id != 0;
+}
+
+bool lateran_called(const LateranHandle &dir, const LateranHandle &what, char *name) {
+    FsGuard _g;
+    if (dir.fs != what.fs) return false;
+    return dir.fs == kLateranHandleTmpfs ? tmpfs_called(dir.id, what.id, name)
+         : dir.fs == kLateranHandleExt2 && ext2_called(dir.id, what.id, name);
+}
+
+bool lateran_moved_to(const LateranHandle &what, LateranHandle *dir) {
+    FsGuard _g;
+    *dir = {what.fs, what.fs == kLateranHandleTmpfs ? tmpfs_moved_to(what.id) : what.fs == kLateranHandleExt2 ? ext2_moved_to(what.id) : 0};
+    return dir->id != 0;
+}
+int32_t lateran_handle_readlink(const LateranHandle &h, char *out, uint32_t cap) {
+    FsGuard _g;
+    return h.fs == kLateranHandleTmpfs ? tmpfs_readlink_h(h.id, out, cap)
+         : h.fs == kLateranHandleExt2 ? ext2_readlink_ino(h.id, out, cap) : -1;
+}
+
+bool lateran_handle_dup(const LateranHandle &h) {
+    if (h.fs == 0) return false;
+    FsGuard _g;
+    if (h.fs == kLateranHandleTmpfs) return tmpfs_pin(h.id);
+    if (h.fs == kLateranHandleExt2) return ext2_pin(h.id);
+    return false;
+}
+
+bool lateran_pins_ready() {
+    FsGuard _g;
+    return g_backend != Backend::ext2 || ext2_pins_ready();
+}
+
+void lateran_handle_close(const LateranHandle &h) {
+    if (h.fs == 0) return;
+    FsGuard _g;
+    if (h.fs == kLateranHandleTmpfs) tmpfs_unpin(h.id);
+    else if (h.fs == kLateranHandleExt2) ext2_unpin(h.id);
+}
+
+void lateran_handle_writer(const LateranHandle &h, bool writes, bool on) {
+    if (h.fs == 0 || !writes) return;
+    FsGuard _g;
+    uint32_t *count = h.fs == kLateranHandleTmpfs ? tmpfs_writers(h.id) : ext2_writers(h.id);
+    if (count != nullptr) *count += on ? 1 : ~0u;
+}
+
+bool lateran_handle_writers(const LateranHandle &h) {
+    if (h.fs == 0) return false;
+    FsGuard _g;
+    const uint32_t *count = h.fs == kLateranHandleTmpfs ? tmpfs_writers(h.id) : ext2_writers(h.id);
+    return count != nullptr && *count != 0;
+}
+
+int64_t lateran_handle_pread(const LateranHandle &h, uint64_t off, char *buf, uint32_t len) {
+    FsGuard _g;
+    return read_handle(h, off, buf, len);
+}
+
+int64_t lateran_handle_pwrite(const LateranHandle &h, uint64_t off, const char *buf, uint32_t len) {
+    FsGuard _g;
+    const Change change(h);
+    return change.wrote(off, lateran_raw_pwrite(h, off, buf, len));
+}
+
+int64_t lateran_handle_append(const LateranHandle &h, const char *buf, uint32_t len, uint64_t *landed) {
+    FsGuard _g;
+    uint64_t end = 0;
+    if (!lateran_raw_size(h, &end)) return -1;
+    if (landed != nullptr) *landed = end;
+    return lateran_handle_pwrite(h, end, buf, len);
+}
+
+bool lateran_handle_size(const LateranHandle &h, uint64_t *size) {
+    FsGuard _g;
+    return lateran_raw_size(h, size);
+}
+
+bool lateran_handle_stat(const LateranHandle &h, LateranEntry *out) {
+    FsGuard _g;
+    if (h.fs == kLateranHandleTmpfs) return tmpfs_stat_h(h.id, out);
+    if (h.fs == kLateranHandleExt2) return ext2_stat_ino(h.id, out);
+    return false;
+}
+
+int64_t lateran_handle_truncate(const LateranHandle &h, uint64_t new_size) {
+    FsGuard _g;
+    const Change change(h);
+    if (h.fs == kLateranHandleTmpfs) return tmpfs_truncate_h(h.id, new_size);
+    if (h.fs == kLateranHandleExt2) {
+        if (new_size > ext2_max_file_size()) return -27;
+        return change.resized(new_size, ext2_truncate_ino(h.id, new_size) ? 0 : -5);
     }
-    if (g_backend == Backend::ext2 && strip_host_prefix(name) == nullptr) {
-        return ext2_pwrite(name, off, buf, len);
-    }
-    return -2;
+    return -5;
+}
+
+int64_t lateran_handle_reserve(const LateranHandle &h, uint64_t off, uint64_t len, bool keep) {
+    FsGuard _g;
+    return h.fs == kLateranHandleTmpfs ? tmpfs_reserve_h(h.id, off, len, keep) : -95;
+}
+int64_t lateran_handle_hole(const LateranHandle &h, uint64_t off, uint64_t len) {
+    FsGuard _g;
+    return h.fs == kLateranHandleTmpfs ? tmpfs_hole_h(h.id, off, len) : -95;
+}
+void lateran_handle_ahead(const LateranHandle &h, uint64_t off, uint64_t len) {
+    FsGuard _g;
+    if (h.fs == kLateranHandleExt2) ext2_ahead_ino(h.id, off, len);
+}
+bool lateran_handle_here(const LateranHandle &h, uint64_t off, uint32_t len) {
+    FsGuard _g;
+    return h.fs != kLateranHandleExt2 || ext2_here_ino(h.id, off, len);
+}
+int64_t lateran_handle_seals(const LateranHandle &h) {
+    FsGuard _g;
+    return h.fs == kLateranHandleTmpfs ? tmpfs_seals_h(h.id) : -22;
+}
+int64_t lateran_handle_seal(const LateranHandle &h, uint32_t seals) {
+    FsGuard _g;
+    return h.fs == kLateranHandleTmpfs ? tmpfs_seal_h(h.id, seals) : -22;
+}
+int64_t lateran_handle_sealed(const LateranHandle &h, uint32_t seals) {
+    FsGuard _g;
+    return h.fs == kLateranHandleTmpfs ? tmpfs_sealed_h(h.id, seals) : -22;
+}
+int64_t lateran_handle_seek(const LateranHandle &h, uint64_t off, bool data) {
+    FsGuard _g;
+    uint64_t size = 0;
+    if (!lateran_raw_size(h, &size) || off >= size) return -6;
+    if (h.fs != kLateranHandleTmpfs) return static_cast<int64_t>(data ? off : size); // (no holes are told of)
+    const int64_t at = tmpfs_seek_h(h.id, off, data);
+    return at < 0 ? -6 : at;
+}
+
+Outcome lateran_handle_chmod(const LateranHandle &h, uint32_t mode) {
+    FsGuard _g;
+    if (h.fs == kLateranHandleTmpfs) return tmpfs_chmod_h(h.id, mode);
+    if (h.fs == kLateranHandleExt2) return ext2_chmod_ino(h.id, mode);
+    return {-30}; // -EROFS
+}
+
+Outcome lateran_handle_chown(const LateranHandle &h, uint32_t uid, uint32_t gid) {
+    FsGuard _g;
+    if (h.fs == kLateranHandleTmpfs) return tmpfs_chown_h(h.id, uid, gid);
+    if (h.fs == kLateranHandleExt2) return ext2_chown_ino(h.id, uid, gid);
+    return {-30}; // -EROFS
+}
+
+Outcome lateran_handle_utime(const LateranHandle &h, const LateranTime &atime, const LateranTime &mtime) {
+    FsGuard _g;
+    if (h.fs == kLateranHandleTmpfs) return tmpfs_utime_h(h.id, atime, mtime);
+    if (h.fs == kLateranHandleExt2) return ext2_utime_ino(h.id, disk_time(atime), disk_time(mtime));
+    return {-30}; // -EROFS
+}
+
+bool lateran_disk_stats(Ext2FsStats *out) {
+    FsGuard _g;
+    return ext2_fs_stats(out);
+}
+
+bool lateran_changed(const LateranHandle &h, PenTicket *in) {
+    if (h.fs != kLateranHandleExt2) return false;
+    FsGuard _g;
+    *in = ext2_changed(h.id);
+    return true;
+}
+PenTicket lateran_last_change() {
+    FsGuard _g;
+    return pen_now();
+}
+
+void lateran_mark_clean() {
+    FsGuard _g;
+    ext2_mark_clean();
 }
 
 int64_t lateran_write_file(const char *name, const char *buf, uint32_t len) {
     FsGuard _g;
-    if (tmpfs_owns_path(name)) return tmpfs_write_file(name, buf, len);
+    LateranHandle file;
+    handle_at(name, &file); // none: it is made now, and nobody has it mapped
+    const Change change(file);
+    if (tmpfs_owns_path(name)) return change.replaced(tmpfs_write_file(name, buf, len));
     if (const char *sub = strip_host_prefix(name)) {
         return drivers::stiyl_write_file(sub, buf, len);
     }
     if (g_backend == Backend::ext2) {
-        return ext2_write_file(name, buf, len);
+        return change.replaced(ext2_write_file(name, buf, len));
     }
-    if (!g_fs.mounted) {
-        return -1;
-    }
-    DirLoc parent;
-    char leaf[16];
-    if (!resolve_parent(name, &parent, leaf, sizeof(leaf))) {
-        return -1; // a path component is missing / not a directory
-    }
-    // Find the existing entry (free its old chain) or claim a fresh slot.
-    uint32_t dsec = 0, doff = 0;
-    if (dir_find(parent, leaf, &dsec, &doff)) {
-        if (!read_sector(dsec)) return -1;
-        free_chain(rd16(&g_sector[doff + 26]));
-    } else if (!dir_free_slot(parent, &dsec, &doff)) {
-        return -1; // directory full
-    }
-
-    // Allocate a cluster chain and write the data into it.
-    uint16_t first = 0, prev = 0;
-    uint32_t written = 0;
-    while (written < len) {
-        const uint16_t c = alloc_cluster();
-        if (c == 0) {
-            if (first != 0) free_chain(first); // disk full: roll back
-            return -1;
-        }
-        if (first == 0) {
-            first = c;
-        } else {
-            fat_set(prev, c); // link previous cluster to this one
-        }
-        prev = c;
-        for (uint8_t s = 0; s < g_fs.sectors_per_cluster && written < len; ++s) {
-            uint32_t n = len - written;
-            if (n > kSector) n = kSector;
-            for (uint32_t i = 0; i < kSector; ++i) {
-                g_sector[i] = i < n ? static_cast<uint8_t>(buf[written + i]) : 0;
-            }
-            if (!write_sector(cluster_first_sector(c) + s)) return -1;
-            written += n;
-        }
-    }
-
-    // Write the directory entry (8.3 leaf name, archive attr, first cluster, size).
-    if (!read_sector(dsec)) return -1;
-    uint8_t *ent = &g_sector[doff];
-    to_83(leaf, ent);
-    ent[11] = 0x20; // ATTR_ARCHIVE
-    for (uint32_t i = 12; i < 26; ++i) ent[i] = 0; // clear reserved + time/date
-    wr16(&ent[26], first);
-    wr32(&ent[28], len);
-    if (!write_sector(dsec)) return -1;
-    return static_cast<int64_t>(len);
+    return fat_write_file(name, buf, len);
 }
 
-bool lateran_unlink(const char *name) {
+Outcome lateran_unlink(const char *name) {
     FsGuard _g;
     // unlinkat ignores AT_REMOVEDIR, so this removes both files and empty dirs.
-    if (tmpfs_owns_path(name)) return tmpfs_is_dir(name) ? tmpfs_rmdir(name) : tmpfs_unlink(name);
+    if (tmpfs_owns_path(name)) return tmpfs_unlink(name);
     if (const char *sub = strip_host_prefix(name)) {
         return drivers::stiyl_unlink(sub);
     }
     if (g_backend == Backend::ext2) {
         return ext2_unlink(name);
     }
-    if (!g_fs.mounted) {
-        return false;
-    }
+    if (!g_fs.mounted) return {-5};
     DirLoc parent;
     char leaf[16];
-    if (!resolve_parent(name, &parent, leaf, sizeof(leaf))) {
-        return false;
-    }
     uint32_t dsec = 0, doff = 0;
-    if (!dir_find(parent, leaf, &dsec, &doff)) {
-        return false;
-    }
-    if (!read_sector(dsec)) return false;
+    if (!resolve_parent(name, &parent, leaf, sizeof(leaf)) || !dir_find(parent, leaf, &dsec, &doff)) return {-2};
+    if (!read_sector(dsec)) return {-5};
     const uint16_t first = rd16(&g_sector[doff + 26]);
     g_sector[doff] = 0xE5; // mark entry deleted
-    if (!write_sector(dsec)) return false;
+    if (!write_sector(dsec)) return {-5};
     free_chain(first);
-    return true;
+    return {};
 }
 
-bool lateran_mkdir(const char *path) {
+Outcome lateran_mkdir(const char *path) {
     FsGuard _g;
     if (tmpfs_owns_path(path)) return tmpfs_mkdir(path);
+    if (const char *sub = strip_host_prefix(path)) return drivers::stiyl_mkdir(sub);
     if (g_backend == Backend::ext2) {
         return ext2_mkdir(path);
     }
-    if (!g_fs.mounted) {
-        return false;
-    }
+    if (!g_fs.mounted) return {-5};
     DirLoc parent;
     char leaf[16];
-    if (!resolve_parent(path, &parent, leaf, sizeof(leaf))) {
-        return false;
-    }
+    if (!resolve_parent(path, &parent, leaf, sizeof(leaf))) return {-2};
     uint32_t dsec = 0, doff = 0;
-    if (dir_find(parent, leaf, &dsec, &doff)) {
-        return false; // already exists
-    }
+    if (dir_find(parent, leaf, &dsec, &doff)) return {-17};
     // Allocate the new directory's first cluster and lay down "." and "..".
     const uint16_t nc = alloc_cluster();
-    if (nc == 0) return false;
+    if (nc == 0) return {-28};
     for (uint32_t i = 0; i < kSector; ++i) g_sector[i] = 0;
     // "." -> this directory; ".." -> parent (cluster 0 if parent is root).
     uint8_t *dot = &g_sector[0];
@@ -694,22 +1008,22 @@ bool lateran_mkdir(const char *path) {
     dotdot[1] = '.';
     dotdot[11] = 0x10;
     wr16(&dotdot[26], parent.is_root ? 0 : parent.cluster);
-    if (!write_sector(cluster_first_sector(nc))) return false;
+    if (!write_sector(cluster_first_sector(nc))) return {-5};
 
     // Create the directory entry in the parent.
     if (!dir_free_slot(parent, &dsec, &doff)) {
         free_chain(nc);
-        return false;
+        return {-28};
     }
-    if (!read_sector(dsec)) return false;
+    if (!read_sector(dsec)) return {-5};
     uint8_t *ent = &g_sector[doff];
     to_83(leaf, ent);
     ent[11] = 0x10; // ATTR_DIRECTORY
     for (uint32_t i = 12; i < 26; ++i) ent[i] = 0;
     wr16(&ent[26], nc);
     wr32(&ent[28], 0); // directories report size 0
-    if (!write_sector(dsec)) return false;
-    return true;
+    if (!write_sector(dsec)) return {-5};
+    return {};
 }
 
 // lstat: ext2 reports the symlink's own inode; other backends (tmpfs/9p/proc)
@@ -726,31 +1040,16 @@ bool lateran_stat_nofollow(const char *path, LateranEntry *out) {
 }
 
 bool lateran_stat(const char *path, LateranEntry *out) {
+    if (procfs_path(path)) {
+        if (out == nullptr || !procfs_stat(path, out)) return false;
+        out->dev = kProcDev;
+        return true;
+    }
     FsGuard _g;
     if (tmpfs_owns_path(path)) return tmpfs_stat(path, out);
     if (const char *sub = strip_host_prefix(path)) {
-        return drivers::stiyl_stat(sub, out);
-    }
-    if (procfs_owns_path(path)) {
-        // Synthetic /proc entries. Required so openat/fstat / fopen don't
-        // ENOENT on /proc/meminfo etc. busybox `free` / `uptime` / `ps`
-        // all open and read these via fopen, which fstats first.
-        if (out == nullptr) return false;
-        *out = LateranEntry{};
-        if (procfs_is_fd_link(path)) {
-            // /proc/<pid>/fd/<N>: a symlink to the open file. Report S_IFLNK so
-            // lstat (ls /proc/self/fd) sees a link instead of ENOENT; the target
-            // is resolved by linux_abi.cpp readlinkat.
-            out->mode = 0xA000u | 0777u; // S_IFLNK
-            out->nlink = 1;
-            return true;
-        }
-        out->is_dir = procfs_is_dir(path);
-        const int64_t sz = out->is_dir ? 0 : procfs_file_size(path);
-        if (!out->is_dir && sz < 0) return false; // missing /proc leaf
-        out->size = static_cast<uint32_t>(sz > 0 ? sz : 0);
-        out->mode = out->is_dir ? (0x4000u | 0555u) : (0x8000u | 0444u);
-        out->nlink = 1;
+        if (!drivers::stiyl_stat(sub, out)) return false;
+        if (out != nullptr) out->dev = kHostDev;
         return true;
     }
     if (g_backend == Backend::ext2) return ext2_stat(path, out);
@@ -761,14 +1060,14 @@ bool lateran_stat(const char *path, LateranEntry *out) {
         out->size = 0;
         out->mode = 0x4000u | 0755u;
     } else {
-        const int64_t sz = lateran_read_file(path, nullptr, 0); // best effort
-        if (sz < 0) return false;
+        const uint8_t *const entry = fat_entry(path);
+        if (entry == nullptr) return false;
         out->is_dir = false;
-        out->size = static_cast<uint32_t>(sz);
+        out->size = rd32(&entry[28]);
         out->mode = 0x8000u | 0644u;
     }
     out->uid = 0; out->gid = 0;
-    out->atime = out->mtime = out->ctime = 0;
+    out->atime = out->mtime = out->ctime = {};
     out->first_cluster = 0;
     out->name[0] = 0;
     return true;
@@ -777,84 +1076,163 @@ bool lateran_stat(const char *path, LateranEntry *out) {
 int32_t lateran_readlink(const char *path, char *out, uint32_t cap) {
     FsGuard _g;
     if (tmpfs_owns_path(path)) return tmpfs_readlink(path, out, cap);
+    if (const char *sub = strip_host_prefix(path)) return drivers::stiyl_readlink(sub, out, cap);
+    if (procfs_owns_path(path)) {
+        const uint32_t n = procfs_text_link(path, out, cap); // (takes no lock)
+        return n != 0 ? static_cast<int32_t>(n < cap ? n : cap) : -1;
+    }
     if (g_backend == Backend::ext2) return ext2_readlink(path, out, cap);
     return -1; // FAT has no symlinks
 }
 
-bool lateran_symlink(const char *target, const char *path) {
+uint32_t lateran_link_max(const char *path) {
+    FsGuard _g;
+    Ext2FsStats disk = {};
+    return !tmpfs_owns_path(path) && g_backend == Backend::ext2 && ext2_fs_stats(&disk) ? disk.block_size : 4096;
+}
+Outcome lateran_symlink(const char *target, const char *path) {
     FsGuard _g;
     if (tmpfs_owns_path(path)) return tmpfs_symlink(target, path);
+    if (const char *sub = strip_host_prefix(path)) return drivers::stiyl_symlink(target, sub);
     if (g_backend == Backend::ext2) return ext2_symlink(target, path);
-    return false;
+    return {-1};
 }
 
-bool lateran_rename(const char *old_path, const char *new_path) {
+Outcome lateran_mknod(const char *path, uint32_t type) {
     FsGuard _g;
-    if (tmpfs_owns_path(old_path) || tmpfs_owns_path(new_path))
-        return tmpfs_rename(old_path, new_path); // cross-fs rename unsupported -> false
-    if (g_backend == Backend::ext2) return ext2_rename(old_path, new_path);
-    return false;
+    if (tmpfs_owns_path(path)) return tmpfs_mknod(path, type);
+    if (strip_host_prefix(path) != nullptr || procfs_owns_path(path)) return {-1};
+    if (g_backend == Backend::ext2) return ext2_mknod(path, type);
+    return {-1};
 }
 
-bool lateran_truncate(const char *path, uint64_t new_size) {
+// Called with both leaves looked up, before changing either one. The
+// permission callback re-enters Lateran for stat, so callers cannot assume
+// an ext2 scratch inode is still resident on return.
+int64_t LateranRename::check(bool source_dir, bool exists, bool target_dir, bool into, bool over, bool same) {
+    const bool swap = flags == kRenameExchange;
+    if (flags == kRenameNoReplace && exists) return -17; // EEXIST, even the same inode
+    if (swap && !exists) return -2;
+    if (swap && new_slash && !target_dir) return -20;
+    if (!source_dir && (old_slash || (!swap && new_slash))) return -20;
+    if (into) return -22;             // EINVAL: a directory into itself
+    if (over) return swap ? -22 : -39; // ENOTEMPTY: what is in it is just being moved
+    if (same) return 1;
+    is_dir = source_dir;
+    other_dir = target_dir;
+    int64_t no = dir_denied(actor, old_path, true);
+    if (no == 0) no = dir_denied(actor, new_path, exists);
+    if (no == 0 && exists && !swap && source_dir != target_dir) no = source_dir ? -20 : -21; // ENOTDIR / EISDIR
+    return no != 0 ? no : busy ? -16 : 0;
+}
+
+// On /host. What is there may change at any time: in the end it is the host that says whether it goes, and that nothing
+// is replaced or changes places is more than anybody here can promise (Linux v9fs_vfs_rename()).
+static int64_t rename_on_host(LateranRename &move, const char *from, const char *to) {
+    LateranEntry old, there;
+    if (*from == 0 || *to == 0) return -16; // the root
+    if (!drivers::stiyl_stat(from, &old)) return -2;
+    const bool exists = drivers::stiyl_stat(to, &there);
+    const auto above = [](const char *dir, const char *path) {
+        for (; *dir != 0; ++dir, ++path) if (*dir != *path) return false;
+        return *path == '/';
+    };
+    const int64_t no = move.check(old.is_dir, exists, exists && there.is_dir, above(from, to), above(to, from), false);
+    return no != 0 ? no : move.flags != 0 ? -22 : drivers::stiyl_rename(from, to);
+}
+
+int64_t lateran_rename(LateranRename &move) {
     FsGuard _g;
-    if (tmpfs_owns_path(path)) return tmpfs_truncate(path, new_size);
-    if (const char *sub = strip_host_prefix(path)) {
-        return drivers::stiyl_truncate(sub, new_size);
+    LateranHandle old_dir, new_dir;
+    const char *from = lateran_anchored(move.old_path, &old_dir), *to = lateran_anchored(move.new_path, &new_dir);
+    if (from == nullptr && to == nullptr) { // in /proc or /sys, where nothing moves, or on /host
+        const char *const here = strip_host_prefix(move.old_path), *const there = strip_host_prefix(move.new_path);
+        if ((here != nullptr) != (there != nullptr)) return -18; // -EXDEV
+        return here != nullptr ? rename_on_host(move, here, there) : -30; // -EROFS
     }
-    if (g_backend == Backend::ext2) return ext2_truncate(path, new_size);
-    return false;
+    if (old_dir.fs != new_dir.fs) return -18;
+    if (*from == 0 || *to == 0) return -16; // a root
+    return old_dir.fs == kLateranHandleTmpfs ? tmpfs_rename(move) : ext2_rename(move);
 }
 
-bool lateran_chmod(const char *path, uint32_t new_mode) {
+// [JohannsPen] Attach the ext2 journal (create / replay as needed). Must run
+// once the block write path is live, before the first process touches the disk.
+void lateran_journal_init() {
+    FsGuard _g;
+    if (g_backend == Backend::ext2) ext2_journal_init();
+}
+
+// [JohannsPen] introspection + the power-loss test hook (prctl 'IDJP').
+int64_t lateran_journal_ctl(uint64_t op, uint64_t arg) {
+    FsGuard _g;
+    if (g_backend != Backend::ext2) return -38; // -ENOSYS
+    return ext2_journal_ctl(op, arg);
+}
+
+int64_t lateran_truncate(const char *path, uint64_t new_size) {
+    FsGuard _g;
+    LateranHandle file;
+    if (handle_at(path, &file)) return lateran_handle_truncate(file, new_size);
+    if (tmpfs_owns_path(path)) return -2;
+    const char *sub = strip_host_prefix(path);
+    return sub != nullptr && drivers::stiyl_truncate(sub, new_size) ? 0 : -2;
+}
+
+Outcome lateran_chmod(const char *path, uint32_t new_mode) {
     FsGuard _g;
     if (tmpfs_owns_path(path)) return tmpfs_chmod(path, new_mode);
+    if (const char *sub = strip_host_prefix(path)) return drivers::stiyl_chmod(sub, new_mode);
     if (g_backend == Backend::ext2) return ext2_chmod(path, new_mode);
-    return false;
+    return {-30}; // -EROFS
 }
 
-bool lateran_chown(const char *path, uint32_t uid, uint32_t gid) {
+Outcome lateran_chown(const char *path, uint32_t uid, uint32_t gid) {
     FsGuard _g;
     if (tmpfs_owns_path(path)) return tmpfs_chown(path, uid, gid);
+    if (const char *sub = strip_host_prefix(path)) return drivers::stiyl_chown(sub, uid, gid);
     if (g_backend == Backend::ext2) return ext2_chown(path, uid, gid);
-    return false;
+    return {-30}; // -EROFS
 }
 
-bool lateran_link(const char *target, const char *link_path) {
-    FsGuard _g;
-    const bool t_tmp = tmpfs_owns_path(target);
-    const bool l_tmp = tmpfs_owns_path(link_path);
-    if (t_tmp && l_tmp) return tmpfs_link(target, link_path); // both in tmpfs (musl sem_open under /dev/shm)
-    if (t_tmp || l_tmp) return false;                         // cross-backend hard link unsupported
-    if (g_backend == Backend::ext2) return ext2_link(target, link_path);
-    return false;
+// In the order of Linux do_linkat() and vfs_link().
+int64_t lateran_link(const LateranLink &link) {
+    LateranSection section;
+    const char *from = link.target, *to = link.link_path;
+    if (procfs_path(from) || procfs_path(to)) section.leave(); // (locks that come before ours)
+    const auto there = [](const char *path, LateranEntry *st) {
+        if (lateran_stat_nofollow(path, st)) return true;
+        st->is_dir = lateran_is_dir(path);
+        return st->is_dir;
+    };
+    LateranEntry old = {}, existing = {};
+    if (!there(from, &old)) return -2;
+    if (there(to, &existing)) return -17;          // -EEXIST: a link that leads nowhere is something, too
+    if (link.new_slash) return -2;
+    const bool tmp = tmpfs_owns_path(from), host = strip_host_prefix(from) != nullptr, proc = procfs_path(from);
+    if (tmp != tmpfs_owns_path(to) || host != (strip_host_prefix(to) != nullptr) || proc != procfs_path(to)) return -18;
+    const int64_t denied = link.dir_denied(link.actor, to, false);
+    if (denied != 0) return denied;
+    if (tmp) return tmpfs_link(from, to);
+    if (old.is_dir || proc) return -1; // -EPERM
+    if (host) return drivers::stiyl_link(strip_host_prefix(from), strip_host_prefix(to));
+    if (g_backend != Backend::ext2) return -1;
+    return ext2_link(from, to);
 }
 
-bool lateran_utime(const char *path, int64_t atime, int64_t mtime) {
+Outcome lateran_utime(const char *path, const LateranTime &atime, const LateranTime &mtime) {
     FsGuard _g;
     if (tmpfs_owns_path(path)) return tmpfs_utime(path, atime, mtime);
-    if (g_backend == Backend::ext2) return ext2_utime(path, atime, mtime);
-    return false;
-}
-
-bool lateran_tmpfs_mount(const char *point) {
-    FsGuard _g;
-    return testament_mount(point);
-}
-
-bool lateran_tmpfs_umount(const char *point) {
-    FsGuard _g;
-    return testament_umount(point);
+    if (const char *sub = strip_host_prefix(path)) return drivers::stiyl_utime(sub, atime, mtime);
+    if (g_backend == Backend::ext2) return ext2_utime(path, disk_time(atime), disk_time(mtime));
+    return {-30}; // -EROFS
 }
 
 bool lateran_is_dir(const char *path) {
+    if (procfs_path(path)) return procfs_is_dir(path);
     FsGuard _g;
-    if (tmpfs_owns_path(path)) return tmpfs_is_dir(path);
+    if (LateranEntry st; tmpfs_owns_path(path)) return tmpfs_stat(path, &st) && st.is_dir;
     if (const char *sub = strip_host_prefix(path)) {
         return drivers::stiyl_is_dir(sub);
-    }
-    if (procfs_owns_path(path)) {
-        return procfs_is_dir(path);
     }
     if (g_backend == Backend::ext2) {
         return ext2_is_dir(path);
@@ -873,21 +1251,9 @@ bool lateran_is_dir(const char *path) {
     return (g_sector[doff + 11] & 0x10) != 0;
 }
 
-uint32_t lateran_list_dir(const char *path, LateranEntry *out, uint32_t max) {
-    FsGuard _g;
-    if (tmpfs_owns_path(path)) return tmpfs_list_dir(path, out, max);
-    if (const char *sub = strip_host_prefix(path)) {
-        return drivers::stiyl_list_dir(sub, out, max);
-    }
-    if (procfs_owns_path(path)) {
-        return procfs_list_dir(path, out, max);
-    }
-    if (g_backend == Backend::ext2) {
-        return ext2_list_dir(path, out, max);
-    }
-    if (!g_fs.mounted) {
-        return 0;
-    }
+// (A position is the number of an entry.)
+static uint32_t fat_names(const char *path, uint64_t *at, LateranEntry *out, uint32_t max) {
+    if (!g_fs.mounted) return 0;
     // An empty path / "/" lists the root; otherwise resolve `path` as a dir.
     DirLoc d; // defaults to root
     if (path != nullptr && path[0] != 0) {
@@ -905,30 +1271,69 @@ uint32_t lateran_list_dir(const char *path, LateranEntry *out, uint32_t max) {
             d.cluster = rd16(&g_sector[doff + 26]);
         }
     }
-    uint32_t count = 0;
-    for (uint32_t n = 0; count < max; ++n) {
+    constexpr uint32_t kInSector = kSector / 32;
+    for (uint32_t count = 0;;) {
         uint32_t sec = 0;
-        if (!dir_nth_sector(d, n, &sec)) break;
-        if (!read_sector(sec)) break;
-        for (uint32_t e = 0; e < kSector / 32 && count < max; ++e) {
-            const uint8_t *ent = &g_sector[e * 32];
+        if (count == max || !dir_nth_sector(d, static_cast<uint32_t>(*at / kInSector), &sec) || !read_sector(sec)) return count;
+        do {
+            const uint8_t *ent = &g_sector[*at % kInSector * 32];
             if (ent[0] == 0x00) return count; // end of directory
-            if (ent[0] == 0xE5) continue;
+            ++*at;
             const uint8_t attr = ent[11];
-            if (attr == 0x0F || (attr & 0x08)) continue; // LFN / volume label
-            format_83(ent, out[count].name);
-            out[count].first_cluster = rd16(&ent[26]);
-            out[count].size = rd32(&ent[28]);
-            out[count].is_dir = (attr & 0x10) != 0;
-            out[count].uid = 0;
-            out[count].gid = 0;
-            uint32_t base = out[count].is_dir ? (0040000u | 0755u) : (0100000u | 0644u);
-            if (attr & 0x01) base &= ~0222u;
-            out[count].mode = base;
-            ++count;
-        }
+            if (ent[0] == 0xE5 || attr == 0x0F || (attr & 0x08)) continue; // deleted / LFN / volume label
+            LateranEntry &e = out[count++];
+            e = LateranEntry{};
+            format_83(ent, e.name);
+            e.first_cluster = rd16(&ent[26]);
+            e.size = rd32(&ent[28]);
+            e.is_dir = (attr & 0x10) != 0;
+            e.mode = e.is_dir ? (0040000u | 0755u) : (0100000u | 0644u);
+            if (attr & 0x01) e.mode &= ~0222u;
+            e.after = *at;
+        } while (*at % kInSector != 0 && count < max);
     }
-    return count;
+}
+
+uint32_t lateran_names(const char *path, uint64_t *at, LateranEntry *out, uint32_t max) {
+    const bool proc = procfs_path(path);
+    LateranSection section;
+    if (proc) section.leave(); // (what is in there is for others to guard)
+    const bool tmp = !proc && tmpfs_owns_path(path);
+    const char *host = proc || tmp ? nullptr : strip_host_prefix(path);
+    if (!proc && !tmp && host == nullptr)
+        return g_backend == Backend::ext2 ? ext2_names(path, at, out, max) : fat_names(path, at, out, max);
+
+    // The disk has "." and ".." among its entries. In front of the others' come these.
+    constexpr uint64_t kDots = 2;
+    uint32_t count = 0;
+    for (; *at < kDots && count < max; ++count) {
+        LateranEntry &e = out[count];
+        LateranHandle up;
+        char dir[kLateranPath];
+        uint32_t n = 0;
+        for (; path[n] != 0 && n + 1 < sizeof(dir); ++n) dir[n] = path[n];
+        if (*at == 1 && !tmp) {
+            while (n > 1 && path[n - 1] != '/') --n;
+            if (n > 1) --n;
+        }
+        dir[n] = 0;
+        if (!lateran_stat(dir, &e)) {
+            e = LateranEntry{};
+            e.is_dir = true;
+            e.mode = 0040755;
+        }
+        if (*at == 1 && tmp && lateran_above(e.handle, &up)) (void)lateran_handle_stat(up, &e);
+        for (uint32_t i = 0; i < sizeof(e.name); ++i) e.name[i] = i <= *at ? '.' : 0;
+        e.after = ++*at;
+    }
+    if (count == max) return count;
+    uint64_t rest = *at - kDots;
+    const uint32_t n = proc ? procfs_names(path, &rest, out + count, max - count)
+                     : tmp  ? tmpfs_names(path, &rest, out + count, max - count)
+                            : drivers::stiyl_names(host, &rest, out + count, max - count);
+    for (uint32_t i = 0; i < n; ++i) out[count + i].after += kDots;
+    *at = rest + kDots;
+    return count + n;
 }
 
 } // namespace index

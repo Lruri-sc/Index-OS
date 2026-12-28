@@ -1,271 +1,370 @@
 #include "index/event_queue.hpp"
 
+#include "arch/aarch64/cpu.hpp"
+#include "index/anti_skill.hpp"
+#include "index/cabinet.hpp"
+#include "index/esper.hpp"
+#include "index/item.hpp"
+#include "index/linux_abi.hpp"
+
 namespace index {
 
 namespace {
 
-EventFd g_eventfds[kMaxEventFds];
-Epoll g_epolls[kMaxEpolls];
-TimerFd g_timerfds[kMaxTimerFds];
-SignalFd g_signalfds[kMaxSignalFds];
-Inotify g_inotifys[kMaxInotify];
+struct SignalFd {
+    uint32_t refs = 0;
+    uint64_t mask = 0; // signals (bit n-1 = signal n) this one reports
+};
+Cabinet<EventFd, kMostEventFds> g_eventfds;
+Cabinet<TimerFd, kMostTimerFds> g_timerfds;
+Cabinet<SignalFd, kMostSignalFds> g_signalfds;
+Calendar g_dues; // of the timers
+// Nothing but the heap is asked under this one, and nobody is woken.
+// Callers may hold g_esper_lock.
+AntiSkill g_event_queue_lock{};
 
-// Local freestanding string helpers (no libc here).
-bool ieq(const char *a, const char *b) {
-    while (*a != 0 && *a == *b) { ++a; ++b; }
-    return *a == *b;
+struct Queues {
+    const uint64_t flags = anti_skill_lock_irqsave(g_event_queue_lock);
+    Queues() = default;
+    Queues(const Queues &) = delete;
+    ~Queues() { anti_skill_unlock_irqrestore(g_event_queue_lock, flags); }
+};
+
+// What goes by the number, if somebody has it.
+template <typename T, uint32_t kMost> T *held(const Cabinet<T, kMost> &all, int idx) {
+    T *const t = all.at(idx);
+    return t != nullptr && t->refs != 0 ? t : nullptr;
 }
-void icopy(char *d, const char *s, uint32_t cap) {
-    uint32_t i = 0;
-    for (; i + 1 < cap && s[i] != 0; ++i) d[i] = s[i];
-    d[i] = 0;
-}
-// Byte-wise little-endian u32 store: the kernel is built -mstrict-align and the
-// user-supplied inotify buffer is not guaranteed 4-aligned, so a plain 32-bit
-// store could take an alignment fault.
-void put_u32(uint8_t *p, uint32_t v) {
-    p[0] = static_cast<uint8_t>(v);
-    p[1] = static_cast<uint8_t>(v >> 8);
-    p[2] = static_cast<uint8_t>(v >> 16);
-    p[3] = static_cast<uint8_t>(v >> 24);
+template <typename T, uint32_t kMost> void hold(const Cabinet<T, kMost> &all, int idx) {
+    const Queues lock;
+    if (T *const t = held(all, idx); t != nullptr) ++t->refs;
 }
 
 } // namespace
 
-int eventfd_alloc(uint32_t initval, bool semaphore, bool nonblock) {
-    for (uint32_t i = 0; i < kMaxEventFds; ++i) {
-        if (!g_eventfds[i].in_use) {
-            g_eventfds[i] = EventFd{};
-            g_eventfds[i].in_use = true;
-            g_eventfds[i].refs = 1;
-            g_eventfds[i].counter = initval;
-            g_eventfds[i].semaphore = semaphore;
-            g_eventfds[i].nonblock = nonblock;
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
+// --- eventfd ---------------------------------------------------------------
+int eventfd_alloc(uint32_t initval, bool semaphore) {
+    const Queues lock;
+    const int n = g_eventfds.take();
+    if (n < 0) return n;
+    EventFd &e = *g_eventfds.at(n);
+    e.refs = 1;
+    e.counter = initval;
+    e.semaphore = semaphore;
+    return n;
 }
 
-EventFd *eventfd_at(int idx) {
-    if (idx < 0 || static_cast<uint32_t>(idx) >= kMaxEventFds) return nullptr;
-    return g_eventfds[idx].in_use ? &g_eventfds[idx] : nullptr;
-}
-
+void eventfd_inc_ref(int idx) { hold(g_eventfds, idx); }
 void eventfd_close(int idx) {
-    EventFd *e = eventfd_at(idx);
-    if (e == nullptr) return;
-    if (e->refs > 0) --e->refs;
-    if (e->refs == 0) *e = EventFd{};
+    const Queues lock;
+    if (EventFd *const e = held(g_eventfds, idx); e != nullptr && --e->refs == 0) g_eventfds.leave(idx);
 }
 
-void eventfd_inc_ref(int idx) {
-    EventFd *e = eventfd_at(idx);
-    if (e != nullptr) ++e->refs;
+bool eventfd_look(int idx, EventFd *out) {
+    const Queues lock;
+    const EventFd *const e = held(g_eventfds, idx);
+    if (e != nullptr) *out = *e;
+    return e != nullptr;
 }
 
-int epoll_alloc() {
-    for (uint32_t i = 0; i < kMaxEpolls; ++i) {
-        if (!g_epolls[i].in_use) {
-            g_epolls[i] = Epoll{};
-            g_epolls[i].in_use = true;
-            g_epolls[i].refs = 1;
-            for (auto &r : g_epolls[i].regs) r = EpollReg{};
-            return static_cast<int>(i);
-        }
+bool eventfd_read_value(int idx, uint64_t *value) {
+    const Queues lock;
+    EventFd *const e = held(g_eventfds, idx);
+    if (e == nullptr) return false;
+    if (e->counter == 0) {
+        *value = 0;
+    } else {
+        *value = e->semaphore ? 1ULL : e->counter;
+        e->counter -= *value;
+        ++e->reads;
     }
-    return -1;
+    return true;
 }
 
-Epoll *epoll_at(int idx) {
-    if (idx < 0 || static_cast<uint32_t>(idx) >= kMaxEpolls) return nullptr;
-    return g_epolls[idx].in_use ? &g_epolls[idx] : nullptr;
+static constexpr uint64_t kEventfdLimit = UINT64_MAX - 1;
+
+static bool can_add(const EventFd &e, uint64_t value) {
+    return value <= kEventfdLimit - e.counter;
 }
 
-void epoll_close(int idx) {
-    Epoll *e = epoll_at(idx);
-    if (e == nullptr) return;
-    if (e->refs > 0) --e->refs;
-    if (e->refs == 0) *e = Epoll{};
+int eventfd_try_add(int idx, uint64_t value) {
+    if (value == UINT64_MAX) return -22;
+    const Queues lock;
+    EventFd *const e = held(g_eventfds, idx);
+    if (e == nullptr) return -9;
+    if (!can_add(*e, value)) return -11;
+    e->counter += value;
+    // A zero increment is still a successful write notification.
+    // With a zero counter POLLIN remains false, so there is no edge.
+    ++e->writes;
+    return 8;
 }
 
-void epoll_inc_ref(int idx) {
-    Epoll *e = epoll_at(idx);
-    if (e != nullptr) ++e->refs;
+bool eventfd_has_room(int idx, uint64_t value) {
+    const Queues lock;
+    const EventFd *const e = held(g_eventfds, idx);
+    return e == nullptr || can_add(*e, value);
+}
+
+uint32_t eventfd_poll(int idx, PollStamp *stamp) {
+    const Queues lock;
+    const EventFd *const e = held(g_eventfds, idx);
+    if (e == nullptr) return 0;
+    if (stamp != nullptr) *stamp = {e->writes, e->reads};
+    return (e->counter != 0 ? 1u : 0u) | (can_add(*e, 1) ? 4u : 0u);
+}
+
+bool eventfd_is_readable(int idx) {
+    return (eventfd_poll(idx, nullptr) & 1u) != 0;
 }
 
 // --- timerfd ---------------------------------------------------------------
-int timerfd_alloc(bool nonblock) {
-    for (uint32_t i = 0; i < kMaxTimerFds; ++i) {
-        if (!g_timerfds[i].in_use) {
-            g_timerfds[i] = TimerFd{};
-            g_timerfds[i].in_use = true;
-            g_timerfds[i].refs = 1;
-            g_timerfds[i].nonblock = nonblock;
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
+int timerfd_alloc(int clock) {
+    const Queues lock;
+    const int n = g_timerfds.take();
+    if (n < 0) return n;
+    TimerFd &t = *g_timerfds.at(n);
+    t.refs = 1;
+    t.number = n;
+    t.clock = clock;
+    return n;
 }
 
-TimerFd *timerfd_at(int idx) {
-    if (idx < 0 || static_cast<uint32_t>(idx) >= kMaxTimerFds) return nullptr;
-    return g_timerfds[idx].in_use ? &g_timerfds[idx] : nullptr;
-}
-
+void timerfd_inc_ref(int idx) { hold(g_timerfds, idx); }
 void timerfd_close(int idx) {
-    TimerFd *t = timerfd_at(idx);
-    if (t == nullptr) return;
-    if (t->refs > 0) --t->refs;
-    if (t->refs == 0) *t = TimerFd{};
+    const Queues lock;
+    TimerFd *const t = held(g_timerfds, idx);
+    if (t == nullptr || --t->refs != 0) return;
+    g_dues.drop(t->due);
+    g_timerfds.leave(idx);
 }
 
-void timerfd_inc_ref(int idx) {
-    TimerFd *t = timerfd_at(idx);
-    if (t != nullptr) ++t->refs;
+namespace {
+uint64_t add_time(uint64_t base, uint64_t delta) {
+    return delta >= static_cast<uint64_t>(INT64_MAX) - base ? INT64_MAX : base + delta;
+}
+// Translate the setter's absolute monotonic/boottime clock just once.
+// A different process using the same open file may be in another time namespace.
+uint64_t timerfd_to_host(uint64_t ns, int64_t offset) {
+    const uint64_t sec = offset < 0 ? 0 - static_cast<uint64_t>(offset)
+                                    : static_cast<uint64_t>(offset);
+    const uint64_t shift = sec > INT64_MAX / 1000000000ULL ? INT64_MAX : sec * 1000000000ULL;
+    if (offset < 0) return add_time(ns, shift);
+    return ns > shift ? ns - shift : 0;
+}
+// Poll samples the first expiration without repeatedly reporting the same
+// input edge. Defer periodic catch-up until read, gettime or replacement.
+void timerfd_notice(TimerFd &t, uint64_t now) {
+    if (t.armed && !t.expired && now >= t.expiry) {
+        t.expired = true;
+        ++t.generation;
+    }
+}
+void timerfd_collect(TimerFd &t, uint64_t now) {
+    timerfd_notice(t, now);
+    if (!t.expired) return;
+    t.expired = false;
+    if (!t.interval) {
+        t.armed = false;
+        ++t.pending;
+        return;
+    }
+    const uint64_t elapsed = now > t.expiry ? now - t.expiry : 0;
+    t.pending += 1 + elapsed / t.interval;
+    const uint64_t base = now > t.expiry ? now : t.expiry;
+    t.expiry = add_time(base, t.interval - elapsed % t.interval);
+    if (t.expiry <= now) t.armed = false;
+}
+// When it runs out, on the counter: then somebody has to be told. (Once. Until it is read, or
+// asked for, or set anew, there is nothing more to tell, as with Linux.) 0: never.
+uint64_t timerfd_arrange(TimerFd &t) {
+    g_dues.drop(t.due);
+    if (!t.armed || t.expired) return 0;
+    const uint64_t is = linux_timerfd_now_ns(t.wall), left = t.expiry > is ? t.expiry - is : 0, now = arch::counter();
+    const uint64_t at = linux_relative_counter_deadline(now, left / 1000000000ULL, left % 1000000000ULL);
+    g_dues.add(t.due, at > now ? at : now + 1);
+    return t.due.at;
+}
+TimerFdSpec timerfd_setting(TimerFd &t) {
+    const uint64_t now = linux_timerfd_now_ns(t.wall);
+    timerfd_collect(t, now);
+    return {t.armed && t.expiry > now ? t.expiry - now : 0, t.interval};
+}
+} // namespace
+
+int timerfd_set_value(int idx, uint32_t flags, const TimerFdSpec &next,
+                      int64_t namespace_sec, bool can_alarm, TimerFdSpec &old) {
+    bool report_cancel;
+    uint64_t due;
+    {
+        const Queues lock;
+        TimerFd *const t = held(g_timerfds, idx);
+        if (t == nullptr) return -9;
+        if ((t->clock == 8 || t->clock == 9) && !can_alarm) return -1;
+        old = timerfd_setting(*t);
+        const bool absolute = (flags & 1u) != 0;
+        t->wall = absolute && (t->clock == 0 || t->clock == 8);
+        t->cancel_on_set = t->wall && (flags & 2u);
+        report_cancel = t->cancel_on_set && t->canceled && next.value;
+        t->canceled = t->expired = false;
+        t->pending = 0;
+        t->armed = next.value != 0;
+        t->interval = next.interval; // visible even when disarmed
+        t->expiry = next.value;
+        if (t->armed && !absolute)
+            t->expiry = add_time(linux_timerfd_now_ns(false), next.value);
+        else if (t->armed && !t->wall)
+            t->expiry = timerfd_to_host(next.value, namespace_sec);
+        due = timerfd_arrange(*t);
+    }
+    esper_deadline_armed(due);
+    return report_cancel ? -125 : 0; // rearmed even when reporting ECANCELED
+}
+
+bool timerfd_get_value(int idx, TimerFdSpec &out, TimerFd *all) {
+    uint64_t due;
+    {
+        const Queues lock;
+        TimerFd *const t = held(g_timerfds, idx);
+        if (t == nullptr) return false;
+        out = timerfd_setting(*t);
+        if (all != nullptr) *all = *t;
+        due = timerfd_arrange(*t);
+    }
+    esper_deadline_armed(due);
+    return true;
+}
+
+int timerfd_read_value(int idx, uint64_t *expirations) {
+    int result;
+    uint64_t due = 0;
+    {
+        const Queues lock;
+        TimerFd *const t = held(g_timerfds, idx);
+        if (t == nullptr) return -9;
+        if (t->canceled) {
+            // Drop any notification from an expiry crossed by the step.
+            // A future absolute timer remains scheduled.
+            timerfd_notice(*t, linux_timerfd_now_ns(t->wall));
+            if (t->expired) t->armed = false;
+            t->canceled = false;
+            t->pending = 0;
+            t->expired = false;
+            result = -125;
+        } else {
+            timerfd_collect(*t, linux_timerfd_now_ns(t->wall));
+            *expirations = t->pending;
+            t->pending = 0;
+            result = *expirations ? 8 : -11;
+        }
+        if (result != -11) due = timerfd_arrange(*t);
+    }
+    esper_deadline_armed(due);
+    return result;
+}
+
+bool timerfd_is_expired(int idx, PollStamp *stamp) {
+    const Queues lock;
+    TimerFd *const t = held(g_timerfds, idx);
+    if (t == nullptr) return false;
+    timerfd_notice(*t, linux_timerfd_now_ns(t->wall));
+    if (stamp != nullptr) stamp->input = t->generation;
+    return t->expired || t->pending != 0 || t->canceled;
+}
+
+// The clock is set: `offset` is `seconds` from now on. Those that go by it run out at another time,
+// and some want to know of it (TFD_TIMER_CANCEL_ON_SET).
+void timerfd_set_wall_offset(int64_t &offset, int64_t seconds) {
+    uint64_t due = 0;
+    {
+        const Queues lock;
+        if (seconds == __atomic_load_n(&offset, __ATOMIC_RELAXED)) return;
+        const uint64_t old_time = linux_timerfd_now_ns(true);
+        for (int n = g_timerfds.next(0); n >= 0; n = g_timerfds.next(n + 1)) {
+            TimerFd &t = *g_timerfds.at(n);
+            if (!t.wall) continue;
+            timerfd_notice(t, old_time);
+            if (t.cancel_on_set) {
+                t.canceled = true;
+                ++t.generation;
+            }
+            t.stepped = t.expired || t.canceled;
+        }
+        __atomic_store_n(&offset, seconds, __ATOMIC_RELEASE);
+        for (int n = g_timerfds.next(0); n >= 0; n = g_timerfds.next(n + 1))
+            if (TimerFd &t = *g_timerfds.at(n); t.wall) (void)timerfd_arrange(t);
+        if (g_dues.first() != nullptr) due = g_dues.first()->at;
+    }
+    // Whoever waits for one of these hears of it: some at a time, without the lock.
+    for (int at = 0; at >= 0;) {
+        int some[32];
+        uint32_t n = 0;
+        {
+            const Queues lock;
+            for (at = g_timerfds.next(at); at >= 0 && n < 32; at = g_timerfds.next(at + 1)) {
+                TimerFd &t = *g_timerfds.at(at);
+                if (t.stepped) some[n++] = at;
+                t.stepped = false;
+            }
+        }
+        while (n > 0) (void)item_ring(Thing::timerfd, some[--n], kHearIn);
+    }
+    esper_deadline_armed(due);
+}
+
+uint64_t timerfd_next_due() {
+    const Queues lock;
+    return g_dues.first_at();
+}
+
+uint64_t timerfd_beat_locked(uint64_t now) {
+    for (;;) {
+        int over[16];
+        uint32_t n = 0;
+        uint64_t next;
+        {
+            const Queues lock;
+            while (n < 16 && g_dues.first() != nullptr && g_dues.first()->at <= now) {
+                TimerFd &t = *reinterpret_cast<TimerFd *>(reinterpret_cast<uint8_t *>(g_dues.first()) - __builtin_offsetof(TimerFd, due));
+                g_dues.drop(t.due);
+                timerfd_notice(t, linux_timerfd_now_ns(t.wall));
+                if (t.expired) over[n++] = t.number; // (also if somebody has seen it before)
+                else (void)timerfd_arrange(t);
+            }
+            next = g_dues.first_at();
+        }
+        for (uint32_t i = 0; i < n; ++i)
+            (void)item_ring_locked(bell_of(Thing::timerfd, static_cast<uint32_t>(over[i])), kHearIn);
+        if (n < 16) return next;
+    }
 }
 
 // --- signalfd --------------------------------------------------------------
-int signalfd_alloc(uint64_t mask, bool nonblock) {
-    for (uint32_t i = 0; i < kMaxSignalFds; ++i) {
-        if (!g_signalfds[i].in_use) {
-            g_signalfds[i] = SignalFd{};
-            g_signalfds[i].in_use = true;
-            g_signalfds[i].refs = 1;
-            g_signalfds[i].mask = mask;
-            g_signalfds[i].nonblock = nonblock;
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
+int signalfd_alloc(uint64_t mask) {
+    const Queues lock;
+    const int n = g_signalfds.take();
+    if (n >= 0) *g_signalfds.at(n) = {1, mask};
+    return n;
 }
 
-SignalFd *signalfd_at(int idx) {
-    if (idx < 0 || static_cast<uint32_t>(idx) >= kMaxSignalFds) return nullptr;
-    return g_signalfds[idx].in_use ? &g_signalfds[idx] : nullptr;
-}
-
+void signalfd_inc_ref(int idx) { hold(g_signalfds, idx); }
 void signalfd_close(int idx) {
-    SignalFd *s = signalfd_at(idx);
-    if (s == nullptr) return;
-    if (s->refs > 0) --s->refs;
-    if (s->refs == 0) *s = SignalFd{};
+    const Queues lock;
+    if (SignalFd *const s = held(g_signalfds, idx); s != nullptr && --s->refs == 0) g_signalfds.leave(idx);
 }
 
-void signalfd_inc_ref(int idx) {
-    SignalFd *s = signalfd_at(idx);
-    if (s != nullptr) ++s->refs;
+bool signalfd_get_mask(int idx, uint64_t *mask) {
+    const Queues lock;
+    const SignalFd *const s = held(g_signalfds, idx);
+    if (s != nullptr) *mask = s->mask;
+    return s != nullptr;
 }
 
-// --- inotify (Kazakiri) ----------------------------------------------------
-int inotify_alloc(bool nonblock) {
-    for (uint32_t i = 0; i < kMaxInotify; ++i) {
-        if (!g_inotifys[i].in_use) {
-            g_inotifys[i] = Inotify{};
-            g_inotifys[i].in_use = true;
-            g_inotifys[i].refs = 1;
-            g_inotifys[i].nonblock = nonblock;
-            g_inotifys[i].next_wd = 1;
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
-}
-
-Inotify *inotify_at(int idx) {
-    if (idx < 0 || static_cast<uint32_t>(idx) >= kMaxInotify) return nullptr;
-    return g_inotifys[idx].in_use ? &g_inotifys[idx] : nullptr;
-}
-
-void inotify_close(int idx) {
-    Inotify *in = inotify_at(idx);
-    if (in == nullptr) return;
-    if (in->refs > 0) --in->refs;
-    if (in->refs == 0) *in = Inotify{};
-}
-
-void inotify_inc_ref(int idx) {
-    Inotify *in = inotify_at(idx);
-    if (in != nullptr) ++in->refs;
-}
-
-int inotify_add(Inotify *in, const char *path, uint32_t mask) {
-    if (in == nullptr || path == nullptr) return -1;
-    // Re-adding an existing watch updates its mask + returns the same wd (Linux).
-    for (uint32_t i = 0; i < kInotifyWatches; ++i)
-        if (in->watches[i].in_use && ieq(in->watches[i].path, path)) {
-            in->watches[i].mask = mask;
-            return in->watches[i].wd;
-        }
-    for (uint32_t i = 0; i < kInotifyWatches; ++i)
-        if (!in->watches[i].in_use) {
-            in->watches[i] = InotifyWatch{};
-            in->watches[i].in_use = true;
-            in->watches[i].wd = in->next_wd++;
-            in->watches[i].mask = mask;
-            icopy(in->watches[i].path, path, kInotifyPathCap);
-            return in->watches[i].wd;
-        }
-    return -1; // table full (-ENOSPC)
-}
-
-int inotify_rm(Inotify *in, int wd) {
-    if (in == nullptr) return -1;
-    for (uint32_t i = 0; i < kInotifyWatches; ++i)
-        if (in->watches[i].in_use && in->watches[i].wd == wd) {
-            in->watches[i] = InotifyWatch{};
-            return 0;
-        }
-    return -1; // -EINVAL (no such wd)
-}
-
-void inotify_enqueue(Inotify *in, int wd, uint32_t mask, uint32_t cookie,
-                     const char *name) {
-    if (in == nullptr) return;
-    if (in->count >= kInotifyEvents) { in->overflow = true; return; }
-    const uint16_t slot = static_cast<uint16_t>((in->head + in->count) % kInotifyEvents);
-    InotifyEvent &e = in->ring[slot];
-    e = InotifyEvent{};
-    e.wd = wd;
-    e.mask = mask;
-    e.cookie = cookie;
-    if (name != nullptr) icopy(e.name, name, kInotifyNameCap);
-    ++in->count;
-}
-
-int64_t inotify_read_one(Inotify *in, uint8_t *out, uint64_t cap) {
-    if (in == nullptr) return -9;
-    if (in->count == 0) return -11; // -EAGAIN: ring empty
-    const InotifyEvent &e = in->ring[in->head];
-    uint32_t nlen = 0;
-    while (nlen < kInotifyNameCap && e.name[nlen] != 0) ++nlen;
-    // Linux pads the name field with NULs so the next event stays aligned: len
-    // is 0 for a name-less event, else strlen+1 rounded up to a multiple of 4.
-    const uint32_t len = (nlen == 0) ? 0u : ((nlen + 1u + 3u) & ~3u);
-    const uint64_t total = 16ull + len;
-    if (cap < total) return -22; // -EINVAL: caller's buffer too small for this event
-    put_u32(out + 0, static_cast<uint32_t>(e.wd));
-    put_u32(out + 4, e.mask);
-    put_u32(out + 8, e.cookie);
-    put_u32(out + 12, len);
-    for (uint32_t i = 0; i < len; ++i)
-        out[16 + i] = (i < nlen) ? static_cast<uint8_t>(e.name[i]) : 0;
-    in->head = static_cast<uint16_t>((in->head + 1) % kInotifyEvents);
-    --in->count;
-    return static_cast<int64_t>(total);
-}
-
-bool inotify_has_events(const Inotify *in) {
-    return in != nullptr && in->count > 0;
-}
-
-bool inotify_any_watches() {
-    for (uint32_t i = 0; i < kMaxInotify; ++i) {
-        if (!g_inotifys[i].in_use) continue;
-        for (uint32_t w = 0; w < kInotifyWatches; ++w)
-            if (g_inotifys[i].watches[w].in_use) return true;
-    }
-    return false;
+bool signalfd_set_mask(int idx, uint64_t mask) {
+    const Queues lock;
+    SignalFd *const s = held(g_signalfds, idx);
+    if (s != nullptr) s->mask = mask;
+    return s != nullptr;
 }
 
 } // namespace index

@@ -45,8 +45,6 @@ bool electro_master_has_input(const ElectroMaster &line) {
 }
 
 void electro_master_putc(const ElectroMaster &line, char c) {
-    using index::mmio::write32;
-
     if (line.kind == ElectroMasterKind::none || line.base == 0) {
         return;
     }
@@ -54,10 +52,13 @@ void electro_master_putc(const ElectroMaster &line, char c) {
     // Serial terminals (and UTM's built-in terminal) need a carriage return to
     // get back to column 0; emit CR before every LF so a bare '\n' from anywhere
     // (kernel or EL0 user program) renders as a proper newline, not a staircase.
-    if (c == '\n') {
-        electro_master_putc(line, '\r');
-    }
+    if (c == '\n') electro_master_put(line, '\r');
+    electro_master_put(line, c);
+}
 
+void electro_master_put(const ElectroMaster &line, char c) {
+    using index::mmio::write32;
+    if (line.kind == ElectroMasterKind::none || line.base == 0) return;
     for (uint32_t spin = 0; spin < 1000000 && !electro_master_ready(line); ++spin) {
         asm volatile("yield");
     }

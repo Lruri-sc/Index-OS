@@ -1,6 +1,7 @@
 #include "drivers/othinus.hpp"
 
 #include "arch/aarch64/cpu.hpp"
+#include "index/system_scan.hpp"
 
 namespace index::drivers {
 
@@ -86,26 +87,28 @@ void othinus_install(const Othinus &world) {
     g_world_installed = true;
 }
 
-void othinus_cpu_suspend() {
-    if (!g_world_installed || !g_world.available || g_world.conduit == PsciConduit::none) {
-        asm volatile("wfi" ::: "memory");
-        return;
-    }
-    // Issue PSCI CPU_SUSPEND with a STANDBY (retention, StateType=0) state as
-    // a power hint, then ALWAYS execute WFI as the real sleep. Rationale:
-    // under Apple HVF + GICv3 the hypervisor's CPU_SUSPEND for a standby state
-    // returns 0 *without blocking* (it's a no-op accept), so the old "only
-    // fall back to WFI when status != 0" logic left run_espers spinning at
-    // ~245k iter/s = 99% host CPU (bisected 2026-06-01: bare WFI here = 0.0%,
-    // PSCI-only = 99%). A standby suspend is WFI-equivalent and returns to the
-    // caller, so following it with WFI is always correct:
-    //   - HVF no-op accept (returns 0, didn't sleep) -> WFI does the sleep.
-    //   - real retention suspend (slept, woke on IRQ) -> the pending IRQ makes
-    //     WFI return immediately; no extra latency, no spin.
-    //   - error return (NOT_SUPPORTED / INVALID_PARAMS) -> WFI does the sleep.
-    // (A powerdown StateType=1 would NOT return; we deliberately use standby.)
-    (void)psci_call(kPsciCpuSuspend, g_world.conduit, kPowerStateStandby, 0, 0);
+[[noreturn]] void othinus_ends(bool again) {
+    if (again) othinus_system_reset(g_world);
+    othinus_system_off(g_world);
+}
+
+static void sleep_until_interrupt() {
+    // PSCI CPU_SUSPEND with a STANDBY (retention, StateType=0) state, as a power hint, and then
+    // ALWAYS a WFI. Apple's HVF accepts a standby state and returns 0 without having slept (when
+    // only an error led to the WFI, an idle machine kept a host CPU at 99 %). QEMU's own
+    // implementation of the call is the sleep; the interrupt that has ended it is pending then,
+    // and the WFI returns at once. (While the callers idled with interrupts let through, it had been
+    // taken by then, and the WFI slept on until the next beat: every wake-up of an idle CPU
+    // came up to 10 ms late.) A powerdown StateType=1 would NOT return.
+    if (g_world_installed && g_world.available && g_world.conduit != PsciConduit::none)
+        (void)psci_call(kPsciCpuSuspend, g_world.conduit, kPowerStateStandby, 0, 0);
     asm volatile("wfi" ::: "memory");
+}
+
+void othinus_cpu_suspend() {
+    index::scan_rest(true);
+    sleep_until_interrupt();
+    index::scan_rest(false);
 }
 
 const char *psci_conduit_name(PsciConduit conduit) {

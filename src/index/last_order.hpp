@@ -15,7 +15,7 @@ struct LastOrder {
     bool armed = false;
 };
 
-// Arm the EL1 physical timer at `hz` beats/second, routed through Aleister.
+// Arm the EL1 virtual timer at `hz` beats/second, routed through Aleister.
 // Requires Aleister to be initialised first; IRQs must be unmasked by the
 // caller for beats to be delivered.
 void last_order_init(LastOrder &clock, uint32_t hz);
@@ -35,11 +35,16 @@ uint32_t last_order_hz();
 // Counter cycles between regular beats (frequency / hz). 0 before arming.
 uint64_t last_order_interval_cycles();
 
-// Override the next timer beat to fire after `cycles` (relative to now,
-// counted in CNTV cycles). Used by run_espers's tickless-idle path to extend
-// the next wake-up to the nearest Esper deadline rather than ticking every
-// 10 ms while the box has nothing to do. The next on_beat call re-arms the
-// regular periodic interval, so this only affects one upcoming beat.
-void last_order_set_oneshot_cycles(uint64_t cycles);
+// CPU 0, IRQs masked. Program one idle beat for the absolute CNTVCT
+// target chosen by the idle scan. Return the check time to publish to
+// the other CPUs, including any pending beat or limited timer range.
+uint64_t last_order_idle_deadline(uint64_t deadline_cntpct);
+
+// CPU 0, IRQs masked. The earliest live deadline can advance the
+// interrupt but must not postpone the ordinary scheduler tick.
+uint64_t last_order_busy_deadline(uint64_t deadline_cntpct);
+// Called after EOI for this interrupt. Only a timer interrupt can be a
+// scheduler beat. On CPU 0 it may instead be an earlier deadline.
+bool last_order_is_heartbeat(uint32_t intid);
 
 } // namespace index

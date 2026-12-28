@@ -4,33 +4,28 @@
 
 namespace index {
 
-// PersonalRealityV1 (パーソナルリアリティ): the private, self-consistent world that
-// is the source of an esper's power -- each esper's own reality. Here it is a
-// per-process address space: a private TTBR0 page table that maps the process's
-// code and stack at fixed low virtual addresses, backed by physical pages no
-// other process can see. Two Espers can both run at the same VA yet have
-// completely separate memory.
+struct Esper;
+
+// PersonalReality (パーソナルリアリティ), as the programs of the native ABI have it: a few pages, all
+// of them there from the beginning, for the code and data of the program (28 KiB at most, at
+// kUserCodeBase) and its stack (16 KiB below kUserStackTop), and never any more. Nobody else has them,
+// not even a child: fork() copies them. (The Linux programs' is personal_reality_v2.hpp.)
+//
+// They are Esper::ttbr0, the table that leads to them, and Esper::space, the number by which the TLB
+// knows them (teleport.hpp).
 constexpr uint64_t kUserCodeBase = 0x10000;   // where a process's image loads
 constexpr uint64_t kUserStackTop = 0x40000;   // initial SP_EL0 (grows down)
 
-struct PersonalRealityV1 {
-    uint64_t ttbr0 = 0;       // physical address of the L1 table
-    uint64_t code_phys = 0;   // physical page backing kUserCodeBase (for `ps`)
-    uint32_t code_pages = 0;  // code pages mapped (so fork knows what to copy)
-    bool valid = false;
-};
-
-// Build a private address space for Esper `slot`, loading the flat program image
-// `image` (size `image_size`, already laid out at kUserCodeBase) into private
-// pages and mapping a stack. Returns a PersonalRealityV1 (valid=false on failure).
-PersonalRealityV1 personal_reality_build(uint32_t slot, const uint8_t *image,
-                                       uint64_t image_size);
-
-// Clone parent_slot's address space into child_slot (fork): copy the parent's
-// code+stack pages into the child slot's pool pages and build the child's page
-// tables mapping them at the same VAs. `code_pages` is the parent's code page
-// count. Eager whole-copy -- no sharing, so the child is fully independent.
-PersonalRealityV1 personal_reality_fork(uint32_t parent_slot, uint32_t child_slot,
-                                      uint32_t code_pages);
+// `e` has this program from now on, `size` bytes as they lie from kUserCodeBase on, and an empty stack.
+// false: it is too large, or there is no memory; then nothing has changed.
+bool personal_reality_build(Esper &e, const uint8_t *image, uint64_t size);
+// fork(): `child` has copies of the pages of `parent`, at the same addresses. false: there is no
+// memory for all of them. (Those that there are go with the child.)
+bool personal_reality_fork(const Esper &parent, Esper &child);
+// Where the byte at `va` lies. 0: there is nothing.
+uint64_t personal_reality_at(const Esper &e, uint64_t va);
+// The pages behind this table go, and the number; no other CPU uses them any more. (Nothing, if
+// the number is 0.)
+void personal_reality_drop(uint64_t ttbr0, uint32_t space);
 
 } // namespace index

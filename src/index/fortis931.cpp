@@ -1,8 +1,13 @@
 #include "index/fortis931.hpp"
+#include "arch/aarch64/cpu.hpp"
+#include "index/jikanwari.hpp"
+#include "index/last_order.hpp"
 
 #include "index/aiwass.hpp"
 #include "index/anti_skill.hpp"
+#include "index/capacity_down.hpp"
 #include "index/esper.hpp"
+#include "index/group.hpp"
 #include "index/linux_abi.hpp"
 #include "index/usermode.hpp"
 
@@ -10,315 +15,215 @@ namespace index {
 
 namespace {
 
-// If a signal interrupts a syscall that has parked the Esper (nanosleep,
-// wait4, console read, futex, ...), POSIX requires the syscall to return
-// -EINTR after the handler runs. We can't synthesise that at handler exit
-// time (rt_sigreturn restores the saved trap-frame regs, which were saved
-// before the syscall finished), so pre-set X0 = -EINTR on the saved context
-// before linux_deliver_signal copies it into the sigframe. Caller holds
-// g_esper_lock so this state mutation is atomic w.r.t. the picker on
-// other CPUs (otherwise a CPU might pick the Esper as ready between the
-// state-flip and the wait-predicate clears and observe inconsistent fields).
-// Wake an Esper parked in an interruptible syscall sleep (nanosleep/read/wait4/...)
-// so a signal can be delivered: flip it ready with regs[0] = -EINTR. Returns true
-// iff it actually woke such a sleeper (was `waiting` and not a stop-park) -- the
-// SIG_DFL stop path uses that to know it must convert the just-woken sleeper into
-// an in-place job-control stop rather than let it escape to userspace.
-bool prep_interrupt_wait_locked(Esper *e) {
-    if (e->state != EsperState::waiting) return false;
-    // Never disturb a process parked in a job-control or ptrace STOP: those aren't
-    // interruptible syscall sleeps -- their saved context (including regs[0]) must
-    // survive untouched until an explicit SIGCONT / tracer resume. A SIGCONT (or a
-    // deliverable SIGALRM) to a stopped process would otherwise clobber regs[0] here
-    // to -EINTR and corrupt the interrupted syscall's return value on resume. These
-    // wait-kinds are resumed only by their dedicated paths (kill_one_locked's SIGCONT
-    // branch / the tracer), so leaving them parked here is correct. Verified: the
-    // pre-fix kernel fails userprog/jobctl_regs.c (79 clobbered write() returns).
-    if (e->ipc_wait_kind == Esper::IpcWaitKind::JobStop ||
-        e->ipc_wait_kind == Esper::IpcWaitKind::PtraceStop) return false;
-    // [Fuse=KAZAKIRI] Interruption by park style:
-    //  - sigsuspend keeps its return-style contract: resume returns -EINTR
-    //    (its own handler/delivery sequencing lives in rt_sigsuspend).
-    //  - other RETURN-style sleeps (nanosleep / wait4 / waitid: elr points
-    //    after the svc, regs[0] is the return slot) are CONVERTED to a replay
-    //    (elr -= 4): the replayed svc hits the syscall-entry signal gate,
-    //    which runs the handler FIRST and then returns -EINTR or restarts per
-    //    SA_RESTART. The old regs[0]=-EINTR poke returned EINTR *before* the
-    //    handler had run (userspace saw the flag unset) -- and nanosleep sits
-    //    in the never-restart table, so the gate can't accidentally re-sleep
-    //    the full interval.
-    //  - REPLAY-style parks (ipc waits / pipe / futex: elr already rewound,
-    //    regs[0] is the syscall's FIRST ARG) are left untouched: the old
-    //    unconditional poke made the replayed read run read(-4) = EBADF. The
-    //    gate delivers for them on replay too.
-    // A second prep on the same Esper can't double-rewind: state is `ready`
-    // after the first, and the top-of-function waiting check bails.
-    if (e->wait_sigsuspend) {
-        e->regs[0] = static_cast<uint64_t>(-4); // -EINTR
-    } else if (e->ipc_wait_kind == Esper::IpcWaitKind::None &&
-               e->wait_pipe_idx < 0 && !e->wait_futex) {
-        e->elr -= 4; // return-style sleep -> replay; the entry gate delivers
+// ---- Job control: SIGCONT continues a process as a whole, whatever any thread blocks and
+// whether there is a handler (that is seen to separately). A stop that has not come into
+// effect everywhere is called off. Nothing happens to one that is not stopped.
+bool lies_with_process(const Esper &t) { return t.state == EsperState::waiting && t.ipc_wait_kind == Esper::IpcWaitKind::JobStop; }
+template <class F> void each_member_locked(const Group &g, F &&fn) {
+    for (Esper *t = g.tasks.first, *next; t != nullptr; t = next) {
+        next = t->in_group.after;
+        if (esper_task_alive(*t)) fn(*t);
     }
-    e->ipc_wait_kind = Esper::IpcWaitKind::None;
-    e->ipc_wait_id = -1;
-    e->wait_pipe_idx = -1;
-    e->wake_cntpct = 0; // any nanosleep deadline is moot once we EINTR
-    e->state = EsperState::ready;
-    return true;
+}
+void continue_process_locked(Group &g) {
+    bool stopped = g.all_stopped;
+    each_member_locked(g, [&stopped](Esper &t) {
+        t.job_pending_stop = 0;
+        t.puppet.may_stop = false;
+        stopped |= t.job_stopped;
+        t.job_stopped = false;
+        if (lies_with_process(t)) esper_publish_ready_locked(t); // it goes on where it has stopped
+    });
+    if (stopped) group_goes_on_locked(g);
+    // Only now: one that lies in the stop of the whole process tells its tracer at once that there is none any more.
+    each_member_locked(g, [](Esper &t) {
+        if (t.tracer != nullptr) mental_out_news_locked(t);
+    });
 }
 
-// One Esper's kill step under g_esper_lock. Returns the post-kill action:
-// signal handler delivered (target keeps running, no pipe release needed),
-// fatal teardown (parent wake recorded, caller must call release_esper_pipes
-// outside the lock), or no-op (already dead / invalid).
-//
-// [SkillOut] On the fatal branch the victim's mm + ELF images are STRIPPED into
-// `strip` under this same lock -- see skill_out_capture_locked -- but ONLY when
-// no cpu references the victim (esper_slot_in_use_locked gate; referenced
-// victims are left intact for the skill_out sweep). The caller must
-// skill_out_release(strip) outside the lock, next to its release_esper_pipes
-// pass; without that release a cross-CPU signal-kill leaked the victim's
-// PersonalReality + images forever (the killleak pool exhaustion: only the
-// VOLUNTARY exit paths ever freed them, and a signal-killed process never runs
-// its own exit).
-enum class KillAction { Delivered, Killed, Nothing };
+// ---- Who takes it. ----
+constexpr uint64_t kContinue = signal_bit(18), kStops = signal_bit(19) | signal_bit(20) | signal_bit(21) | signal_bit(22);
 
-KillAction kill_one_locked(Esper *t, int sig, bool woke_sleeper, SkillOut *strip) {
-    if (t == nullptr || t->state == EsperState::free ||
-        t->state == EsperState::exited || t->state == EsperState::faulted) {
-        return KillAction::Nothing;
+// Would it take this signal now (Linux wants_signal())? One that waits in sigtimedwait() for
+// it does, although it blocks it.
+bool takes_locked(const Esper &t, int sig) {
+    if (!esper_task_alive(t) || esper_lies_stopped(t)) return false;
+    return (signals_blocked(&t) & ~t.awaits & signal_bit(sig)) == 0;
+}
+
+// Who is woken for it: the one it was addressed to, the leader (it stands first), anybody, but rather one
+// that has nothing else to see to. (`had`: what was waiting for the process before.) nullptr: it
+// waits until somebody unblocks it.
+Esper *taker_locked(Esper &p, int sig, bool to_process, uint64_t had) {
+    if (!to_process) return takes_locked(p, sig) ? &p : nullptr;
+    Esper *any = nullptr;
+    const auto idle = [&any, sig, had](Esper &t) {
+        if (!takes_locked(t, sig)) return false;
+        if (any == nullptr) any = &t;
+        return !esper_sleeps_deep(t) &&
+               (t.state == EsperState::running || ((t.own.set | had) & ~signals_blocked(&t)) == 0);
+    };
+    if (idle(p)) return &p;
+    for (Esper *t = p.group->tasks.first; t != nullptr; t = t->in_group.after)
+        if (idle(*t)) return t;
+    return any;
+}
+
+// One thread of a process that stops as a whole, whatever it blocks: a sleeper stops where it is, and with SIGCONT
+// its call goes on; any other on its way out of the kernel.
+void stop_member_locked(Esper &m, int sig) {
+    if (lies_with_process(m)) return;
+    if (m.job_pending_stop == 0) m.job_pending_stop = static_cast<uint8_t>(sig);
+    if (m.tracer != nullptr) { // (it says so to its tracer, and does that outside of a call)
+        if (m.puppet.seized) mental_out_news_locked(m);
+        else esper_rouse_locked(m);
+        return;
     }
-    // sig 0 is a pure existence/permission probe: deliver nothing. The kill(2)
-    // dispatch short-circuits it before here, but killpg / any other caller must
-    // never let sig 0 fall through to the fatal branch below (which would set
-    // exit_code = 128 + 0 and terminate the target).
-    if (sig == 0) return KillAction::Nothing;
+    if (m.state != EsperState::waiting || esper_lies_stopped(m) || esper_sleeps_deep(m) || m.hardcap_park) return;
+    if (m.ipc_wait_kind == Esper::IpcWaitKind::Signals) return esper_rouse_locked(m); // (nothing that wakes a sigtimedwait() lets it go on)
+    if (m.abi != Abi::Linux && m.ipc_wait_kind == Esper::IpcWaitKind::None) m.elr -= 4; // (the only one that would have found its answer there)
+    esper_publish_ready_locked(m);
+    esper_stops_locked(m, m.job_pending_stop);
+}
 
-    // ---- Job control: SIGCONT resumes a job-stopped process, regardless of any
-    // handler (the handler is also delivered below). Also cancels a not-yet-applied
-    // pending stop (the SIGSTOP/SIGCONT race).
-    if (sig == 18 /*SIGCONT*/) {
-        if (t->job_pending_stop != 0) t->job_pending_stop = 0;
-        if (t->job_stopped) {
-            t->job_stopped = false;
-            t->job_stop_reported = false;
-            t->job_continued = true;
-            t->ipc_wait_kind = Esper::IpcWaitKind::None;
-            t->ipc_wait_id = -1;
-            t->state = EsperState::ready; // resume from its saved context
-            // Report WIFCONTINUED to a WCONTINUED-blocked parent.
-            Esper *p = (t->parent >= 0) ? esper_at(static_cast<uint32_t>(t->parent)) : nullptr;
-            if (p != nullptr && p->state == EsperState::waiting && p->wait_pipe_idx < 0 &&
-                p->ipc_wait_kind == Esper::IpcWaitKind::None && !p->wait_futex &&
-                p->wake_cntpct == 0 && (p->wait4_options & 8 /*WCONTINUED*/)) {
-                t->job_continued = false;
-                p->regs[0] = t->pid;
-                p->wait_status_is_cont = true;
-                p->has_pending_status = (p->wait_status_ptr != 0);
-                p->state = EsperState::ready;
-            }
+// ---- Sending. ----
+// Its default action writes a core file, so whoever takes it has to do that itself.
+bool leaves_core(int sig) {
+    constexpr uint64_t kCore = signal_bit(3) | signal_bit(4) | signal_bit(5) | signal_bit(6) | signal_bit(7) | signal_bit(8) | signal_bit(11) |
+                               signal_bit(24) | signal_bit(25) | signal_bit(31);
+    return (kCore & signal_bit(sig)) != 0;
+}
+
+// [CapacityDown] Post, then take: a signal goes into the store of the task or of the process
+// (Linux prepare_signal(), __send_signal_locked(), complete_signal()), and one that would take
+// it is woken. Everything else is done by that one, on its own CPU, when it comes by: enter the
+// handler, tell its tracer, write a core file (capacity_down.cpp). Only what needs no doing by
+// anybody happens here: SIGKILL, a default action that just ends or stops the process, and
+// continuing it.
+// `one_of_many`: others get it, too. The child that this process is just making was meant then: it has been there since
+// somebody called clone(), if anybody asks its parent (Linux struct multiprocess_signals).
+Sent send_locked(Esper *to, int sig, const SigOrigin *from, bool to_process, SignalEntry *brought = nullptr, bool one_of_many = false) {
+    if (to == nullptr || !esper_task_alive(*to)) return Sent::gone;
+    if (sig == 0) return Sent::done;
+    Esper &p = *to;
+    Group &g = *p.group;
+    if (g.ending && sig != 9) return Sent::done; // (it is about to end: Linux prepare_signal())
+    const uint64_t bit = signal_bit(sig);
+    const bool stop = (bit & kStops) != 0, only = sig == 9 || sig == 19;
+    // Stopping and continuing cancel each other, whoever blocks or ignores them.
+    if (stop) signals_forget_locked(g, kContinue);
+    if (sig == 18) {
+        signals_forget_locked(g, kStops);
+        continue_process_locked(g);
+    }
+    const bool native = p.abi != Abi::Linux;
+    const uint64_t handler = native || only ? 0 : esper_sigh(&p)->sig_handler[sig];
+    const bool nothing = handler == 1 || (handler == 0 && signal_idle(sig));
+    const bool guarded = signal_guarded(p);
+    // Ignored: it is not even kept, unless it is blocked now -- by the time it is not, somebody
+    // may want it -- or a tracer wants to see it.
+    if (((native ? 0 : signals_blocked(&p)) & bit) == 0 && (p.tracer == nullptr || sig == 9)) {
+        const bool forced = from == nullptr || from->code == 0x80 /*SI_KERNEL*/ || from->above;
+        if (nothing || (guarded && handler == 0 && (&g == number_root().first || !(only && forced)))) return Sent::done;
+    }
+    if (one_of_many && g.making != 0) {
+        const uint64_t against = sig == 18 ? kStops : stop ? kContinue : 0;
+        for (Esper *t = g.tasks.first; t != nullptr; t = t->in_group.after)
+            if (t->making_process) t->for_child = (t->for_child & ~against) | bit;
+    }
+    if (sig == 9) {
+        group_die_locked(g, 128 + 9, 9);
+        return Sent::done;
+    }
+    if (native) { // (it has no way to take one)
+        if (stop) fortis931_stop_process_locked(g, sig);
+        else group_die_locked(g, 128 + sig, sig);
+        return Sent::done;
+    }
+    SignalsWaiting &at = to_process ? g.signals : p.own;
+    const uint64_t had = g.signals.set;
+    if (!signal_post_locked(&p, to_process, sig, from, brought)) return Sent::full;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); // against signals_block() without the lock: one of the two sees the other
+    Esper *t = taker_locked(p, sig, to_process, had);
+    if (t != nullptr && handler == 0 && p.tracer == nullptr && t->tracer == nullptr) {
+        const bool awaited = (t->awaits & bit) != 0;
+        if (guarded && !only && !awaited) {
+            signals_drop_locked(at, bit);
+            return Sent::done;
         }
-        // fall through to deliver a SIGCONT handler, if one is installed.
-    }
-
-    if (t->abi == Abi::Linux && linux_deliver_signal_locked(t, sig, nullptr)) {
-        return KillAction::Delivered;
-    }
-
-    // SIG_DFL job-control stop signals: post a stop the target applies at its next
-    // syscall-return drain (job_control_check_stop), NOT the Fatal path. The caller
-    // prep_interrupt_wait'd the target so a blocking syscall wakes -> reaches it.
-    if (sig == 19 /*SIGSTOP*/ || sig == 20 /*SIGTSTP*/ ||
-        sig == 21 /*SIGTTIN*/ || sig == 22 /*SIGTTOU*/) {
-        if (t->job_pending_stop == 0) t->job_pending_stop = static_cast<uint8_t>(sig);
-        // If prep_interrupt_wait just pulled the target OUT of an interruptible
-        // sleep (nanosleep/read/wait4), it is now `ready` with regs[0] = -EINTR and
-        // would resume straight to userspace via load_ctx -- bypassing the syscall-
-        // return drain where job_control_check_stop lives. The posted stop would
-        // then silently vanish: e.g. `sleep 100` returns EINTR and exits instead of
-        // stopping, so a following `kill -CONT` finds no process. Park it as a job-
-        // control stop in place NOW, reusing the context the sleep already saved
-        // (whose elr encodes the right resume: nanosleep -> return EINTR, a rewound
-        // read/wait4 svc -> replay), so it stays stopped until an explicit SIGCONT.
-        if (woke_sleeper) {
-            t->job_pending_stop = 0; // applied here, not deferred to a drain
-            job_control_park_fields_locked(t, sig);
+        if (stop && !awaited) {
+            signals_drop_locked(at, bit);
+            if (!group_stop_refused_locked(g, sig)) fortis931_stop_process_locked(g, sig);
+            return Sent::done;
         }
-        return KillAction::Delivered;
+        if (!stop && !nothing && !leaves_core(sig) && !(awaited && (t->sig_mask & bit) != 0)) {
+            group_die_locked(g, 128 + sig, sig);
+            return Sent::done;
+        }
     }
-    if (sig == 18 /*SIGCONT, no handler*/) return KillAction::Delivered; // default-ignore
-
-    // Fatal: record exit, wake a wait4-blocked parent, leave pipe cleanup
-    // for the caller to do outside the lock (pipe-side wake takes the lock
-    // itself and we mustn't re-enter).
-    t->exit_code = 128 + sig;
-    t->term_signal = sig; // killed by signal -> WIFSIGNALED in the parent's wait
-    t->state = EsperState::exited;
-    t->wait_pipe_idx = -1;
-
-    // [SkillOut] Strip the victim's mm + images NOW, under the lock -- but ONLY
-    // if NO cpu references the slot (no scheduler claim, no hardware-execution
-    // truth). A referenced victim may be mid-EL1-syscall dereferencing its own
-    // e->mm (execve's unlocked mm swap!), ghost-executing at EL0 until its
-    // core's next tick, or inside a claim-to-resume window whose load_ctx is
-    // about to touch e->mm -- stripping any of those is a null-deref/UAF. Such
-    // victims keep their fields; the skill_out sweep reclaims them within a
-    // few ticks once the dead-cur cure drains their references. This gate also
-    // subsumes the self-kill case (the killer's own core references itself).
-    // An UNREFERENCED victim (parked/ready -- the killleak fork+pause() case)
-    // is stripped immediately: capture must precede the parent notification
-    // below, which may auto-reap the slot (state=free) for a concurrent
-    // esper_create to recycle the moment the lock drops.
-    if (strip != nullptr && !esper_slot_in_use_locked(esper_index(t))) {
-        skill_out_capture_locked(t, strip);
-    }
-
-    // Reparent the victim's children to init + reap its unreaped zombie
-    // children, exactly like every voluntary/fault death path. Without this a
-    // killed forking parent left children with a dangling parent index
-    // (misdirected wait4/SIGCHLD once the slot recycles) and leaked each
-    // zombie child's slot forever.
-    esper_reparent_children_locked(esper_index(t));
-
-    // Notify the parent via the ONE canonical path (esper.cpp). It wakes only a
-    // genuine wait4 waiter (matching wait4's pid arg), else delivers SIGCHLD so a
-    // ppoll-parked reaper like sshd learns of the death -- and never touches a
-    // parent parked in nanosleep/futex/IPC/sigsuspend or a ptrace stop. The old
-    // inline block here used a looser predicate (only excluded PtraceStop), so it
-    // clobbered such a blocker's regs[0] with the child pid and reaped the child
-    // with no real wait(); it also skipped SIGCHLD delivery entirely. Verified:
-    // pre-fix, userprog/jobreap.c fails (nanosleep returns child pid, waitpid ECHILD).
-    esper_notify_parent_of_exit_locked(*t);
-    return KillAction::Killed;
+    // Who reads the process's signals from a descriptor looks again.
+    (void)item_ring_locked(bell_of(Thing::signals, g.identity), kHearIn);
+    if (t != nullptr) esper_rouse_locked(*t);
+    return Sent::done;
 }
 
 } // namespace
 
-int fortis931_kill_pgrp(uint32_t pgrp, int sig) {
-    if (pgrp == 0) return 0;
+void esper_rouse_locked(Esper &t) {
+    if (t.state == EsperState::running) return esper_kick_cpus(esper_cpus_of_locked(t));
+    if (t.state != EsperState::waiting || esper_lies_stopped(t) || esper_sleeps_deep(t) || t.hardcap_park) return;
+    t.svc.struck = true;
+    esper_publish_ready_locked(t);
+}
+
+void fortis931_stop_process_locked(Group &g, int sig) {
+    each_member_locked(g, [sig](Esper &m) { stop_member_locked(m, sig); });
+    esper_kick_cpus(esper_cpus_of_locked(g));
+}
+
+Sent fortis931_send_process_locked(Group &g, int sig, Esper *preferred, const SigOrigin *origin, SignalEntry *brought, bool one_of_many) {
+    if (preferred != nullptr && (preferred->group != &g || !esper_task_alive(*preferred))) preferred = nullptr;
+    return send_locked(preferred != nullptr ? preferred : group_member_locked(g), sig, origin, /*to_process=*/true, brought, one_of_many);
+}
+bool fortis931_kill_process_locked(Group &g, int sig, Esper *preferred, const SigOrigin *origin) {
+    return fortis931_send_process_locked(g, sig, preferred, origin) != Sent::gone;
+}
+Sent fortis931_send_thread_locked(Esper &t, int sig, const SigOrigin *origin, SignalEntry *brought) {
+    return send_locked(&t, sig, origin, /*to_process=*/false, brought);
+}
+
+int fortis931_kill_pgrp_locked(Number &pgrp, int sig) {
+    // (None of them is gone at once: whoever is ended is there until nothing is left of it.)
     int n = 0;
-    // Hold g_esper_lock across the whole pgrp scan so the kill of each
-    // member is atomic w.r.t. SMP scheduling decisions. release_esper_pipes
-    // calls wake_pipe_* which also takes the lock; we defer the pipe
-    // cleanup to a second pass with the lock released. The targets are
-    // already state=exited by then, so no other CPU runs them and the fd
-    // writes can't race.
-    Esper *to_release[kMaxEspers] = {};
-    SkillOut to_strip[kMaxEspers] = {};
-    uint32_t to_release_n = 0;
-    {
-        const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
-        for (uint32_t i = 0; i < kMaxEspers; ++i) {
-            Esper *e = esper_at(i);
-            if (e == nullptr || e->pgrp != pgrp) continue;
-            if (e->state == EsperState::free ||
-                e->state == EsperState::exited ||
-                e->state == EsperState::faulted) {
-                continue;
-            }
-            const bool woke = prep_interrupt_wait_locked(e);
-            // [SkillOut] This pgrp path runs from PL011 RX IRQ context
-            // (Ctrl-C/Ctrl-Z), but the strip gate makes that safe: only an
-            // UNREFERENCED victim is captured (a parked `sleep 100`), so the
-            // release below never spins the off-core barrier -- and page frees
-            // from EL1 IRQ-masked context match the OOM-kill precedent. A
-            // victim running on some core (including the fg process this very
-            // IRQ interrupted) is deferred to the skill_out sweep. Pre-fix,
-            // Ctrl-C on a handler-less fg process leaked its whole space.
-            const KillAction act = kill_one_locked(e, sig, woke, &to_strip[to_release_n]);
-            if (act == KillAction::Delivered || act == KillAction::Killed) {
-                ++n;
-            }
-            if (act == KillAction::Killed) {
-                to_release[to_release_n++] = e;
-                esper_detach_tracees_locked(static_cast<int>(i)); // dying tracer -> don't orphan tracees
-            }
-        }
-        anti_skill_unlock_irqrestore(g_esper_lock, flags);
-    }
-    for (uint32_t i = 0; i < to_release_n; ++i) {
-        release_esper_pipes(to_release[i]);
-        skill_out_release(to_strip[i]);
-    }
+    for (Group *g = pgrp.group.first; g != nullptr; g = g->in_pgrp.after)
+        if (fortis931_send_process_locked(*g, sig, nullptr, nullptr, nullptr, /*one_of_many=*/true) != Sent::gone) ++n;
+    return n;
+}
+int fortis931_kill_pgrp(Number *pgrp, int sig) {
+    if (pgrp == nullptr) return 0;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const int n = fortis931_kill_pgrp_locked(*pgrp, sig);
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    if (n != 0) esper_kick_secondaries(); // whom it woke may run elsewhere
     return n;
 }
 
-bool fortis931_kill(int target_slot, int sig) {
-    if (target_slot < 0) return false;
-    Esper *t = esper_at(static_cast<uint32_t>(target_slot));
-    if (t == nullptr) return false;
-
-    KillAction act;
-    SkillOut strip; // [SkillOut] fatal-kill capture (filled under the lock)
-    {
-        const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
-        // Wake a parked target so a CAUGHT signal actually interrupts its blocking
-        // syscall (nanosleep/wait4/read): kill_one_locked only QUEUES a handler
-        // signal (frame==null), and previously only kill_pgrp (Ctrl-C) woke the
-        // target -- so a plain kill(pid, SIGUSR1) to a sleeping process never
-        // interrupted it. With the wake, the target re-runs and delivers the
-        // handler (nanosleep_park's signal-check). SIG_DFL signals are terminated
-        // by kill_one_locked regardless, so the wake is harmless for those.
-        const bool woke = prep_interrupt_wait_locked(t);
-        act = kill_one_locked(t, sig, woke, &strip);
-        if (act == KillAction::Killed) {
-            esper_detach_tracees_locked(target_slot); // dying tracer -> don't orphan tracees
-        }
-        anti_skill_unlock_irqrestore(g_esper_lock, flags);
+void signals_retarget_locked(Esper *e, uint64_t which) {
+    uint64_t left = signals_of_process(e).set & which;
+    if (left == 0 || group_member_locked(*e->group, e) == nullptr) return;
+    for (; left != 0; left &= left - 1) {
+        const int sig = __builtin_ctzll(left) + 1;
+        if (Esper *t = taker_locked(*e, sig, true, 0); t != nullptr && t != e) esper_rouse_locked(*t);
     }
-    if (act == KillAction::Killed) {
-        release_esper_pipes(t); // safe outside lock: target is exited
-        // [SkillOut] Free the captured mm + images (the cross-kill leak). May
-        // spin up to one tick if a core is still ghost-executing the victim --
-        // the esper_preempt dead-cur cure guarantees that core leaves the mm at
-        // its next 100 Hz tick, so the barrier always terminates promptly.
-        skill_out_release(strip);
-    }
-    return act != KillAction::Nothing;
 }
 
-// Driven by the cpu-0 100 Hz wake_sleepers (caller holds g_esper_lock): raise
-// SIGALRM on every Esper whose setitimer(ITIMER_REAL) deadline has passed, then
-// re-arm (interval) or disarm (one-shot). Mark sig_pending + (when SIGALRM is
-// unmasked) prep_interrupt_wait_locked to wake a parked target -- the SAME async
-// path kill uses; nanosleep_park's signal-check then builds the handler frame. Not
-// kill_one_locked (its SIG_DFL-terminate branch needs post-lock pipe cleanup we
-// can't do here -- so an uncaught SIGALRM stays pending; alarm()-without-handler
-// termination is a documented partial, callers normally install a handler).
+// CPU 0, whenever it looks for sleepers whose time has come: so do timers that have run out.
+// Caller holds g_esper_lock.
 void fortis931_itimer_tick_locked() {
-    uint64_t now = 0;
-    asm volatile("mrs %0, cntpct_el0" : "=r"(now));
-    const uint64_t alrm_bit = 1ULL << (14 - 1); // SIGALRM
-    for (uint32_t i = 0; i < kMaxEspers; ++i) {
-        Esper *e = esper_at(i);
-        if (e == nullptr || e->itimer_real_deadline == 0) continue;
-        if (e->state == EsperState::free || e->state == EsperState::exited ||
-            e->state == EsperState::faulted) {
-            e->itimer_real_deadline = 0; // dead process -> disarm
-            continue;
-        }
-        if (now < e->itimer_real_deadline) continue;
-        if (e->itimer_real_interval != 0) {
-            const uint64_t missed = (now - e->itimer_real_deadline) / e->itimer_real_interval + 1;
-            e->itimer_real_deadline += missed * e->itimer_real_interval;
-        } else {
-            e->itimer_real_deadline = 0;
-        }
-        e->sig_pending |= alrm_bit; // pending even if masked (delivers on unblock)
-        if (!(e->sig_mask & alrm_bit)) {
-            prep_interrupt_wait_locked(e); // deliverable -> wake a parked target
-        }
-    }
-    // Tick-based CPU accounting: credit each running process one 100Hz tick of
-    // CPU time. This tick is cpu0-gated, so every per-CPU runner is counted once
-    // per tick. Feeds top/htop %CPU, getrusage, times, /proc/<pid>/stat. The
-    // user/sys split isn't tracked here (all reported as utime) -- enough for %CPU.
-    for (uint32_t c = 0; c < 8 /*kMaxCpus*/; ++c) {
-        const int r = esper_running_on(c); // bounds-checks cpu internally
-        if (r < 0) continue;
-        Esper *re = esper_at(static_cast<uint32_t>(r));
-        if (re != nullptr) re->cpu_ticks++;
-    }
+    const uint64_t now = arch::counter();
+    group_alarms_locked(now);   // setitimer(ITIMER_REAL)
+    jikanwari_tick_locked(now); // [Jikanwari] POSIX timers
+    scan_limits_locked();       // [SystemScan] and those that count a process's CPU time
 }
 
 } // namespace index

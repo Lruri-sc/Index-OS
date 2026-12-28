@@ -1,4 +1,5 @@
 #include "drivers/artificial_heaven_canvas.hpp"
+#include "index/mmio.hpp"
 
 namespace index::drivers {
 
@@ -24,7 +25,7 @@ void draw_index_glyph(const ArtificialHeavenCanvas &canvas) {
         return;
     }
 
-    auto *pixels = reinterpret_cast<volatile uint32_t *>(canvas.base);
+    auto *pixels = reinterpret_cast<volatile uint32_t *>(canvas.base | mmio::g_mmio_offset);
     const uint32_t max_y = canvas.height < 240 ? canvas.height : 240;
     uint32_t max_x = canvas.width < 640 ? canvas.width : 640;
     const uint32_t words_per_row = canvas.stride / 4;

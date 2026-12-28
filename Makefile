@@ -48,7 +48,9 @@ LD := $(LLD_PREFIX)ld.lld
 endif
 endif
 
-ARCH_FLAGS := --target=aarch64-none-elf -march=armv8-a -mgeneral-regs-only -mstrict-align
+# -ffixed-x18: no compiled kernel code uses x18, so the EL1 fault-recovery stub
+# (el1_sync_entry) may return through it without an eret.
+ARCH_FLAGS := --target=aarch64-none-elf -march=armv8-a -mgeneral-regs-only -mstrict-align -ffixed-x18
 COMMON_FLAGS := $(ARCH_FLAGS) -ffreestanding -fno-stack-protector -fno-pic -fno-jump-tables -Wall -Wextra
 DEPFLAGS := -MMD -MP
 CXXFLAGS := $(COMMON_FLAGS) $(DEPFLAGS) -std=c++20 -O2 -g -fno-exceptions -fno-rtti -fno-use-cxa-atexit -nostdinc++ -Isrc
@@ -65,7 +67,7 @@ ASM_OBJS := $(ASM_SRCS:%.S=$(BUILD_DIR)/%.o)
 OBJS := $(BOOT_OBJ) $(ASM_OBJS) $(CPP_OBJS)
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean check-tools check-qemu run-utm run-qemu run-qemu-disk run-qemu-fat run-qemu-fat-pci run-qemu-net utm-args qemu-args dist utm-instructions
+.PHONY: all clean check-tools check-qemu run-utm run-qemu run-qemu-disk run-qemu-fat run-qemu-fat-pci run-qemu-net release-check utm-args qemu-args dist utm-instructions
 
 all: $(BUILD_DIR)/Image
 
@@ -283,6 +285,10 @@ $(BUILD_DIR)/killleak.elf: userprog/killleak.c | $(BUILD_DIR)
 	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
 	$(STRIP) $@
 
+$(BUILD_DIR)/shmsplit.elf: userprog/shmsplit.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
 # EINTR-semantics suite (item ②: prep_interrupt / blocking-loop rework).
 $(BUILD_DIR)/eintrread.elf: userprog/eintrread.c | $(BUILD_DIR)
 	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
@@ -292,11 +298,512 @@ $(BUILD_DIR)/restartread.elf: userprog/restartread.c | $(BUILD_DIR)
 	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
 	$(STRIP) $@
 
+# SIGXFSZ / RLIMIT_FSIZE semantics (write, writev, pwrite, truncate, fallocate).
+$(BUILD_DIR)/xfsz.elf: userprog/xfsz.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
 $(BUILD_DIR)/eintrkill.elf: userprog/eintrkill.c | $(BUILD_DIR)
 	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
 	$(STRIP) $@
 
 $(BUILD_DIR)/ppollintr.elf: userprog/ppollintr.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ppollmask.elf: userprog/ppollmask.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/sigdisp.elf: userprog/sigdisp.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/nssleep.elf: userprog/nssleep.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/waitsem.elf: userprog/waitsem.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/bsleepreview.elf: userprog/bsleepreview.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/b_wait_review.elf: userprog/b_wait_review.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/csignalfd.elf: userprog/csignalfd.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/csigsuspend.elf: userprog/csigsuspend.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/csuspendtrace.elf: userprog/csuspendtrace.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/csigtimedwait.elf: userprog/csigtimedwait.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ctimedtrace.elf: userprog/ctimedtrace.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ctimedexit.elf: userprog/ctimedexit.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/cptracereturn.elf: userprog/cptracereturn.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/cchildwait.elf: userprog/cchildwait.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/cchildtrace.elf: userprog/cchildtrace.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/cchildintr.elf: userprog/cchildintr.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/dtgclone.elf: userprog/dtgclone.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/dtgexit.elf: userprog/dtgexit.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/yieldfair.elf: userprog/yieldfair.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/sigframefail.elf: userprog/sigframefail.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/dtgexec.elf: userprog/dtgexec.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/rocopy.elf: userprog/rocopy.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/uarace.elf: userprog/uarace.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/futextime.elf: userprog/futextime.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/unixsr.elf: userprog/unixsr.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/pageprot.elf: userprog/pageprot.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/sigctx.elf: userprog/sigctx.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/fdflags.elf: userprog/fdflags.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/filepos.elf: userprog/filepos.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/openfile.elf: userprog/openfile.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/fileperm.elf: userprog/fileperm.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/sigsend.elf: userprog/sigsend.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/tcpsock.elf: userprog/tcpsock.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/tcpflow.elf: userprog/tcpflow.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/trifles.elf: userprog/trifles.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/writeall.elf: userprog/writeall.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/namedpipe.elf: userprog/namedpipe.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ptimer.elf: userprog/ptimer.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/nbconnect.elf: userprog/nbconnect.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/idlewake.elf: userprog/idlewake.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/polltime.elf: userprog/polltime.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/tcporder.elf: userprog/tcporder.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/smpsleep.elf: userprog/smpsleep.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/largefile.elf: userprog/largefile.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/rnsafe.elf: userprog/rnsafe.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/socktimeo.elf: userprog/socktimeo.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/sigready.elf: userprog/sigready.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/busywake.elf: userprog/busywake.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/tmplink.elf: userprog/tmplink.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/epedge.elf: userprog/epedge.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ttymin.elf: userprog/ttymin.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/evcount.elf: userprog/evcount.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/epwatch.elf: userprog/epwatch.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/tfdtime.elf: userprog/tfdtime.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/idleclaim.elf: userprog/idleclaim.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/idleclock.elf: userprog/idleclock.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ttycanon.elf: userprog/ttycanon.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ttyecho.elf: userprog/ttyecho.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ttyflow.elf: userprog/ttyflow.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/pollargs.elf: userprog/pollargs.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/pollleft.elf: userprog/pollleft.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/sockinfo.elf: userprog/sockinfo.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/peercred.elf: userprog/peercred.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/msgio.elf: userprog/msgio.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/sockbatch.elf: userprog/sockbatch.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/sockname.elf: userprog/sockname.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/bigrange.elf: userprog/bigrange.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/maprace.elf: userprog/maprace.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/outside.elf: userprog/outside.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/hostfile.elf: userprog/hostfile.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/pinned.elf: userprog/pinned.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/napping.elf: userprog/napping.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/keepsword.elf: userprog/keepsword.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/chance.elf: userprog/chance.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/puppet.elf: userprog/puppet.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/hungry.elf: userprog/hungry.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/inkwell.elf: userprog/inkwell.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/thousands.elf: userprog/thousands.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/manymaps.elf: userprog/manymaps.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/courier.elf: userprog/courier.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/fdtable.elf: userprog/fdtable.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/plenty.elf: userprog/plenty.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/rumour.elf: userprog/rumour.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/atonce.elf: userprog/atonce.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/wakes.elf: userprog/wakes.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/evenly.elf: userprog/evenly.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/bigfile.elf: userprog/bigfile.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/links.elf: userprog/links.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/railgun.elf: userprog/railgun.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/tracewait.elf: userprog/tracewait.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/sigshare.elf: userprog/sigshare.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -fno-omit-frame-pointer -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/sockfile.elf: userprog/sockfile.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/traps.elf: userprog/traps.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/endymion.elf: userprog/endymion.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/reach.elf: userprog/reach.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/identity.elf: userprog/identity.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/sysvipc.elf: userprog/sysvipc.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/proctell.elf: userprog/proctell.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/cputime.elf: userprog/cputime.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/staticpie.elf: userprog/staticpie.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -fPIE -pie
+	$(STRIP) $@
+
+$(BUILD_DIR)/fdnames.elf: userprog/fdnames.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/execargs.elf: userprog/execargs.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ttyjobs.elf: userprog/ttyjobs.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/manynames.elf: userprog/manynames.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/crowd.elf: userprog/crowd.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/hangup.elf: userprog/hangup.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/exitorder.elf: userprog/exitorder.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/stillwait.elf: userprog/stillwait.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/tracebusy.elf: userprog/tracebusy.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/mapshare.elf: userprog/mapshare.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/nestsock.elf: userprog/nestsock.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/clockread.elf: userprog/clockread.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/ownspace.elf: userprog/ownspace.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/mapcalls.elf: userprog/mapcalls.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $< -lpthread
+	$(STRIP) $@
+
+$(BUILD_DIR)/ptracestep.elf: userprog/ptracestep.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ctty.elf: userprog/ctty.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/pathways.elf: userprog/pathways.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/trespass.elf: userprog/trespass.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/diskrace.elf: userprog/diskrace.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/filelock.elf: userprog/filelock.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/tcpclose.elf: userprog/tcpclose.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/eintrsure.elf: userprog/eintrsure.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/sockfull.elf: userprog/sockfull.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/pipefit.elf: userprog/pipefit.c | $(BUILD_DIR)
 	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
 	$(STRIP) $@
 
@@ -317,6 +824,38 @@ $(BUILD_DIR)/ovldir.elf: userprog/ovldir.c | $(BUILD_DIR)
 	$(STRIP) $@
 
 $(BUILD_DIR)/ftrunc.elf: userprog/ftrunc.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/trunczero.elf: userprog/trunczero.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/jptest.elf: userprog/jptest.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/ptysig.elf: userprog/ptysig.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/clonefd.elf: userprog/clonefd.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/clonesig.elf: userprog/clonesig.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/sigrest.elf: userprog/sigrest.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/userstr.elf: userprog/userstr.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/clonelife.elf: userprog/clonelife.c | $(BUILD_DIR)
 	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
 	$(STRIP) $@
 
@@ -370,6 +909,19 @@ $(BUILD_DIR)/segvloop.elf: userprog/segvloop.c | $(BUILD_DIR)
 
 # AF_UNIX channel shared-fd SPSC regression (imaginary_number_channel g_chan_lock).
 $(BUILD_DIR)/chanspsc.elf: userprog/chanspsc.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+# AF_UNIX and IPv4 port namespace concurrency regression.
+$(BUILD_DIR)/nsrace.elf: userprog/nsrace.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/antspsc.elf: userprog/antspsc.c | $(BUILD_DIR)
+	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
+	$(STRIP) $@
+
+$(BUILD_DIR)/anttcp.elf: userprog/anttcp.c | $(BUILD_DIR)
 	$(ZIG) cc -target aarch64-linux-musl -static -Os -o $@ $<
 	$(STRIP) $@
 
@@ -588,7 +1140,7 @@ check-zig:
 # Lateran filesystem has real files to read, including the user ELFs.
 FATDISK ?= $(BUILD_DIR)/fat.img
 $(FATDISK): tools/mkfatfs.py $(BUILD_DIR)/init.elf $(BUILD_DIR)/spin.elf \
-            $(BUILD_DIR)/komoe.elf $(BUILD_DIR)/forkdemo.elf $(BUILD_DIR)/wc.elf \
+            $(BUILD_DIR)/komoe.elf $(BUILD_DIR)/forkdemo.elf $(BUILD_DIR)/lastorder.elf $(BUILD_DIR)/wc.elf \
             $(BUILD_DIR)/looper.elf $(BUILD_DIR)/hellolinux.elf $(BUILD_DIR)/hellohi.elf \
             $(BUILD_DIR)/auxvdump.elf $(BUILD_DIR)/hellomusl.elf \
             $(BUILD_DIR)/hellodyn.elf $(BUILD_DIR)/ld-musl.so \
@@ -599,6 +1151,7 @@ $(FATDISK): tools/mkfatfs.py $(BUILD_DIR)/init.elf $(BUILD_DIR)/spin.elf \
             $(BUILD_DIR)/dirtest.elf | $(BUILD_DIR)
 	python3 tools/mkfatfs.py $@ INIT.ELF=$(BUILD_DIR)/init.elf SPIN.ELF=$(BUILD_DIR)/spin.elf \
 		KOMOE.ELF=$(BUILD_DIR)/komoe.elf FORKDEMO.ELF=$(BUILD_DIR)/forkdemo.elf \
+		LASTORD.ELF=$(BUILD_DIR)/lastorder.elf \
 		WC.ELF=$(BUILD_DIR)/wc.elf LOOPER.ELF=$(BUILD_DIR)/looper.elf \
 		HELLOLX.ELF=$(BUILD_DIR)/hellolinux.elf HELLOHI.ELF=$(BUILD_DIR)/hellohi.elf \
 		AUXV.ELF=$(BUILD_DIR)/auxvdump.elf HMUSL.ELF=$(BUILD_DIR)/hellomusl.elf \
@@ -629,8 +1182,11 @@ $(EXT2DISK): $(BUILD_DIR)/ld-musl.so $(BUILD_DIR)/hellodyn.elf $(BUILD_DIR)/catf
              $(BUILD_DIR)/argvecho.elf $(BUILD_DIR)/udpecho.elf $(BUILD_DIR)/tcpclient.elf \
              $(BUILD_DIR)/tcpserver.elf $(BUILD_DIR)/hellocxx.elf \
              $(BUILD_DIR)/dlopentest.elf \
-             $(BUILD_DIR)/scmtest.elf $(BUILD_DIR)/afunix_dgram.elf $(BUILD_DIR)/jobctl_regs.elf $(BUILD_DIR)/jobreap.elf $(BUILD_DIR)/jobstop.elf $(BUILD_DIR)/fixups.elf $(BUILD_DIR)/shmleak.elf $(BUILD_DIR)/cpustop.elf $(BUILD_DIR)/fmshare.elf $(BUILD_DIR)/semtest.elf $(BUILD_DIR)/dirx.elf $(BUILD_DIR)/netnslo.elf $(BUILD_DIR)/cpucap.elf $(BUILD_DIR)/netnsport.elf $(BUILD_DIR)/iocap.elf $(BUILD_DIR)/sysfs.elf $(BUILD_DIR)/hardcap.elf $(BUILD_DIR)/nssetns.elf $(BUILD_DIR)/vethpair.elf $(BUILD_DIR)/vethtcp.elf $(BUILD_DIR)/vethnl.elf $(BUILD_DIR)/vethnlw.elf $(BUILD_DIR)/v6nat.elf $(BUILD_DIR)/ping6.elf $(BUILD_DIR)/v6tcp.elf $(BUILD_DIR)/v6tcpw.elf $(BUILD_DIR)/v6pkt.elf $(BUILD_DIR)/ovl.elf $(BUILD_DIR)/ovldir.elf $(BUILD_DIR)/ftrunc.elf $(BUILD_DIR)/vethnsfd.elf $(BUILD_DIR)/elfguard.elf $(BUILD_DIR)/killleak.elf $(BUILD_DIR)/renamedir.elf $(BUILD_DIR)/ptracecow.elf $(BUILD_DIR)/tlstest.elf $(BUILD_DIR)/tlsverify.elf $(BUILD_DIR)/rtsig.elf $(BUILD_DIR)/mpcow.elf $(BUILD_DIR)/rngrace.elf $(BUILD_DIR)/segvloop.elf $(BUILD_DIR)/chanspsc.elf $(BUILD_DIR)/ptyspsc.elf $(BUILD_DIR)/udploop.elf $(BUILD_DIR)/udpsrv.elf $(BUILD_DIR)/sigstat.elf \
-             userprog/libstdc++.so.6 userprog/libgcc_s.so.1 | $(BUILD_DIR)
+             $(BUILD_DIR)/scmtest.elf $(BUILD_DIR)/afunix_dgram.elf $(BUILD_DIR)/jobctl_regs.elf $(BUILD_DIR)/jobreap.elf $(BUILD_DIR)/jobstop.elf $(BUILD_DIR)/fixups.elf $(BUILD_DIR)/shmleak.elf $(BUILD_DIR)/cpustop.elf $(BUILD_DIR)/fmshare.elf $(BUILD_DIR)/semtest.elf $(BUILD_DIR)/dirx.elf $(BUILD_DIR)/netnslo.elf $(BUILD_DIR)/cpucap.elf $(BUILD_DIR)/netnsport.elf $(BUILD_DIR)/iocap.elf $(BUILD_DIR)/sysfs.elf $(BUILD_DIR)/hardcap.elf $(BUILD_DIR)/nssetns.elf $(BUILD_DIR)/vethpair.elf $(BUILD_DIR)/vethtcp.elf $(BUILD_DIR)/vethnl.elf $(BUILD_DIR)/vethnlw.elf $(BUILD_DIR)/v6nat.elf $(BUILD_DIR)/ping6.elf $(BUILD_DIR)/v6tcp.elf $(BUILD_DIR)/v6tcpw.elf $(BUILD_DIR)/v6pkt.elf $(BUILD_DIR)/ovl.elf $(BUILD_DIR)/ovldir.elf $(BUILD_DIR)/ftrunc.elf $(BUILD_DIR)/vethnsfd.elf $(BUILD_DIR)/elfguard.elf $(BUILD_DIR)/killleak.elf $(BUILD_DIR)/renamedir.elf $(BUILD_DIR)/ptracecow.elf $(BUILD_DIR)/tlstest.elf $(BUILD_DIR)/tlsverify.elf $(BUILD_DIR)/rtsig.elf $(BUILD_DIR)/mpcow.elf $(BUILD_DIR)/rngrace.elf $(BUILD_DIR)/segvloop.elf $(BUILD_DIR)/chanspsc.elf $(BUILD_DIR)/ptyspsc.elf $(BUILD_DIR)/udploop.elf $(BUILD_DIR)/udpsrv.elf $(BUILD_DIR)/sigstat.elf $(BUILD_DIR)/shmsplit.elf $(BUILD_DIR)/eintrkill.elf $(BUILD_DIR)/eintrread.elf $(BUILD_DIR)/restartread.elf $(BUILD_DIR)/xfsz.elf $(BUILD_DIR)/ppollintr.elf $(BUILD_DIR)/ppollmask.elf $(BUILD_DIR)/sigdisp.elf $(BUILD_DIR)/nssleep.elf $(BUILD_DIR)/waitsem.elf $(BUILD_DIR)/waitintr.elf $(BUILD_DIR)/trunczero.elf $(BUILD_DIR)/jptest.elf $(BUILD_DIR)/ptysig.elf $(BUILD_DIR)/clonefd.elf $(BUILD_DIR)/clonesig.elf \
+             $(BUILD_DIR)/sigrest.elf $(BUILD_DIR)/userstr.elf $(BUILD_DIR)/clonelife.elf $(BUILD_DIR)/nsrace.elf $(BUILD_DIR)/antspsc.elf $(BUILD_DIR)/anttcp.elf \
+             $(BUILD_DIR)/bsleepreview.elf $(BUILD_DIR)/b_wait_review.elf $(BUILD_DIR)/csignalfd.elf $(BUILD_DIR)/csigsuspend.elf $(BUILD_DIR)/csuspendtrace.elf $(BUILD_DIR)/csigtimedwait.elf $(BUILD_DIR)/ctimedtrace.elf $(BUILD_DIR)/ctimedexit.elf $(BUILD_DIR)/cptracereturn.elf $(BUILD_DIR)/cchildwait.elf $(BUILD_DIR)/cchildtrace.elf $(BUILD_DIR)/cchildintr.elf $(BUILD_DIR)/dtgclone.elf $(BUILD_DIR)/dtgexit.elf $(BUILD_DIR)/yieldfair.elf $(BUILD_DIR)/sigframefail.elf $(BUILD_DIR)/dtgexec.elf \
+             $(BUILD_DIR)/rocopy.elf $(BUILD_DIR)/uarace.elf $(BUILD_DIR)/futextime.elf $(BUILD_DIR)/unixsr.elf $(BUILD_DIR)/pageprot.elf $(BUILD_DIR)/sigctx.elf $(BUILD_DIR)/fdflags.elf $(BUILD_DIR)/filepos.elf $(BUILD_DIR)/openfile.elf $(BUILD_DIR)/fileperm.elf $(BUILD_DIR)/sigsend.elf $(BUILD_DIR)/tcpsock.elf $(BUILD_DIR)/tcpflow.elf $(BUILD_DIR)/pipefit.elf $(BUILD_DIR)/sockfull.elf $(BUILD_DIR)/eintrsure.elf $(BUILD_DIR)/tcpclose.elf $(BUILD_DIR)/filelock.elf $(BUILD_DIR)/trifles.elf $(BUILD_DIR)/writeall.elf $(BUILD_DIR)/namedpipe.elf $(BUILD_DIR)/ptimer.elf $(BUILD_DIR)/nbconnect.elf $(BUILD_DIR)/idlewake.elf $(BUILD_DIR)/polltime.elf $(BUILD_DIR)/tcporder.elf $(BUILD_DIR)/smpsleep.elf $(BUILD_DIR)/largefile.elf $(BUILD_DIR)/rnsafe.elf $(BUILD_DIR)/socktimeo.elf $(BUILD_DIR)/sigready.elf $(BUILD_DIR)/busywake.elf $(BUILD_DIR)/tmplink.elf $(BUILD_DIR)/epedge.elf $(BUILD_DIR)/ttymin.elf $(BUILD_DIR)/evcount.elf $(BUILD_DIR)/epwatch.elf $(BUILD_DIR)/tfdtime.elf $(BUILD_DIR)/idleclaim.elf $(BUILD_DIR)/idleclock.elf $(BUILD_DIR)/ttycanon.elf $(BUILD_DIR)/ttyecho.elf $(BUILD_DIR)/ttyflow.elf $(BUILD_DIR)/pollargs.elf $(BUILD_DIR)/pollleft.elf $(BUILD_DIR)/sockinfo.elf $(BUILD_DIR)/peercred.elf $(BUILD_DIR)/msgio.elf $(BUILD_DIR)/sockbatch.elf $(BUILD_DIR)/sockname.elf $(BUILD_DIR)/bigrange.elf $(BUILD_DIR)/maprace.elf $(BUILD_DIR)/diskrace.elf $(BUILD_DIR)/trespass.elf $(BUILD_DIR)/pathways.elf $(BUILD_DIR)/ctty.elf $(BUILD_DIR)/ptracestep.elf $(BUILD_DIR)/mapcalls.elf $(BUILD_DIR)/ownspace.elf $(BUILD_DIR)/clockread.elf $(BUILD_DIR)/nestsock.elf $(BUILD_DIR)/mapshare.elf $(BUILD_DIR)/tracebusy.elf $(BUILD_DIR)/stillwait.elf $(BUILD_DIR)/exitorder.elf $(BUILD_DIR)/hangup.elf $(BUILD_DIR)/crowd.elf $(BUILD_DIR)/manynames.elf $(BUILD_DIR)/ttyjobs.elf $(BUILD_DIR)/execargs.elf $(BUILD_DIR)/fdnames.elf $(BUILD_DIR)/staticpie.elf $(BUILD_DIR)/cputime.elf $(BUILD_DIR)/proctell.elf $(BUILD_DIR)/sysvipc.elf $(BUILD_DIR)/identity.elf $(BUILD_DIR)/reach.elf $(BUILD_DIR)/endymion.elf $(BUILD_DIR)/traps.elf $(BUILD_DIR)/sockfile.elf $(BUILD_DIR)/sigshare.elf $(BUILD_DIR)/tracewait.elf $(BUILD_DIR)/railgun.elf $(BUILD_DIR)/links.elf $(BUILD_DIR)/bigfile.elf $(BUILD_DIR)/evenly.elf $(BUILD_DIR)/wakes.elf $(BUILD_DIR)/atonce.elf $(BUILD_DIR)/rumour.elf $(BUILD_DIR)/plenty.elf $(BUILD_DIR)/fdtable.elf $(BUILD_DIR)/courier.elf $(BUILD_DIR)/manymaps.elf $(BUILD_DIR)/thousands.elf $(BUILD_DIR)/inkwell.elf $(BUILD_DIR)/hungry.elf $(BUILD_DIR)/puppet.elf $(BUILD_DIR)/chance.elf $(BUILD_DIR)/keepsword.elf $(BUILD_DIR)/napping.elf $(BUILD_DIR)/pinned.elf $(BUILD_DIR)/hostfile.elf $(BUILD_DIR)/outside.elf \
+             userprog/libstdc++.so.6 userprog/libgcc_s.so.1 Makefile | $(BUILD_DIR)
 	@command -v $(GENEXT2FS) >/dev/null || { echo "missing genext2fs: brew install genext2fs"; exit 1; }
 	rm -rf $(ROOTFS)
 	mkdir -p $(ROOTFS)/lib $(ROOTFS)/bin $(ROOTFS)/etc $(ROOTFS)/tmp $(ROOTFS)/dev \
@@ -696,6 +1252,14 @@ $(EXT2DISK): $(BUILD_DIR)/ld-musl.so $(BUILD_DIR)/hellodyn.elf $(BUILD_DIR)/catf
 	cp $(BUILD_DIR)/ovl.elf $(ROOTFS)/bin/ovl
 	cp $(BUILD_DIR)/ovldir.elf $(ROOTFS)/bin/ovldir
 	cp $(BUILD_DIR)/ftrunc.elf $(ROOTFS)/bin/ftrunc
+	cp $(BUILD_DIR)/trunczero.elf $(ROOTFS)/bin/trunczero
+	cp $(BUILD_DIR)/jptest.elf $(ROOTFS)/bin/jptest
+	cp $(BUILD_DIR)/ptysig.elf $(ROOTFS)/bin/ptysig
+	cp $(BUILD_DIR)/clonefd.elf $(ROOTFS)/bin/clonefd
+	cp $(BUILD_DIR)/clonesig.elf $(ROOTFS)/bin/clonesig
+	cp $(BUILD_DIR)/sigrest.elf $(ROOTFS)/bin/sigrest
+	cp $(BUILD_DIR)/userstr.elf $(ROOTFS)/bin/userstr
+	cp $(BUILD_DIR)/clonelife.elf $(ROOTFS)/bin/clonelife
 	cp $(BUILD_DIR)/vethnsfd.elf $(ROOTFS)/bin/vethnsfd
 	cp $(BUILD_DIR)/elfguard.elf $(ROOTFS)/bin/elfguard
 	cp $(BUILD_DIR)/killleak.elf $(ROOTFS)/bin/killleak
@@ -711,10 +1275,144 @@ $(EXT2DISK): $(BUILD_DIR)/ld-musl.so $(BUILD_DIR)/hellodyn.elf $(BUILD_DIR)/catf
 	cp $(BUILD_DIR)/rngrace.elf $(ROOTFS)/bin/rngrace
 	cp $(BUILD_DIR)/segvloop.elf $(ROOTFS)/bin/segvloop
 	cp $(BUILD_DIR)/chanspsc.elf $(ROOTFS)/bin/chanspsc
+	cp $(BUILD_DIR)/nsrace.elf $(ROOTFS)/bin/nsrace
+	cp $(BUILD_DIR)/antspsc.elf $(ROOTFS)/bin/antspsc
+	cp $(BUILD_DIR)/anttcp.elf $(ROOTFS)/bin/anttcp
 	cp $(BUILD_DIR)/ptyspsc.elf $(ROOTFS)/bin/ptyspsc
 	cp $(BUILD_DIR)/udploop.elf $(ROOTFS)/bin/udploop
 	cp $(BUILD_DIR)/udpsrv.elf $(ROOTFS)/bin/udpsrv
 	cp $(BUILD_DIR)/sigstat.elf $(ROOTFS)/bin/sigstat
+	cp $(BUILD_DIR)/shmsplit.elf $(ROOTFS)/bin/shmsplit
+	cp $(BUILD_DIR)/waitintr.elf $(ROOTFS)/bin/waitintr
+	cp $(BUILD_DIR)/ppollintr.elf $(ROOTFS)/bin/ppollintr
+	cp $(BUILD_DIR)/ppollmask.elf $(ROOTFS)/bin/ppollmask
+	cp $(BUILD_DIR)/sigdisp.elf $(ROOTFS)/bin/sigdisp
+	cp $(BUILD_DIR)/nssleep.elf $(ROOTFS)/bin/nssleep
+	cp $(BUILD_DIR)/waitsem.elf $(ROOTFS)/bin/waitsem
+	cp $(BUILD_DIR)/bsleepreview.elf $(ROOTFS)/bin/bsleepreview
+	cp $(BUILD_DIR)/b_wait_review.elf $(ROOTFS)/bin/b_wait_review
+	cp $(BUILD_DIR)/csignalfd.elf $(ROOTFS)/bin/csignalfd
+	cp $(BUILD_DIR)/csigsuspend.elf $(ROOTFS)/bin/csigsuspend
+	cp $(BUILD_DIR)/csuspendtrace.elf $(ROOTFS)/bin/csuspendtrace
+	cp $(BUILD_DIR)/csigtimedwait.elf $(ROOTFS)/bin/csigtimedwait
+	cp $(BUILD_DIR)/ctimedtrace.elf $(ROOTFS)/bin/ctimedtrace
+	cp $(BUILD_DIR)/ctimedexit.elf $(ROOTFS)/bin/ctimedexit
+	cp $(BUILD_DIR)/cptracereturn.elf $(ROOTFS)/bin/cptracereturn
+	cp $(BUILD_DIR)/cchildwait.elf $(ROOTFS)/bin/cchildwait
+	cp $(BUILD_DIR)/cchildtrace.elf $(ROOTFS)/bin/cchildtrace
+	cp $(BUILD_DIR)/cchildintr.elf $(ROOTFS)/bin/cchildintr
+	cp $(BUILD_DIR)/dtgclone.elf $(ROOTFS)/bin/dtgclone
+	cp $(BUILD_DIR)/dtgexit.elf $(ROOTFS)/bin/dtgexit
+	cp $(BUILD_DIR)/yieldfair.elf $(ROOTFS)/bin/yieldfair
+	cp $(BUILD_DIR)/sigframefail.elf $(ROOTFS)/bin/sigframefail
+	cp $(BUILD_DIR)/dtgexec.elf $(ROOTFS)/bin/dtgexec
+	cp $(BUILD_DIR)/rocopy.elf $(ROOTFS)/bin/rocopy
+	cp $(BUILD_DIR)/uarace.elf $(ROOTFS)/bin/uarace
+	cp $(BUILD_DIR)/futextime.elf $(ROOTFS)/bin/futextime
+	cp $(BUILD_DIR)/unixsr.elf $(ROOTFS)/bin/unixsr
+	cp $(BUILD_DIR)/pageprot.elf $(ROOTFS)/bin/pageprot
+	cp $(BUILD_DIR)/sigctx.elf $(ROOTFS)/bin/sigctx
+	cp $(BUILD_DIR)/fdflags.elf $(ROOTFS)/bin/fdflags
+	cp $(BUILD_DIR)/filepos.elf $(ROOTFS)/bin/filepos
+	cp $(BUILD_DIR)/openfile.elf $(ROOTFS)/bin/openfile
+	cp $(BUILD_DIR)/fileperm.elf $(ROOTFS)/bin/fileperm
+	cp $(BUILD_DIR)/sigsend.elf $(ROOTFS)/bin/sigsend
+	cp $(BUILD_DIR)/tcpsock.elf $(ROOTFS)/bin/tcpsock
+	cp $(BUILD_DIR)/tcpflow.elf $(ROOTFS)/bin/tcpflow
+	cp $(BUILD_DIR)/pipefit.elf $(ROOTFS)/bin/pipefit
+	cp $(BUILD_DIR)/sockfull.elf $(ROOTFS)/bin/sockfull
+	cp $(BUILD_DIR)/eintrsure.elf $(ROOTFS)/bin/eintrsure
+	cp $(BUILD_DIR)/tcpclose.elf $(ROOTFS)/bin/tcpclose
+	cp $(BUILD_DIR)/filelock.elf $(ROOTFS)/bin/filelock
+	cp $(BUILD_DIR)/trifles.elf $(ROOTFS)/bin/trifles
+	cp $(BUILD_DIR)/writeall.elf $(ROOTFS)/bin/writeall
+	cp $(BUILD_DIR)/namedpipe.elf $(ROOTFS)/bin/namedpipe
+	cp $(BUILD_DIR)/ptimer.elf $(ROOTFS)/bin/ptimer
+	cp $(BUILD_DIR)/nbconnect.elf $(ROOTFS)/bin/nbconnect
+	cp $(BUILD_DIR)/idlewake.elf $(ROOTFS)/bin/idlewake
+	cp $(BUILD_DIR)/polltime.elf $(ROOTFS)/bin/polltime
+	cp $(BUILD_DIR)/tcporder.elf $(ROOTFS)/bin/tcporder
+	cp $(BUILD_DIR)/smpsleep.elf $(ROOTFS)/bin/smpsleep
+	cp $(BUILD_DIR)/largefile.elf $(ROOTFS)/bin/largefile
+	cp $(BUILD_DIR)/rnsafe.elf $(ROOTFS)/bin/rnsafe
+	cp $(BUILD_DIR)/socktimeo.elf $(ROOTFS)/bin/socktimeo
+	cp $(BUILD_DIR)/sigready.elf $(ROOTFS)/bin/sigready
+	cp $(BUILD_DIR)/busywake.elf $(ROOTFS)/bin/busywake
+	cp $(BUILD_DIR)/tmplink.elf $(ROOTFS)/bin/tmplink
+	cp $(BUILD_DIR)/epedge.elf $(ROOTFS)/bin/epedge
+	cp $(BUILD_DIR)/ttymin.elf $(ROOTFS)/bin/ttymin
+	cp $(BUILD_DIR)/evcount.elf $(ROOTFS)/bin/evcount
+	cp $(BUILD_DIR)/epwatch.elf $(ROOTFS)/bin/epwatch
+	cp $(BUILD_DIR)/tfdtime.elf $(ROOTFS)/bin/tfdtime
+	cp $(BUILD_DIR)/idleclaim.elf $(ROOTFS)/bin/idleclaim
+	cp $(BUILD_DIR)/idleclock.elf $(ROOTFS)/bin/idleclock
+	cp $(BUILD_DIR)/ttycanon.elf $(ROOTFS)/bin/ttycanon
+	cp $(BUILD_DIR)/ttyecho.elf $(ROOTFS)/bin/ttyecho
+	cp $(BUILD_DIR)/ttyflow.elf $(ROOTFS)/bin/ttyflow
+	cp $(BUILD_DIR)/pollargs.elf $(ROOTFS)/bin/pollargs
+	cp $(BUILD_DIR)/pollleft.elf $(ROOTFS)/bin/pollleft
+	cp $(BUILD_DIR)/sockinfo.elf $(ROOTFS)/bin/sockinfo
+	cp $(BUILD_DIR)/peercred.elf $(ROOTFS)/bin/peercred
+	cp $(BUILD_DIR)/msgio.elf $(ROOTFS)/bin/msgio
+	cp $(BUILD_DIR)/sockbatch.elf $(ROOTFS)/bin/sockbatch
+	cp $(BUILD_DIR)/sockname.elf $(ROOTFS)/bin/sockname
+	cp $(BUILD_DIR)/bigrange.elf $(ROOTFS)/bin/bigrange
+	cp $(BUILD_DIR)/maprace.elf $(ROOTFS)/bin/maprace
+	cp $(BUILD_DIR)/diskrace.elf $(ROOTFS)/bin/diskrace
+	cp $(BUILD_DIR)/trespass.elf $(ROOTFS)/bin/trespass
+	cp $(BUILD_DIR)/pathways.elf $(ROOTFS)/bin/pathways
+	cp $(BUILD_DIR)/ctty.elf $(ROOTFS)/bin/ctty
+	cp $(BUILD_DIR)/ptracestep.elf $(ROOTFS)/bin/ptracestep
+	cp $(BUILD_DIR)/mapcalls.elf $(ROOTFS)/bin/mapcalls
+	cp $(BUILD_DIR)/ownspace.elf $(ROOTFS)/bin/ownspace
+	cp $(BUILD_DIR)/clockread.elf $(ROOTFS)/bin/clockread
+	cp $(BUILD_DIR)/nestsock.elf $(ROOTFS)/bin/nestsock
+	cp $(BUILD_DIR)/mapshare.elf $(ROOTFS)/bin/mapshare
+	cp $(BUILD_DIR)/tracebusy.elf $(ROOTFS)/bin/tracebusy
+	cp $(BUILD_DIR)/stillwait.elf $(ROOTFS)/bin/stillwait
+	cp $(BUILD_DIR)/exitorder.elf $(ROOTFS)/bin/exitorder
+	cp $(BUILD_DIR)/hangup.elf $(ROOTFS)/bin/hangup
+	cp $(BUILD_DIR)/crowd.elf $(ROOTFS)/bin/crowd
+	cp $(BUILD_DIR)/manynames.elf $(ROOTFS)/bin/manynames
+	cp $(BUILD_DIR)/ttyjobs.elf $(ROOTFS)/bin/ttyjobs
+	cp $(BUILD_DIR)/execargs.elf $(ROOTFS)/bin/execargs
+	cp $(BUILD_DIR)/fdnames.elf $(ROOTFS)/bin/fdnames
+	cp $(BUILD_DIR)/staticpie.elf $(ROOTFS)/bin/staticpie
+	cp $(BUILD_DIR)/cputime.elf $(ROOTFS)/bin/cputime
+	cp $(BUILD_DIR)/proctell.elf $(ROOTFS)/bin/proctell
+	cp $(BUILD_DIR)/sysvipc.elf $(ROOTFS)/bin/sysvipc
+	cp $(BUILD_DIR)/identity.elf $(ROOTFS)/bin/identity
+	cp $(BUILD_DIR)/reach.elf $(ROOTFS)/bin/reach
+	cp $(BUILD_DIR)/endymion.elf $(ROOTFS)/bin/endymion
+	cp $(BUILD_DIR)/traps.elf $(ROOTFS)/bin/traps
+	cp $(BUILD_DIR)/sockfile.elf $(ROOTFS)/bin/sockfile
+	cp $(BUILD_DIR)/sigshare.elf $(ROOTFS)/bin/sigshare
+	cp $(BUILD_DIR)/tracewait.elf $(ROOTFS)/bin/tracewait
+	cp $(BUILD_DIR)/railgun.elf $(ROOTFS)/bin/railgun
+	cp $(BUILD_DIR)/links.elf $(ROOTFS)/bin/links
+	cp $(BUILD_DIR)/bigfile.elf $(ROOTFS)/bin/bigfile
+	cp $(BUILD_DIR)/evenly.elf $(ROOTFS)/bin/evenly
+	cp $(BUILD_DIR)/wakes.elf $(ROOTFS)/bin/wakes
+	cp $(BUILD_DIR)/atonce.elf $(ROOTFS)/bin/atonce
+	cp $(BUILD_DIR)/rumour.elf $(ROOTFS)/bin/rumour
+	cp $(BUILD_DIR)/plenty.elf $(ROOTFS)/bin/plenty
+	cp $(BUILD_DIR)/fdtable.elf $(ROOTFS)/bin/fdtable
+	cp $(BUILD_DIR)/courier.elf $(ROOTFS)/bin/courier
+	cp $(BUILD_DIR)/manymaps.elf $(ROOTFS)/bin/manymaps
+	cp $(BUILD_DIR)/thousands.elf $(ROOTFS)/bin/thousands
+	cp $(BUILD_DIR)/inkwell.elf $(ROOTFS)/bin/inkwell
+	cp $(BUILD_DIR)/hungry.elf $(ROOTFS)/bin/hungry
+	cp $(BUILD_DIR)/puppet.elf $(ROOTFS)/bin/puppet
+	cp $(BUILD_DIR)/chance.elf $(ROOTFS)/bin/chance
+	cp $(BUILD_DIR)/keepsword.elf $(ROOTFS)/bin/keepsword
+	cp $(BUILD_DIR)/napping.elf $(ROOTFS)/bin/napping
+	cp $(BUILD_DIR)/pinned.elf $(ROOTFS)/bin/pinned
+	cp $(BUILD_DIR)/hostfile.elf $(ROOTFS)/bin/hostfile
+	cp $(BUILD_DIR)/outside.elf $(ROOTFS)/bin/outside
+	cp $(BUILD_DIR)/eintrread.elf $(ROOTFS)/bin/eintrread
+	cp $(BUILD_DIR)/restartread.elf $(ROOTFS)/bin/restartread
+	cp $(BUILD_DIR)/xfsz.elf $(ROOTFS)/bin/xfsz
+	cp $(BUILD_DIR)/eintrkill.elf $(ROOTFS)/bin/eintrkill
 	# Optional static busybox (aarch64): drop a binary at userprog/busybox to
 	# enable. busybox uses argv[0] basename to pick its applet, so we install
 	# a symlink under each name (Lateran ext2 follows symlinks). Image is one
@@ -762,10 +1460,22 @@ $(EXT2DISK): $(BUILD_DIR)/ld-musl.so $(BUILD_DIR)/hellodyn.elf $(BUILD_DIR)/catf
 	chmod 666 $(ROOTFS)/fmshare.dat
 	# -N 4096: genext2fs defaults to a tiny inode count (~192 for 32768 blocks);
 	# the growing test suite (~182 files) exhausted it, so create()/mkdir() on the
-	# ext2 root failed ENOSPC for no-free-inode reasons. 4096 gives ample headroom
-	# (blocks stay ~19 MiB free). Only affects the TEST image, not the deployed rootfs.
-	$(GENEXT2FS) -d $(ROOTFS) -b 32768 -B 1024 -N 4096 $@
+	# ext2 root failed ENOSPC for no-free-inode reasons. 4096 gives ample headroom.
+	# 64 MiB: the programs have filled two thirds of the 32 that there were, and `hungry` needs a file
+	# of 12. Only affects the TEST image, not the deployed rootfs.
+	$(GENEXT2FS) -d $(ROOTFS) -b 65536 -B 1024 -N 4096 $@
 	@echo "built ext2 rootfs $@"
+
+# Complete release evidence in one command: Linux gates at SMP 1/4, every
+# Linux test in its own SMP-8 boot, native LastOrder/forkdemo/segvwait/regzero/pipewin at SMP 1/4/8,
+# and the real offline apt regression. The driver pins the kernel and test
+# image before starting and supports --resume for an interrupted long run.
+release-check: $(BUILD_DIR)/Image $(EXT2DISK) $(BUILD_DIR)/ext2-jvm-26.img \
+               $(BUILD_DIR)/lastorder.elf $(BUILD_DIR)/forkdemo.elf $(BUILD_DIR)/segvwait.elf \
+               $(BUILD_DIR)/regzero.elf $(BUILD_DIR)/pipewin.elf \
+               tools/run_release_matrix.py tools/runtests.py tools/runnative.py tools/run_apt_regression.py \
+               tools/run_journal_crash.py tools/run_ssh_session.py tools/run_jvm_smoke.py
+	python3 tools/run_release_matrix.py
 
 run-qemu-ext2: check-qemu $(BUILD_DIR)/Image $(EXT2DISK)
 	$(QEMU) -M $(QEMU_MACHINE) -cpu $(TCG_CPU) -m $(QEMU_MEMORY) -smp $(SMP) -nographic -serial $(QEMU_SERIAL) \

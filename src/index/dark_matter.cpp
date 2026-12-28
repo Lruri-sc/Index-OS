@@ -1,142 +1,157 @@
 #include "index/dark_matter.hpp"
 
 #include "index/anti_skill.hpp"
-#include "index/types.hpp"
+#include "index/hound_dog.hpp"
+#include "index/imaginary_number_district.hpp"
+#include "index/teleport.hpp"
+#include "index/tree_diagram.hpp"
 
 namespace index {
 
 namespace {
 
-// 64 MiB kernel heap. Each dynamically-linked Linux exec needs ~2 MiB
-// transient ELF read buffer + ~1.1 MiB resident main + ld-musl + libstdc++
-// (~600 KiB) + libgcc resident. With multi-core EL0 several heavy C++
-// programs now exec CONCURRENTLY (one per core), so the transient + resident
-// peak scales with core count: 4x mt_cxx at once overran the old 16 MiB
-// ("exec: out of heap"). (This is a capacity limit, not a leak --
-// /proc/index_resources shows the heap plateauing once programs are resident.)
-//
-// 256 MiB (was 64): the Testament tmpfs stores each file as one contiguous heap
-// block grown by ensure_cap's amortized doubling, so `apt update` against a real
-// mirror -- whose index (Packages ~25 MiB + pkgcache ~25 MiB for jammy main)
-// lands in the tmpfs idxapt mounts over apt's write dirs -- needs ~50-75 MiB
-// plus the doubling's transient 2x peak. The old 64 MiB heap couldn't satisfy
-// the contiguous alloc -> dark_matter_alloc returned null -> the tmpfs write
-// failed -> apt saw "Write error (Operation not permitted)". The page allocator
-// is separate (tree_diagram_alloc_page), so this only grows the kernel heap's
-// BSS, not the user/page pool. (A prior session ran 256 MiB fine, then reverted
-// to 64 once mmap demand-paging made *java* not need it; tmpfs still does.)
-constexpr uint64_t kArenaSize = 256 * 1024 * 1024;
+constexpr uint64_t kPage = kTreeDiagramPageSize;
 
-AntiSkill g_lock; // serializes the free list across cores
+// The sizes there are. A slab has 64 pieces at the most: one word says which are taken.
+constexpr uint16_t kSizes[] = {64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048};
+constexpr uint32_t kKinds = sizeof(kSizes) / sizeof(kSizes[0]);
+constexpr uint32_t kLargest = kSizes[kKinds - 1];
+constexpr uint32_t pages_of(uint32_t kind) { return kSizes[kind] > 512 ? 2 : 1; }
+constexpr uint32_t pieces_of(uint32_t kind) { return static_cast<uint32_t>(pages_of(kind) * kPage / kSizes[kind]); }
 
-// 16-byte block header so payloads stay 16-byte aligned. Blocks tile the arena
-// contiguously (an implicit free list): a block's neighbour sits immediately
-// after its payload.
-struct Block {
-    uint64_t size; // payload bytes
-    uint64_t free; // 1 if free, 0 if allocated
-};
+AntiSkill g_lock;
+uint32_t g_open[kKinds]; // the slabs of each size that have a piece left, by the number of their page
+uint64_t g_used = 0, g_pages = 0, g_allocations = 0, g_frees = 0;
 
-alignas(16) uint8_t g_arena[kArenaSize];
-bool g_ready = false;
-uint64_t g_allocations = 0;
-uint64_t g_frees = 0;
+Sheet *sheet_of(uint32_t page) { return tree_diagram_sheet(page * kPage); }
 
-Block *first_block() {
-    return reinterpret_cast<Block *>(g_arena);
+void put_in(uint32_t page, Sheet *l) {
+    uint32_t &head = g_open[l->order];
+    l->before = 0;
+    l->next = head;
+    if (head != 0) sheet_of(head)->before = page;
+    head = page;
+}
+void take_out(Sheet *l) {
+    if (l->before != 0) sheet_of(l->before)->next = l->next;
+    else g_open[l->order] = l->next;
+    if (l->next != 0) sheet_of(l->next)->before = l->before;
 }
 
-Block *next_block(Block *b) {
-    uint8_t *p = reinterpret_cast<uint8_t *>(b) + sizeof(Block) + b->size;
-    if (p >= g_arena + kArenaSize) {
-        return nullptr;
-    }
-    return reinterpret_cast<Block *>(p);
+uint32_t new_slab(uint32_t kind) {
+    const uint32_t pages = pages_of(kind);
+    const uint64_t pa = tree_diagram_alloc_slab(pages);
+    if (pa == 0) return 0;
+    const auto page = static_cast<uint32_t>(pa / kPage);
+    Sheet *l = sheet_of(page);
+    l->order = static_cast<uint8_t>(kind);
+    l->pieces = 0;
+    l->count = 0;
+    put_in(page, l);
+    g_pages += pages;
+    return page;
+}
+void end_slab(uint32_t page, Sheet *l) { // no piece of it is given out
+    const uint32_t pages = pages_of(l->order);
+    take_out(l);
+    tree_diagram_free_slab(page * kPage, pages);
+    g_pages -= pages;
 }
 
-// Merge each free block with the run of free blocks that follow it.
-void coalesce() {
-    for (Block *b = first_block(); b != nullptr; b = next_block(b)) {
-        if (!b->free) {
-            continue;
-        }
-        Block *n = next_block(b);
-        while (n != nullptr && n->free) {
-            b->size += sizeof(Block) + n->size;
-            n = next_block(b);
-        }
+// For a kernel that is looked at: what is given out, and what is let go of, has a pattern in it.
+void mark(void *p, uint8_t with, uint64_t size) {
+#ifdef DARK_MATTER_MARKS
+    __builtin_memset(p, with, size);
+#else
+    (void)p, (void)with, (void)size;
+#endif
+}
+
+uint64_t piece_from(uint32_t kind) {
+    uint32_t page = g_open[kind];
+    if (page == 0) page = new_slab(kind);
+    if (page == 0) return 0;
+    Sheet *l = sheet_of(page);
+    const auto i = static_cast<uint32_t>(__builtin_ctzll(~l->pieces));
+    l->pieces |= 1ull << i;
+    if (++l->count == pieces_of(kind)) take_out(l);
+    g_used += kSizes[kind];
+    return page * kPage + i * kSizes[kind];
+}
+
+// False: that has not been given out.
+bool take_back(uint64_t pa, Sheet *l) {
+    auto page = static_cast<uint32_t>(pa / kPage);
+    if (l->is == SheetIs::slab_rest) l = sheet_of(--page);
+    if (l->is == SheetIs::run) {
+        const uint32_t pages = l->count;
+        if (pa % kPage != 0) return false;
+        mark(reinterpret_cast<void *>(teleport_high_alias(pa)), 0x5A, pages * kPage);
+        tree_diagram_free_run(pa);
+        g_used -= pages * kPage;
+        g_pages -= pages;
+        return true;
     }
+    if (l->is != SheetIs::slab) return false;
+    const uint32_t size = kSizes[l->order], at = static_cast<uint32_t>(pa - page * kPage), i = at / size;
+    if (at % size != 0 || i >= pieces_of(l->order) || (l->pieces >> i & 1) == 0) return false;
+    mark(reinterpret_cast<void *>(teleport_high_alias(pa)), 0x5A, size);
+    l->pieces &= ~(1ull << i);
+    if (l->count-- == pieces_of(l->order)) put_in(page, l);
+    g_used -= size;
+    // (One that is empty stays, if there is no other of its size with a piece left.)
+    if (l->count == 0 && (l->next != 0 || l->before != 0)) end_slab(page, l);
+    return true;
 }
 
 } // namespace
 
-void dark_matter_init() {
-    Block *b = first_block();
-    b->size = kArenaSize - sizeof(Block);
-    b->free = 1;
-    g_ready = true;
-}
-
 void *dark_matter_alloc(uint64_t size) {
-    if (!g_ready || size == 0) {
-        return nullptr;
-    }
-    size = align_up(size, 16);
-
+    if (size == 0 || size > kDarkMatterMost) return nullptr;
+    if (hound_is_tried()) return nullptr;
+    uint64_t pa = 0;
     const uint64_t flags = anti_skill_lock_irqsave(g_lock);
-    void *result = nullptr;
-    for (Block *b = first_block(); b != nullptr; b = next_block(b)) {
-        if (!b->free || b->size < size) {
-            continue;
+    if (size <= kLargest) {
+        uint32_t kind = 0;
+        while (kSizes[kind] < size) ++kind;
+        pa = piece_from(kind);
+    } else {
+        const auto pages = static_cast<uint32_t>((size + kPage - 1) / kPage);
+        pa = tree_diagram_alloc_run(pages);
+        if (pa != 0) {
+            g_used += pages * kPage;
+            g_pages += pages;
         }
-        // Split if the leftover can hold a header plus a minimum payload.
-        if (b->size >= size + sizeof(Block) + 16) {
-            Block *split = reinterpret_cast<Block *>(
-                reinterpret_cast<uint8_t *>(b) + sizeof(Block) + size);
-            split->size = b->size - size - sizeof(Block);
-            split->free = 1;
-            b->size = size;
-        }
-        b->free = 0;
-        ++g_allocations;
-        result = reinterpret_cast<uint8_t *>(b) + sizeof(Block);
-        break;
     }
+    if (pa != 0) ++g_allocations;
     anti_skill_unlock_irqrestore(g_lock, flags);
-    return result; // nullptr if out of heap
+    if (pa == 0) return nullptr;
+    void *const p = reinterpret_cast<void *>(teleport_high_alias(pa));
+    mark(p, 0xA5, size);
+    return p;
 }
 
-void dark_matter_free(void *ptr) {
-    if (!g_ready || ptr == nullptr) {
-        return;
-    }
-    uint8_t *p = static_cast<uint8_t *>(ptr);
-    if (p < g_arena + sizeof(Block) || p >= g_arena + kArenaSize) {
-        return; // not one of ours
-    }
+void dark_matter_free(void *p) {
+    if (p == nullptr) return;
+    const uint64_t pa = reinterpret_cast<uint64_t>(p) & ~kHighHalfBase;
+    Sheet *l = tree_diagram_sheet(pa);
     const uint64_t flags = anti_skill_lock_irqsave(g_lock);
-    Block *b = reinterpret_cast<Block *>(p - sizeof(Block));
-    b->free = 1;
-    ++g_frees;
-    coalesce();
+    const bool good = l != nullptr && take_back(pa, l);
+    if (good) ++g_frees;
     anti_skill_unlock_irqrestore(g_lock, flags);
+    if (good) return;
+    imaginary_number_district::write("[DBLFREE] heap pa=");
+    imaginary_number_district::hex(pa);
+    imaginary_number_district::write("\n");
 }
 
 DarkMatterStats dark_matter_stats() {
     DarkMatterStats s;
-    s.arena_size = kArenaSize;
     const uint64_t flags = anti_skill_lock_irqsave(g_lock);
+    s.used = g_used;
+    s.free_bytes = g_pages * kPage - g_used;
     s.allocations = g_allocations;
     s.frees = g_frees;
-    for (Block *b = first_block(); b != nullptr; b = next_block(b)) {
-        ++s.blocks;
-        if (b->free) {
-            s.free_bytes += b->size;
-            ++s.free_blocks;
-        } else {
-            s.used += b->size;
-        }
-    }
     anti_skill_unlock_irqrestore(g_lock, flags);
     return s;
 }

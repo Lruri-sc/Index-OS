@@ -38,7 +38,15 @@ int othinus_cpu_on(const Othinus &world, uint64_t target_mpidr, uint64_t entry_p
 // finally lets HVF avoid the constant mainloop wake storm seen with naked
 // WFI on Apple Silicon UTM. Returns when an interrupt wakes the core (just
 // like WFI). Falls back to bare WFI if PSCI was never installed.
+//
+// The caller masks interrupts before it decides that there is nothing to do, and lets them
+// through again after this has returned (Linux idles like that, too). One that comes after the
+// decision is still pending then, and ends the sleep, or keeps it from beginning: a masked
+// interrupt wakes a CPU all the same.
 void othinus_cpu_suspend();
+
+// The end of the installed one, for whoever has no handle to it: switched off, or begun anew.
+[[noreturn]] void othinus_ends(bool again);
 
 // Install the world handle so othinus_cpu_suspend() can find it after
 // artificial_heaven goes out of scope. Call once during kmain.

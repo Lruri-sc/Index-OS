@@ -1,26 +1,52 @@
+#include "index/exterior.hpp"
+#include "index/goalkeeper.hpp"
 #include "index/linux_abi.hpp"
+#include "index/railgun.hpp"
 
 #include "arch/aarch64/cpu.hpp"
+#include "index/artificial_heaven.hpp"
 #include "drivers/ramfb.hpp"
-#include "drivers/random_vector.hpp"
 #include "index/aiwass.hpp"
 #include "index/event_queue.hpp"
 #include "index/antenna.hpp"
+#include "index/book_of_the_law.hpp"
+#include "index/capacity_down.hpp"
+#include "index/cgroup.hpp"
+#include "index/collar.hpp"
+#include "index/hound_dog.hpp"
 #include "index/imaginary_number_channel.hpp"
 #include "index/esper.hpp"
 #include "index/ext2.hpp"
 #include "index/fortis931.hpp"
 #include "index/idol_theory.hpp"
 #include "index/imaginary_number_district.hpp"
+#include "index/item.hpp"
+#include "index/kazakiri.hpp"
+#include "index/kinuhata.hpp"
 #include "index/last_order.hpp"
+#include "index/metamorphose.hpp"
 #include "index/misaka_network.hpp" // misaka_network_online_cpus (sched_getaffinity)
 #include "drivers/misaka_mail.hpp"
 #include "index/lateran.hpp"
-#include "index/testament.hpp" // tmpfs_owns_path (follow tmpfs symlinks in openat)
+#include "index/shahon.hpp"    // shahon_pages
+#include "index/testament.hpp" // the limits of a tmpfs
+#include "index/dark_matter.hpp"
+#include "index/orsola.hpp"
+#include "index/perfect_memory.hpp"
 #include "index/personal_reality_v2.hpp"
+#include "index/bank.hpp"
+#include "index/procfs.hpp"
 #include "index/sister_relay.hpp"
+#include "index/teleport.hpp" // the kernel's alias of a page
 #include "index/tree_diagram.hpp"
 #include "index/usermode.hpp"
+#include "index/voice.hpp"
+#include "index/pilgrimage.hpp"
+#include "index/shorthand.hpp"
+#include "index/walking_church.hpp"
+#include "index/jikanwari.hpp"
+#include "index/windowless.hpp"
+
 
 namespace index {
 
@@ -37,7 +63,6 @@ constexpr int64_t kEnosys = -38;
 
 // AArch64 ELF auxv types we populate (from elf.h). Only the ones musl reads
 // during early startup matter; the rest can be omitted and musl copes.
-constexpr uint64_t kAtNull = 0;
 constexpr uint64_t kAtPhdr = 3;
 constexpr uint64_t kAtPhent = 4;
 constexpr uint64_t kAtPhnum = 5;
@@ -50,13 +75,13 @@ constexpr uint64_t kAtEuid = 12;
 constexpr uint64_t kAtGid = 13;
 constexpr uint64_t kAtEgid = 14;
 constexpr uint64_t kAtHwcap = 16;
+constexpr uint64_t kAtClktck = 17;
 constexpr uint64_t kAtSecure = 23;
-constexpr uint64_t kAtRandom = 25;
+constexpr uint64_t kAtHwcap2 = 26;
+constexpr uint64_t kAtMinsigstksz = 51;
 
 uint64_t read_cntpct() {
-    uint64_t v = 0;
-    asm volatile("mrs %0, cntpct_el0" : "=r"(v));
-    return v;
+    return arch::counter();
 }
 
 // Derive AT_HWCAP from the CPU's own ID registers (readable at EL1). This is
@@ -104,12 +129,11 @@ void uts_ensure_init() {
     g_uts_ns[0].used = true;
     g_uts_init = true;
 }
-UtsNs *uts_of(Esper *e) {
+UtsNs *uts_at(int n) {
     uts_ensure_init();
-    const int n = (e != nullptr && e->uts_ns >= 0 && static_cast<uint32_t>(e->uts_ns) < kMaxUtsNs &&
-                   g_uts_ns[e->uts_ns].used) ? e->uts_ns : 0;
-    return &g_uts_ns[n];
+    return &g_uts_ns[n > 0 && static_cast<uint32_t>(n) < kMaxUtsNs && g_uts_ns[n].used ? n : 0];
 }
+UtsNs *uts_of(const Esper *e) { return uts_at(e != nullptr ? e->uts_ns : 0); }
 // Give `e` a fresh UTS namespace cloned from its current one. Returns true on success.
 bool uts_unshare(Esper *e) {
     if (e == nullptr) return false;
@@ -127,150 +151,95 @@ bool uts_unshare(Esper *e) {
     return false; // pool exhausted: stay in the current namespace
 }
 
-// ---- User namespaces (uid/gid mapping -- rootless-container primitive) -------
-// Slot 0 is the initial namespace (identity: ids pass through unmapped). A child
-// ns (unshare CLONE_NEWUSER) maps the creator's real uid/gid -> ns-id 0, so an
-// unprivileged user becomes "root" INSIDE the namespace (getuid()==0) while its
-// real (host-side) credentials are unchanged. A program may override the map via
-// /proc/self/uid_map ("ns_first host_first count"). getuid/geteuid/getgid/getegid
-// report the ns-mapped value. (Full capability scoping in the ns is future work.)
-struct UserNs { uint32_t u_first, u_host, u_count; uint32_t g_first, g_host, g_count; bool used; };
-constexpr uint32_t kMaxUserNs = 32;
-UserNs g_user_ns[kMaxUserNs] = {};
-uint32_t userns_map_uid(Esper *e, uint32_t host_uid) {
-    if (e == nullptr || e->user_ns <= 0 || static_cast<uint32_t>(e->user_ns) >= kMaxUserNs) return host_uid;
-    const UserNs &n = g_user_ns[e->user_ns];
-    if (!n.used) return host_uid;
-    if (n.u_count && host_uid >= n.u_host && host_uid < n.u_host + n.u_count)
-        return n.u_first + (host_uid - n.u_host);
-    return 65534; // overflow uid (unmapped)
-}
-uint32_t userns_map_gid(Esper *e, uint32_t host_gid) {
-    if (e == nullptr || e->user_ns <= 0 || static_cast<uint32_t>(e->user_ns) >= kMaxUserNs) return host_gid;
-    const UserNs &n = g_user_ns[e->user_ns];
-    if (!n.used) return host_gid;
-    if (n.g_count && host_gid >= n.g_host && host_gid < n.g_host + n.g_count)
-        return n.g_first + (host_gid - n.g_host);
-    return 65534;
-}
-// Does `host_uid` fall inside e's user-ns uid map (i.e. is it a uid the namespace
-// has authority over)? A ns-root gets CAP_DAC_OVERRIDE only for such uids, so it
-// can't touch host-owned files (no privilege escalation). False outside a user-ns.
-bool userns_owns_uid(Esper *e, uint32_t host_uid) {
-    if (e == nullptr || e->user_ns <= 0 || static_cast<uint32_t>(e->user_ns) >= kMaxUserNs) return false;
-    const UserNs &n = g_user_ns[e->user_ns];
-    return n.used && n.u_count && host_uid >= n.u_host && host_uid < n.u_host + n.u_count;
-}
-bool userns_unshare(Esper *e) {
-    if (e == nullptr) return false;
-    for (uint32_t i = 1; i < kMaxUserNs; ++i) {
-        if (!g_user_ns[i].used) {
-            // Auto-map the creator's real uid/gid -> ns-id 0 (becomes ns-root); a
-            // program may refine this by writing /proc/self/uid_map | gid_map.
-            g_user_ns[i] = UserNs{0, e->uid, 1, 0, e->gid, 1, true};
-            e->user_ns = static_cast<int>(i);
-            return true;
-        }
-    }
-    return false;
-}
-// Parse one "ns_first host_first count" line from a uid_map/gid_map write.
-bool userns_set_map(Esper *e, bool is_uid, const char *s, uint32_t len) {
-    if (e == nullptr || e->user_ns <= 0 || static_cast<uint32_t>(e->user_ns) >= kMaxUserNs) return false;
-    uint32_t v[3] = {0, 0, 0}; uint32_t vi = 0; bool indig = false;
-    for (uint32_t i = 0; i < len && vi < 3; ++i) {
-        const char c = s[i];
-        if (c >= '0' && c <= '9') { v[vi] = v[vi] * 10 + (c - '0'); indig = true; }
-        else if (indig) { ++vi; indig = false; }
-    }
-    if (indig) ++vi;
-    if (vi < 3) return false;
-    UserNs &n = g_user_ns[e->user_ns];
-    if (is_uid) { n.u_first = v[0]; n.u_host = v[1]; n.u_count = v[2]; }
-    else        { n.g_first = v[0]; n.g_host = v[1]; n.g_count = v[2]; }
-    return true;
-}
-
-// Time namespace (CLONE_NEWTIME): per-ns CLOCK_MONOTONIC/BOOTTIME offset, in
-// seconds. Set by writing /proc/self/timens_offsets ("monotonic <sec> <nsec>").
-int64_t g_timens_mono_sec[64] = {};
+// What `dmesg -C` has cleared away: that many bytes of all there ever were.
+uint64_t g_kmsg_cleared = 0;
 
 // settimeofday/clock_settime(CLOCK_REALTIME): a global wall-clock offset (seconds)
 // added on top of the RTC-derived epoch. 0 by default so nothing time-dependent
 // (cert validation, apt) shifts unless a process with CAP_SYS_TIME sets the clock.
 int64_t g_wall_offset_sec = 0;
-bool timens_set_offset(Esper *e, const char *s, uint32_t len) {
-    if (e == nullptr || e->time_ns <= 0 || e->time_ns >= 64) return false;
-    // Parse the seconds field of the first line ("monotonic <sec> <nsec>"): skip
-    // the clock-name word, then read the (optionally negative) seconds integer.
-    uint32_t i = 0;
-    for (; i < len && ((s[i] >= 'a' && s[i] <= 'z') || s[i] == ' '); ++i) {}
-    bool neg = false; if (i < len && s[i] == '-') { neg = true; ++i; }
-    int64_t sec = 0; bool indig = false;
-    for (; i < len && s[i] >= '0' && s[i] <= '9'; ++i) { sec = sec * 10 + (s[i] - '0'); indig = true; }
-    if (!indig) return false;
-    g_timens_mono_sec[e->time_ns] = neg ? -sec : sec;
-    return true;
+
+int64_t wall_offset_seconds() {
+    return __atomic_load_n(&g_wall_offset_sec, __ATOMIC_ACQUIRE);
 }
+
+// Linux timerfd stores times in signed nanoseconds. Clamp large positive
+// values before multiplication, retaining the full subsecond precision.
+uint64_t timerfd_ns(uint64_t sec, uint64_t nsec) {
+    if (sec > (static_cast<uint64_t>(INT64_MAX) - nsec) / 1000000000ULL)
+        return INT64_MAX;
+    return sec * 1000000000ULL + nsec;
+}
+
+uint64_t sleep_frequency() {
+    uint64_t frequency;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    return frequency != 0 ? frequency : 62500000;
+}
+
+// Saturate long requests and round fractional counter ticks UP, so a
+// positive sub-tick sleep cannot complete before its requested duration.
+uint64_t sleep_counter_deadline(uint64_t now, uint64_t sec, uint64_t nsec) {
+    const uint64_t frequency = sleep_frequency();
+    const uint64_t available = UINT64_MAX - now;
+    if (sec > available / frequency) return UINT64_MAX;
+    const uint64_t whole = sec * frequency;
+    const uint64_t fraction = nsec * (frequency / 1000000000ULL) +
+        (nsec * (frequency % 1000000000ULL) + 999999999ULL) / 1000000000ULL;
+    if (fraction > available - whole) return UINT64_MAX;
+    return now + whole + fraction;
+}
+
+void sleep_clock_now(Esper *e, int clockid, uint64_t counter,
+                     int64_t *sec, uint64_t *nsec) {
+    if (clockid == 0 /*CLOCK_REALTIME*/) {
+        uint64_t epoch_sec = 0;
+        idol_theory_epoch_nanos(&epoch_sec, nsec);
+        *sec = static_cast<int64_t>(epoch_sec) + wall_offset_seconds();
+        return;
+    }
+    const uint64_t frequency = sleep_frequency();
+    *sec = static_cast<int64_t>(counter / frequency);
+    *nsec = (counter % frequency) * 1000000000ULL / frequency;
+    if (e != nullptr) *sec += e->time_shift;
+}
+
 } // namespace
 
-uint64_t linux_build_startup_stack(Esper *e) {
-    if (e == nullptr) {
-        return 0;
-    }
-    const uint64_t top = e->stack_top;
+uint64_t linux_timerfd_now_ns(bool wall) {
+    int64_t sec = 0;
+    uint64_t nsec = 0;
+    sleep_clock_now(nullptr, wall ? 0 : 1, read_cntpct(), &sec, &nsec);
+    return sec < 0 ? 0 : timerfd_ns(static_cast<uint64_t>(sec), nsec);
+}
 
-    // 16 bytes of randomness for AT_RANDOM (musl seeds its stack canary +
-    // malloc from this). Prefer hardware entropy from the RandomVector
-    // (virtio-rng); fall back to a counter mix if it's absent or short.
-    uint8_t rnd[16];
-    if (drivers::random_vector_read(rnd, 16) != 16) {
-        uint64_t a = read_cntpct();
-        uint64_t b = a * 6364136223846793005ULL + 1442695040888963407ULL;
-        for (int i = 0; i < 8; ++i) {
-            rnd[i] = static_cast<uint8_t>(a >> (i * 8));
-            rnd[i + 8] = static_cast<uint8_t>(b >> (i * 8));
-        }
-    }
-    const uint64_t random_va = (top - 16) & ~uint64_t(15);
+uint64_t linux_relative_counter_deadline(uint64_t now, uint64_t sec, uint64_t nsec) {
+    return sleep_counter_deadline(now, sec, nsec);
+}
 
-    // Collect the argv/envp source. exec_argv is staged by kSysExec / kernel
-    // shell / linux_execve right before load_elf_into_slot. When empty, fall
-    // back to the legacy single-shot behaviour (argv[0] = process name) so
-    // run_elf without argv still works.
-    const char *argv_local0 = e->name;
-    const char *fallback_argv[1] = { argv_local0 };
-    const char *const *argv = (e->exec_argc > 0)
-                                  ? e->exec_argv
-                                  : fallback_argv;
-    const uint32_t argc = (e->exec_argc > 0) ? e->exec_argc : 1;
-    const char *const *envp = e->exec_envp;
-    const uint32_t envc = e->exec_envc;
-
-    // Step 1: lay out strings (argv[i], envp[j]) high-to-low below random_va.
-    // Each string is written verbatim with a trailing NUL; we remember its
-    // user VA so the pointer block can reference it.
-    uint64_t cursor = random_va;
-    uint64_t argv_va[kExecArgvCap] = {};
-    uint64_t envp_va[kExecEnvpCap] = {};
-    auto push_string = [&](const char *s, uint64_t *out_va) -> bool {
-        uint32_t n = 0;
-        while (s != nullptr && s[n] != 0) ++n;
-        cursor -= (n + 1);
-        *out_va = cursor;
-        if (!pr2_write_user(e, cursor, s, n + 1)) return false;
-        return true;
-    };
-    for (uint32_t i = 0; i < argc && i < kExecArgvCap; ++i) {
-        if (!push_string(argv[i], &argv_va[i])) return 0;
+uint64_t linux_absolute_counter_deadline(Esper *e, int clockid, int64_t target_sec,
+                                         uint64_t target_nsec) {
+    const uint64_t now = read_cntpct();
+    int64_t sec = 0;
+    uint64_t nsec = 0;
+    sleep_clock_now(e, clockid, now, &sec, &nsec);
+    // MONOTONIC was derived from `now` itself. REALTIME reads its own later
+    // counter sample, so pair that with one taken afterwards -- late, never early.
+    const uint64_t counter_base = clockid == 0 ? read_cntpct() : now;
+    if (target_sec < sec || (target_sec == sec && target_nsec <= nsec)) return counter_base;
+    uint64_t delta_sec = static_cast<uint64_t>(target_sec) - static_cast<uint64_t>(sec);
+    uint64_t delta_nsec;
+    if (target_nsec < nsec) {
+        --delta_sec;
+        delta_nsec = 1000000000ULL + target_nsec - nsec;
+    } else {
+        delta_nsec = target_nsec - nsec;
     }
-    for (uint32_t i = 0; i < envc && i < kExecEnvpCap; ++i) {
-        if (!push_string(envp[i], &envp_va[i])) return 0;
-    }
-    cursor &= ~uint64_t(15);
+    return sleep_counter_deadline(counter_base, delta_sec, delta_nsec);
+}
 
-    // The aux vector. Pairs of (type, value), AT_NULL last.
-    const uint64_t aux[][2] = {
+uint64_t linux_startup_stack(Esper *e, Shorthand &given) {
+    const uint64_t aux[kStartupPairs][2] = {
         {kAtPhdr, e->elf_phdr_va},
         {kAtPhent, e->elf_phentsize},
         {kAtPhnum, e->elf_phnum},
@@ -278,58 +247,19 @@ uint64_t linux_build_startup_stack(Esper *e) {
         {kAtBase, e->elf_base},
         {kAtFlags, 0},
         {kAtEntry, e->elf_entry},
-        {kAtUid, e->uid},
-        {kAtEuid, e->euid},
-        {kAtGid, e->gid},
-        {kAtEgid, e->egid},
+        {kAtUid, linux_id_seen(e, e->uid, false)},
+        {kAtEuid, linux_id_seen(e, e->euid, false)},
+        {kAtGid, linux_id_seen(e, e->gid, true)},
+        {kAtEgid, linux_id_seen(e, e->egid, true)},
         {kAtHwcap, compute_hwcap()},
-        // AT_SECURE=1 in a setuid/setgid context (uid!=euid or gid!=egid). musl's
-        // libc.secure gates ignoring LD_PRELOAD/LD_LIBRARY_PATH etc. -- without
-        // this a setuid-root binary launched by a non-root user would honour an
-        // attacker's LD_PRELOAD (classic local privesc). Was absent (always 0).
-        {kAtSecure, (e->uid != e->euid || e->gid != e->egid) ? 1u : 0u},
-        {kAtRandom, random_va},
-        {kAtNull, 0},
+        {kAtHwcap2, 0},
+        {kAtClktck, 100},
+        // It runs with rights its caller did not have: the C library then takes no
+        // LD_PRELOAD, LD_LIBRARY_PATH and the like from the environment.
+        {kAtSecure, e->uid != e->euid || e->gid != e->egid ? 1u : 0u},
+        {kAtMinsigstksz, 4720}, // what a signal takes of a stack, as Linux has it without SVE
     };
-    const uint32_t aux_pairs = sizeof(aux) / sizeof(aux[0]);
-
-    // Stack block, low to high: argc, argv[argc] pointers, NULL, envp[envc]
-    // pointers, NULL, auxv pairs.
-    const uint64_t block_bytes = 8 + (argc + 1) * 8 + (envc + 1) * 8 + aux_pairs * 16;
-    uint64_t sp = (cursor - block_bytes) & ~uint64_t(15);
-
-    // Write the random block first (strings already written above).
-    if (!pr2_write_user(e, random_va, rnd, 16)) {
-        return 0;
-    }
-
-    // Now lay down the pointer block at sp.
-    uint64_t cur = sp;
-    auto put64 = [&](uint64_t value) -> bool {
-        const bool ok = pr2_write_user(e, cur, &value, 8);
-        cur += 8;
-        return ok;
-    };
-    if (!put64(argc)) return 0;
-    for (uint32_t i = 0; i < argc; ++i) {
-        if (!put64(argv_va[i])) return 0;
-    }
-    if (!put64(0)) return 0; // argv terminator
-    for (uint32_t i = 0; i < envc; ++i) {
-        if (!put64(envp_va[i])) return 0;
-    }
-    if (!put64(0)) return 0; // envp terminator
-    for (uint32_t i = 0; i < aux_pairs; ++i) {
-        if (!put64(aux[i][0])) return 0;
-        if (!put64(aux[i][1])) return 0;
-    }
-
-    // Consume the staging so the next exec on this slot starts clean.
-    e->exec_argc = 0;
-    e->exec_envc = 0;
-    for (uint32_t i = 0; i < kExecArgvCap; ++i) e->exec_argv[i] = nullptr;
-    for (uint32_t i = 0; i < kExecEnvpCap; ++i) e->exec_envp[i] = nullptr;
-    return sp;
+    return given.write(e->stack_top, aux, kStartupPairs);
 }
 
 // --- helpers shared by the Phase D syscall handlers ---------------------
@@ -358,1583 +288,61 @@ bool ensure_user(Esper *e, uint64_t va, uint64_t len) {
     if (e->mm == nullptr) {
         return true; // Index legacy pool: no VMA list, already fully mapped
     }
-    return pr2_prefault_range(e, va, len);
+    // Readable by the caller itself (not PROT_NONE), then faulted in.
+    return pr2_prepare_user_range(e, va, len, /*write=*/false);
 }
 
-// Copy a user C-string into a kernel buffer, prefaulting one page at a time so
-// the caller never dereferences an unmapped user page at EL1 (an unhandled data
-// abort -> kernel crash). Stops at NUL or cap-1; returns false on a fault before
-// NUL (a page the string runs into has no VMA). Mirrors Linux strncpy_from_user.
-// dst is always NUL-terminated on a true return.
-bool copy_user_cstr(Esper *e, uint64_t va, char *dst, uint32_t cap) {
-    if (e == nullptr || va == 0 || dst == nullptr || cap == 0) {
-        return false;
-    }
-    constexpr uint64_t kUserCeiling = 0x8000000000ULL;
-    uint64_t mapped_page = ~0ULL;
-    for (uint32_t i = 0; i + 1 < cap; ++i) {
-        const uint64_t a = va + i;
-        if (a >= kUserCeiling) return false;
-        const uint64_t pg = a & ~uint64_t(0xFFF);
-        if (pg != mapped_page) {
-            if (!ensure_user(e, pg, 1)) return false; // prefault this page or fail
-            mapped_page = pg;
-        }
-        const char c = *reinterpret_cast<const char *>(a);
-        dst[i] = c;
-        if (c == 0) return true;
-    }
-    dst[cap - 1] = 0; // path longer than cap -> truncate
-    return true;
+// How much of [va, va + len) can be used, from its beginning on: a read or a write that meets
+// a bad page after a good one has done what it could (Linux copy_page_to_iter() and its like).
+// (A page that is still to come from the disk is not a bad one. Nothing of it, then: the call is void, orsola.hpp.)
+static uint64_t usable(Esper *e, uint64_t va, uint64_t len, bool write) {
+    const uint64_t n = pr2_prepare_user_prefix(e, va, len, write);
+    return n < len && folios_missed() ? 0 : n;
+}
+// Not a user's addresses at all (Linux access_ok())? Then nothing is even tried.
+static bool out_of_bounds(uint64_t va, uint64_t len) {
+    constexpr uint64_t kUserCeiling = 0x8000000000ULL; // 1<<39, as in ensure_user
+    return len > kUserCeiling || va > kUserCeiling - len;
+}
+constexpr uint64_t kMostPerCall = 0x7ffff000; // (Linux MAX_RW_COUNT)
+
+// The same for a buffer the kernel is about to STORE into: every byte must also
+// lie in a mapping the caller itself may write. ensure_user alone only proves
+// that something is mapped there, and system calls store through plain
+// pointers -- so read(fd, <read-only memory>, n) reached the hardware's own
+// permission check in kernel mode. (That is survivable now, see el1_sync_fixup,
+// but the right answer is EFAULT before anything is consumed or stored.)
+// pr2_user_range_writable is the test pr2_copy_to_user applies.
+bool ensure_user_write(Esper *e, uint64_t va, uint64_t len) {
+    if (e == nullptr || va == 0) return false;
+    if (len == 0) return true;
+    constexpr uint64_t kUserCeiling = 0x8000000000ULL; // 1<<39, as in ensure_user
+    if (va >= kUserCeiling || len > kUserCeiling || va + len > kUserCeiling) return false;
+    if (e->mm == nullptr) return true; // Index legacy pool
+    // Writable by the caller itself, then faulted in with copy-on-write broken.
+    return pr2_prepare_user_range(e, va, len, /*write=*/true);
 }
 
-// --- TTY / termios (the console line discipline) ---------------------------
-// One console, so one termios state. Linux aarch64 struct termios is
-// { u32 c_iflag, c_oflag, c_cflag, c_lflag; u8 c_line; u8 c_cc[19]; }. We keep
-// a 64-byte blob so TCGETS/TCSETS round-trip whatever the program sets, and
-// read the lflag (offset 12) to decide canonical-vs-raw / echo / signals.
-constexpr uint32_t kICANON = 0x0002;
-constexpr uint32_t kECHO = 0x0008;
-constexpr uint32_t kISIG = 0x0001;
-// kSigInt (= 2) comes from fortis931.hpp.
-
-uint8_t g_termios[64];
-bool g_termios_init = false;
-
-// Scratch buffer for getdents64 (file scope to avoid a function-local static).
-// /bin alone already has ~95 entries (busybox applet symlinks); bumped from 64
-// after `ls /bin | wc -l` truncated. Each entry is ~104 bytes so 256 ~= 26 KiB.
-// PER-CPU: getdents64 fills this then packs it into the user buffer within one
-// syscall. EL1 syscalls are never preempted/migrated (esper_preempt bails when
-// it interrupts EL1), so this_cpu_id() is stable across fill+pack -- but two
-// CPUs running getdents64 concurrently would otherwise clobber a single shared
-// buffer (concurrent `ls` in two SSH sessions => corrupted listings). One row
-// per CPU makes it race-free with no lock. ~26 KiB * 8 = ~208 KiB bss.
-constexpr uint32_t kGetdentsScratchCpus = 8; // >= kMaxCpus (artificial_heaven.hpp)
-LateranEntry g_dirents[kGetdentsScratchCpus][2048]; // 256->2048: /var/lib/dpkg/info has 485+ files (base), /usr/bin 293; a 256 cap truncated readdir
-// Second per-CPU row used only by overlayfs getdents union: each non-primary
-// lowerdir is listed here, then its fresh entries are merged into g_dirents.
-// 1024 (< g_dirents' 2048) is generous for an overlay merge dir; a lowerdir with
-// more entries has the overflow dropped from the union (never happens for normal
-// listings -- this row is untouched unless an overlay is mounted).
-constexpr uint32_t kOvlUnionCap = 1024;
-LateranEntry g_dirents_ovl[kGetdentsScratchCpus][kOvlUnionCap];
-
-// AT_FDCWD: openat/unlinkat/etc. dirfd value that means "resolve relative
-// paths against the caller's cwd". Linux defines it as -100.
-constexpr int32_t kAtFdCwd = -100;
-
-// Reusable scratch for path resolution. Two slots so the cwd/relative input
-// and the normalized result don't have to share. File-scope (the same reason
-// g_dirents is): a freestanding C++ build has no __cxa_guard_* for function
-// statics.
-char g_path_join[kCwdCap];
-char g_path_norm[kCwdCap];
-
-// Resolve `path` against the Esper's cwd (or `dirfd_path` if non-null and the
-// caller passed a real dirfd). Writes a normalized absolute path to `out` and
-// returns true. Absolute paths get normalized in place; relative paths are
-// prepended with the base. The normalizer collapses "//" / "." / ".." per
-// POSIX, but does not touch symlinks (none here).
-bool resolve_path(Esper *e, const char *dirfd_path, const char *path,
-                  char *out, uint32_t cap) {
-    if (path == nullptr || cap < 2 || out == nullptr) {
-        return false;
+int64_t linux_copy_text(Esper *e, uint64_t va, char *to, uint32_t cap) {
+    if (e == nullptr || va == 0) return -14;
+    uint32_t done = 0;
+    for (uint32_t piece = 64; done < cap; piece = 512) { // (most are short; none goes on into the next page unasked)
+        const uint64_t at = va + done;
+        uint32_t n = 0x1000u - static_cast<uint32_t>(at & 0xFFFu);
+        if (n > piece) n = piece;
+        if (n > cap - done) n = cap - done;
+        if (at >= 0x8000000000ull || !pr2_copy_from_user(e, at, to + done, n)) return -14;
+        for (; n != 0; --n, ++done) if (to[done] == 0) return done;
     }
-    // Stage 1: build a flat "base + / + path" into g_path_join.
-    // chroot: absolute paths resolve UNDER e->root_dir (empty == no chroot, so
-    // this is identical to before); ".." is floored at root_depth in stage 2 so
-    // the jail can't be escaped. Relative paths inherit the prefix through the
-    // cwd / dirfd base, both of which are stored as REAL (root-prefixed) paths.
-    const char *root = (e != nullptr) ? e->root_dir : "";
-    const uint32_t root_floor = (e != nullptr) ? e->root_depth : 0;
-    // Tell the ext2 resolver this caller's chroot so absolute symlink targets
-    // (e.g. the dpkg /usr/bin/awk -> /etc/alternatives/awk -> /usr/bin/mawk
-    // alternatives chain) re-root inside the jail instead of escaping to the
-    // real fs root. Refreshed on every path resolution; "" for non-chrooted.
-    ext2_set_chroot_prefix(root);
-    uint32_t n = 0;
-    if (path[0] == '/') {
-        // Absolute: ignore the cwd base, but prepend the chroot root (if any).
-        uint32_t ri = 0;
-        while (root[ri] != 0 && n + 1 < kCwdCap) g_path_join[n++] = root[ri++];
-        uint32_t pi = 0;
-        while (path[pi] != 0 && n + 1 < kCwdCap) g_path_join[n++] = path[pi++];
-        g_path_join[n] = 0;
-    } else {
-        const char *base = (dirfd_path != nullptr && dirfd_path[0] != 0)
-                               ? dirfd_path
-                               : (e != nullptr ? e->cwd : "/");
-        uint32_t bi = 0;
-        while (base[bi] != 0 && n + 1 < kCwdCap) {
-            g_path_join[n++] = base[bi++];
-        }
-        if (n == 0 || g_path_join[n - 1] != '/') {
-            if (n + 1 < kCwdCap) g_path_join[n++] = '/';
-        }
-        uint32_t pi = 0;
-        while (path[pi] != 0 && n + 1 < kCwdCap) {
-            g_path_join[n++] = path[pi++];
-        }
-        g_path_join[n] = 0;
-    }
-
-    // Stage 2: normalize. Walk components, build a stack of offsets into out
-    // so ".." can pop the previous component cheaply. out always begins with
-    // exactly one '/'.
-    out[0] = '/';
-    uint32_t out_n = 1;
-    uint32_t starts[kCwdCap / 2];
-    uint32_t depth = 0;
-
-    uint32_t i = 0;
-    while (g_path_join[i] != 0) {
-        while (g_path_join[i] == '/') ++i;
-        if (g_path_join[i] == 0) break;
-        // [i .. j) is the next component.
-        uint32_t j = i;
-        while (g_path_join[j] != 0 && g_path_join[j] != '/') ++j;
-        const uint32_t clen = j - i;
-        const bool is_dot = clen == 1 && g_path_join[i] == '.';
-        const bool is_dotdot = clen == 2 && g_path_join[i] == '.' && g_path_join[i + 1] == '.';
-        if (is_dot) {
-            // no-op
-        } else if (is_dotdot) {
-            // Floor at root_floor (the chroot root's component count) so ".."
-            // can never climb above the jail root. root_floor==0 == no chroot.
-            if (depth > root_floor) {
-                --depth;
-                out_n = starts[depth];
-            }
-        } else {
-            if (out_n + clen + 1 >= cap) return false;
-            // Reserve a '/' separator: out always has a trailing slash *between*
-            // components. The first component is appended directly after the
-            // root '/' (out_n == 1). Subsequent components get their own '/'.
-            if (out_n > 1) out[out_n++] = '/';
-            starts[depth++] = out_n;
-            for (uint32_t k = 0; k < clen; ++k) out[out_n++] = g_path_join[i + k];
-        }
-        i = j;
-    }
-    out[out_n] = 0;
-    if (out_n == 1) {
-        // Root: ensure it's just "/".
-        out[0] = '/';
-        out[1] = 0;
-    }
-    return true;
+    return -36;
 }
 
-// openat-style: pick the right base path for a dirfd. AT_FDCWD or any dirfd
-// that isn't a real open dir → use cwd via resolve_path(e, nullptr, ...).
-// ---- AF_NETLINK (NETLINK_ROUTE). Minimal responder: a write/sendmsg of an
-// RTM_GETLINK request generates an RTM_NEWLINK dump (lo + eth0) + NLMSG_DONE into
-// a per-socket buffer the program reads back -- the common "enumerate interfaces"
-// path (libnl/iproute2). RTM_GETADDR (lo + eth0 addrs) and RTM_GETROUTE (default
-// + subnet route) are served too -- enough for `ip addr` / `ip route`.
-struct NetlinkSock { bool used; uint32_t len, off; uint8_t buf[2048]; };
-NetlinkSock g_netlink[8] = {};
-int netlink_alloc() {
-    for (uint32_t i = 0; i < 8; ++i) if (!g_netlink[i].used) { g_netlink[i] = NetlinkSock{}; g_netlink[i].used = true; return static_cast<int>(i); }
-    return -1;
-}
-void netlink_free(int s) { if (s >= 0 && s < 8) g_netlink[s].used = false; }
-void nl_w32(uint8_t *b, uint32_t v) { for (int i = 0; i < 4; ++i) b[i] = (v >> (i * 8)) & 0xff; }
-void nl_w16(uint8_t *b, uint16_t v) { b[0] = v & 0xff; b[1] = (v >> 8) & 0xff; }
-uint32_t nl_r32(const uint8_t *b) { return b[0] | (b[1] << 8) | (b[2] << 16) | (static_cast<uint32_t>(b[3]) << 24); }
-uint16_t nl_r16(const uint8_t *b) { return static_cast<uint16_t>(b[0] | (b[1] << 8)); }
+constexpr uint32_t kICANON = 0x0002, kTOSTOP = 0x0100; // c_lflag
 
-// ---- Dynamically-created interfaces (veth), driven by RTM_NEWLINK ----------
-// `ip link add <a> type veth peer name <b>` sends one RTM_NEWLINK carrying a
-// nested IFLA_LINKINFO{IFLA_INFO_KIND="veth", IFLA_INFO_DATA{VETH_INFO_PEER{...}}}.
-// We model the two ends as name-keyed NetIf entries (block-4 control plane on top
-// of antenna.cpp's IP-keyed veth routing, which the later RTM_NEWADDR/SETLINK wire
-// up). lo(1)/eth0(2) stay synthetic in the dumps; created ifindexes start at 3.
-struct NetIf {
-    char name[16];
-    uint32_t ifindex;
-    int net_ns;      // 0 = host ns
-    uint8_t ip[4];
-    bool has_ip;
-    int peer;        // index into g_netif of the veth peer, or -1
-    bool up;
-    bool wired;      // antenna_veth_connect already called for this pair
-    bool used;
-};
-NetIf g_netif[16] = {};
-uint32_t g_next_ifindex = 3;
-
-int netif_alloc() {
-    // Reserve the slot (used=true) before returning so a second alloc for the same
-    // pair doesn't hand back the same index.
-    for (uint32_t i = 0; i < 16; ++i) if (!g_netif[i].used) { g_netif[i] = NetIf{}; g_netif[i].used = true; return static_cast<int>(i); }
-    return -1;
-}
-// Find a type-`type` attribute within a [attrs, attrs+len) rtattr stream. Returns
-// its payload (and *plen) or nullptr. rtattr = {u16 len, u16 type, payload}, the
-// len covers the 4-byte header, and each entry is 4-byte aligned.
-const uint8_t *nl_find_attr(const uint8_t *attrs, uint32_t len, uint16_t type, uint32_t *plen) {
-    uint32_t off = 0;
-    while (off + 4 <= len) {
-        const uint16_t alen = nl_r16(attrs + off);
-        const uint16_t atype = nl_r16(attrs + off + 2);
-        if (alen < 4 || off + alen > len) break;
-        if (atype == type) { *plen = alen - 4u; return attrs + off + 4; }
-        off += (alen + 3u) & ~3u;
-    }
-    return nullptr;
-}
-void netif_name_copy(char *dst, const uint8_t *src, uint32_t n) {
-    if (n > 15) n = 15;
-    uint32_t k = 0;
-    for (; k < n && src[k] != 0; ++k) dst[k] = static_cast<char>(src[k]);
-    dst[k] = 0;
-}
-// Handle an RTM_NEWLINK create for a veth pair. `data` is the whole netlink msg
-// (nlmsghdr(16) + ifinfomsg(16) + attrs). Creates two paired NetIf entries in the
-// host ns with no IP yet (RTM_NEWADDR/RTM_SETLINK fill those in). Returns 0 on
-// success, a negative errno on malformed / non-veth / table-full.
-int netlink_do_newlink(const uint8_t *data, uint32_t len) {
-    if (len < 32) return -22; // -EINVAL
-    const uint8_t *attrs = data + 32;
-    const uint32_t attrs_len = len - 32;
-    uint32_t nlen = 0;
-    const uint8_t *ifname = nl_find_attr(attrs, attrs_len, 3 /*IFLA_IFNAME*/, &nlen);
-    uint32_t li_len = 0;
-    const uint8_t *linkinfo = nl_find_attr(attrs, attrs_len, 18 /*IFLA_LINKINFO*/, &li_len);
-    if (ifname == nullptr || linkinfo == nullptr) return -22;
-    uint32_t kind_len = 0;
-    const uint8_t *kind = nl_find_attr(linkinfo, li_len, 1 /*IFLA_INFO_KIND*/, &kind_len);
-    if (kind == nullptr || kind_len < 4 ||
-        !(kind[0] == 'v' && kind[1] == 'e' && kind[2] == 't' && kind[3] == 'h'))
-        return -95; // -EOPNOTSUPP: only veth is supported here
-    // Peer name from IFLA_INFO_DATA -> VETH_INFO_PEER{ifinfomsg + IFLA_IFNAME}.
-    // Default to "<name>p" if the peer name attr is absent (ip always sends it).
-    const uint8_t *peer_name = nullptr; uint32_t peer_nlen = 0;
-    uint32_t data_len = 0;
-    const uint8_t *info_data = nl_find_attr(linkinfo, li_len, 2 /*IFLA_INFO_DATA*/, &data_len);
-    if (info_data != nullptr) {
-        uint32_t peer_len = 0;
-        const uint8_t *peer = nl_find_attr(info_data, data_len, 1 /*VETH_INFO_PEER*/, &peer_len);
-        if (peer != nullptr && peer_len >= 16)
-            peer_name = nl_find_attr(peer + 16, peer_len - 16, 3 /*IFLA_IFNAME*/, &peer_nlen);
-    }
-    const int a = netif_alloc();
-    const int b = netif_alloc();
-    if (a < 0 || b < 0) { if (a >= 0) g_netif[a].used = false; if (b >= 0) g_netif[b].used = false; return -28; } // -ENOSPC
-    g_netif[a].net_ns = 0; g_netif[a].peer = b; g_netif[a].ifindex = g_next_ifindex++;
-    g_netif[b].net_ns = 0; g_netif[b].peer = a; g_netif[b].ifindex = g_next_ifindex++;
-    netif_name_copy(g_netif[a].name, ifname, nlen);
-    if (peer_name != nullptr) netif_name_copy(g_netif[b].name, peer_name, peer_nlen);
-    else { netif_name_copy(g_netif[b].name, ifname, nlen); uint32_t k = 0; while (g_netif[b].name[k]) ++k; if (k < 15) { g_netif[b].name[k] = 'p'; g_netif[b].name[k + 1] = 0; } }
-    return 0;
-}
-
-int netif_by_index(uint32_t ifindex) {
-    for (uint32_t i = 0; i < 16; ++i) if (g_netif[i].used && g_netif[i].ifindex == ifindex) return static_cast<int>(i);
-    return -1;
-}
-// Resolve a pid to its net_ns (RTM_SETLINK's IFLA_NET_NS_PID move). -1 if no such pid.
-int netif_pid_net_ns(uint32_t pid) {
-    for (uint32_t i = 0; i < kMaxEspers; ++i) {
-        Esper *e = esper_at(i);
-        if (e != nullptr && e->state != EsperState::free && static_cast<uint32_t>(e->pid) == pid) return e->net_ns;
-    }
-    return -1;
-}
-// Once a veth pair is fully configured -- both ends have an IP, one end sits in the
-// host ns (0) and the other in a container ns, and both are UP -- wire it into
-// antenna.cpp's IP-keyed veth routing (the data plane vethpair/vethtcp already
-// exercise). Idempotent (the `wired` flag guards against re-wiring).
-void netif_try_wire(int idx) {
-    if (idx < 0 || idx >= 16 || !g_netif[idx].used) return;
-    const int p = g_netif[idx].peer;
-    if (p < 0 || p >= 16 || !g_netif[p].used) return;
-    NetIf &a = g_netif[idx]; NetIf &b = g_netif[p];
-    if (a.wired || b.wired) return;
-    if (!a.has_ip || !b.has_ip || !a.up || !b.up) return;
-    NetIf *host = nullptr, *child = nullptr;
-    if (a.net_ns == 0 && b.net_ns != 0) { host = &a; child = &b; }
-    else if (b.net_ns == 0 && a.net_ns != 0) { host = &b; child = &a; }
-    else return;
-    if (antenna_veth_connect(host->ip, child->net_ns, child->ip)) { a.wired = true; b.wired = true; }
-}
-// RTM_SETLINK / modify (also RTM_NEWLINK with a non-zero ifi_index): move an
-// interface to a netns (IFLA_NET_NS_PID) and/or set its UP flag.
-int netlink_do_setlink(const uint8_t *data, uint32_t len, uint32_t ifindex) {
-    if (len < 32) return -22;
-    const uint32_t ifi_flags = nl_r32(data + 24);
-    const uint32_t ifi_change = nl_r32(data + 28);
-    const int ni = netif_by_index(ifindex);
-    if (ni < 0) return -19; // -ENODEV
-    const uint8_t *attrs = data + 32;
-    const uint32_t attrs_len = len - 32;
-    uint32_t plen = 0;
-    const uint8_t *nspid = nl_find_attr(attrs, attrs_len, 19 /*IFLA_NET_NS_PID*/, &plen);
-    if (nspid != nullptr && plen >= 4) {
-        const int ns = netif_pid_net_ns(nl_r32(nspid));
-        if (ns >= 0) g_netif[ni].net_ns = ns;
-    }
-    // IFLA_NET_NS_FD (attr 28): move the interface into the netns referenced by an
-    // open nsfd (/proc/<pid>/ns/net). iproute2 `ip link set <if> netns <name>` and
-    // container runtimes (runc/docker) pass the target netns as an fd, not a pid.
-    // The nsfd already carries the target net_ns id (sock_idx) + kind (pipe_idx==1
-    // for net), captured at open time -- the same fields setns(2) consumes.
-    uint32_t flen = 0;
-    const uint8_t *nsfd = nl_find_attr(attrs, attrs_len, 28 /*IFLA_NET_NS_FD*/, &flen);
-    if (nsfd != nullptr && flen >= 4) {
-        const int32_t fd = static_cast<int32_t>(nl_r32(nsfd));
-        Esper *me = cur_esper();
-        if (me == nullptr || fd < 0 || static_cast<uint32_t>(fd) >= kMaxFds ||
-            me->fds[fd].kind != FdKind::nsfd)
-            return -9;                        // -EBADF: not an open namespace fd
-        if (me->fds[fd].pipe_idx != 1 /*net*/)
-            return -22;                       // -EINVAL: a uts nsfd, not a net one
-        g_netif[ni].net_ns = me->fds[fd].sock_idx; // the captured target net_ns id
-    }
-    if (ifi_change & 1u /*IFF_UP*/) g_netif[ni].up = (ifi_flags & 1u) != 0;
-    netif_try_wire(ni);
-    return 0;
-}
-// RTM_NEWADDR: assign an IPv4 address to an interface (by ifa_index).
-int netlink_do_newaddr(const uint8_t *data, uint32_t len) {
-    if (len < 24) return -22; // nlmsghdr(16) + ifaddrmsg(8)
-    const uint32_t ifindex = nl_r32(data + 20);
-    const uint8_t *attrs = data + 24;
-    const uint32_t attrs_len = len - 24;
-    uint32_t alen = 0;
-    const uint8_t *addr = nl_find_attr(attrs, attrs_len, 2 /*IFA_LOCAL*/, &alen);
-    if (addr == nullptr) addr = nl_find_attr(attrs, attrs_len, 1 /*IFA_ADDRESS*/, &alen);
-    if (addr == nullptr || alen < 4) return -22;
-    const int ni = netif_by_index(ifindex);
-    if (ni < 0) return -19;
-    for (int k = 0; k < 4; ++k) g_netif[ni].ip[k] = addr[k];
-    g_netif[ni].has_ip = true;
-    netif_try_wire(ni);
-    return 0;
-}
-// Dispatch an RTM_NEWLINK: ifi_index 0 + veth LINKINFO = create; else a modify.
-int netlink_do_link(const uint8_t *data, uint32_t len) {
-    const uint32_t ifindex = (len >= 24) ? nl_r32(data + 20) : 0;
-    if (ifindex == 0) return netlink_do_newlink(data, len);
-    return netlink_do_setlink(data, len, ifindex);
-}
-// RTM_DELLINK (`ip link del`): remove an interface and its veth peer, unwire the
-// routing, and reclaim both g_netif slots.
-int netlink_do_dellink(const uint8_t *data, uint32_t len) {
-    if (len < 24) return -22;
-    const int ni = netif_by_index(nl_r32(data + 20));
-    if (ni < 0) return -19; // -ENODEV
-    const int p = g_netif[ni].peer;
-    if (g_netif[ni].wired) antenna_veth_disconnect(g_netif[ni].ip); // frees both g_veth slots
-    if (p >= 0 && p < 16) g_netif[p].used = false;
-    g_netif[ni].used = false;
-    return 0;
-}
-
-uint32_t netlink_build_getlink(uint8_t *buf, uint32_t cap, uint32_t seq) {
-    uint32_t o = 0;
-    // Emit one RTM_NEWLINK message for interface (name,type,index,flags).
-    auto emit_link = [&](const char *name, uint16_t iftype, uint32_t index, uint32_t flags) {
-        uint32_t nl = 0; while (name[nl]) ++nl;
-        const uint32_t rta_len = 4 + nl + 1, rta_pad = (rta_len + 3) & ~3u;
-        const uint32_t msglen = 16 + 16 + rta_pad;
-        if (o + msglen > cap) return;
-        uint8_t *m = buf + o;
-        nl_w32(m + 0, msglen); nl_w16(m + 4, 16); nl_w16(m + 6, 2); nl_w32(m + 8, seq); nl_w32(m + 12, 0); // nlmsghdr (RTM_NEWLINK, MULTI)
-        m[16] = 0; m[17] = 0; nl_w16(m + 18, iftype); nl_w32(m + 20, index); nl_w32(m + 24, flags); nl_w32(m + 28, 0); // ifinfomsg
-        uint8_t *a = m + 32;
-        nl_w16(a + 0, static_cast<uint16_t>(rta_len)); nl_w16(a + 2, 3); // IFLA_IFNAME
-        for (uint32_t k = 0; k < nl; ++k) a[4 + k] = static_cast<uint8_t>(name[k]);
-        for (uint32_t k = rta_len; k < rta_pad; ++k) a[k] = 0;
-        o += msglen;
-    };
-    emit_link("lo", 772, 1, 1u | 8u | 64u);
-    emit_link("eth0", 1, 2, 1u | 2u | 64u);
-    // Dynamically-created veth interfaces (only those in the host ns show in a
-    // host-ns `ip link` dump; ARPHRD_ETHER=1, IFF_BROADCAST|MULTICAST, UP if set).
-    for (uint32_t i = 0; i < 16; ++i) {
-        if (!g_netif[i].used || g_netif[i].net_ns != 0) continue;
-        const uint32_t fl = 2u | 16u | (g_netif[i].up ? 1u : 0u); // BROADCAST|MULTICAST[|UP]
-        emit_link(g_netif[i].name, 1, g_netif[i].ifindex, fl);
-    }
-    if (o + 20 <= cap) { // NLMSG_DONE
-        uint8_t *m = buf + o;
-        nl_w32(m + 0, 20); nl_w16(m + 4, 3); nl_w16(m + 6, 2); nl_w32(m + 8, seq); nl_w32(m + 12, 0); nl_w32(m + 16, 0);
-        o += 20;
-    }
-    return o;
-}
-// RTM_GETADDR -> RTM_NEWADDR dump: lo (127.0.0.1/8, scope host) + eth0 (the
-// current IPv4/24, scope universe) when DHCP has assigned one. Each message is
-// nlmsghdr(16) + ifaddrmsg(8) + IFA_ADDRESS(8) + IFA_LOCAL(8) = 40 bytes. This is
-// what `ip addr` reads after its RTM_GETLINK pass; without it `ip addr` shows the
-// interfaces but no addresses.
-uint32_t netlink_build_getaddr(uint8_t *buf, uint32_t cap, uint32_t seq) {
-    struct AddrDef { uint8_t prefixlen, scope; uint32_t index; uint8_t ip[4]; };
-    AddrDef addrs[8]; // lo + eth0 + up to 6 veth addresses
-    uint32_t n_addr = 0;
-    addrs[n_addr++] = AddrDef{ 8, 254 /*RT_SCOPE_HOST*/, 1, {127, 0, 0, 1} }; // lo
-    uint8_t eth_ip[4] = {};
-    if (drivers::misaka_mail_get_ip(eth_ip)) {
-        addrs[n_addr++] = AddrDef{ 24, 0 /*RT_SCOPE_UNIVERSE*/, 2,
-                                   {eth_ip[0], eth_ip[1], eth_ip[2], eth_ip[3]} }; // eth0
-    }
-    // Dynamically-created veth interfaces (host ns) with an assigned IP, so
-    // `ip addr show` lists their addresses alongside lo/eth0.
-    for (uint32_t i = 0; i < 16 && n_addr < 8; ++i) {
-        if (!g_netif[i].used || g_netif[i].net_ns != 0 || !g_netif[i].has_ip) continue;
-        addrs[n_addr++] = AddrDef{ 24, 0 /*UNIVERSE*/, g_netif[i].ifindex,
-                                   {g_netif[i].ip[0], g_netif[i].ip[1], g_netif[i].ip[2], g_netif[i].ip[3]} };
-    }
-    uint32_t o = 0;
-    for (uint32_t i = 0; i < n_addr; ++i) {
-        const uint32_t msglen = 16 + 8 + 8 + 8;
-        if (o + msglen > cap) break;
-        uint8_t *m = buf + o;
-        nl_w32(m + 0, msglen); nl_w16(m + 4, 20 /*RTM_NEWADDR*/); nl_w16(m + 6, 2 /*NLM_F_MULTI*/);
-        nl_w32(m + 8, seq); nl_w32(m + 12, 0); // nlmsghdr
-        m[16] = 2 /*AF_INET*/; m[17] = addrs[i].prefixlen; m[18] = 0 /*flags*/; m[19] = addrs[i].scope;
-        nl_w32(m + 20, addrs[i].index); // ifaddrmsg
-        uint8_t *a = m + 24;
-        nl_w16(a + 0, 8); nl_w16(a + 2, 1 /*IFA_ADDRESS*/); for (int k = 0; k < 4; ++k) a[4 + k] = addrs[i].ip[k];
-        nl_w16(a + 8, 8); nl_w16(a + 10, 2 /*IFA_LOCAL*/); for (int k = 0; k < 4; ++k) a[12 + k] = addrs[i].ip[k];
-        o += msglen;
-    }
-    if (o + 20 <= cap) { // NLMSG_DONE
-        uint8_t *m = buf + o;
-        nl_w32(m + 0, 20); nl_w16(m + 4, 3); nl_w16(m + 6, 2); nl_w32(m + 8, seq); nl_w32(m + 12, 0); nl_w32(m + 16, 0);
-        o += 20;
-    }
-    return o;
-}
-// RTM_GETROUTE -> RTM_NEWROUTE dump: the default route (0/0 via the gateway, dev
-// eth0) plus the eth0 on-link subnet route (/24), when DHCP has an address. This
-// is what `ip route` reads. Each msg = nlmsghdr(16) + rtmsg(12) + two rtattrs(8).
-uint32_t netlink_build_getroute(uint8_t *buf, uint32_t cap, uint32_t seq) {
-    uint8_t ip[4] = {};
-    const bool have = drivers::misaka_mail_get_ip(ip);
-    uint32_t o = 0;
-    auto emit = [&](uint8_t dst_len, uint8_t scope, bool with_dst, const uint8_t d[4],
-                    bool with_gw, const uint8_t gw[4]) {
-        const uint32_t msglen = 16 + 12 + (with_dst ? 8u : 0u) + (with_gw ? 8u : 0u) + 8u /*OIF*/;
-        if (o + msglen > cap) return;
-        uint8_t *m = buf + o;
-        nl_w32(m + 0, msglen); nl_w16(m + 4, 24 /*RTM_NEWROUTE*/); nl_w16(m + 6, 2 /*NLM_F_MULTI*/);
-        nl_w32(m + 8, seq); nl_w32(m + 12, 0); // nlmsghdr
-        m[16] = 2 /*AF_INET*/; m[17] = dst_len; m[18] = 0; m[19] = 0; // family,dst_len,src_len,tos
-        m[20] = 254 /*RT_TABLE_MAIN*/; m[21] = 3 /*RTPROT_BOOT*/; m[22] = scope; m[23] = 1 /*RTN_UNICAST*/;
-        nl_w32(m + 24, 0); // rtm_flags
-        uint8_t *a = m + 28;
-        if (with_dst) { nl_w16(a, 8); nl_w16(a + 2, 1 /*RTA_DST*/); for (int k = 0; k < 4; ++k) a[4 + k] = d[k]; a += 8; }
-        if (with_gw)  { nl_w16(a, 8); nl_w16(a + 2, 5 /*RTA_GATEWAY*/); for (int k = 0; k < 4; ++k) a[4 + k] = gw[k]; a += 8; }
-        nl_w16(a, 8); nl_w16(a + 2, 4 /*RTA_OIF*/); nl_w32(a + 4, 2 /*eth0 index*/);
-        o += msglen;
-    };
-    if (have) {
-        const uint8_t gw[4] = {ip[0], ip[1], ip[2], 1};        // x.y.z.1 (misaka gateway)
-        const uint8_t net[4] = {ip[0], ip[1], ip[2], 0};       // x.y.z.0/24
-        emit(0, 0 /*UNIVERSE*/, false, nullptr, true, gw);     // default via gw
-        emit(24, 253 /*RT_SCOPE_LINK*/, true, net, false, nullptr); // subnet on-link
-    }
-    if (o + 20 <= cap) { // NLMSG_DONE
-        uint8_t *m = buf + o;
-        nl_w32(m + 0, 20); nl_w16(m + 4, 3); nl_w16(m + 6, 2); nl_w32(m + 8, seq); nl_w32(m + 12, 0); nl_w32(m + 16, 0);
-        o += 20;
-    }
-    return o;
-}
-int64_t netlink_send(int slot, const uint8_t *data, uint32_t len) {
-    if (slot < 0 || slot >= 8 || !g_netlink[slot].used) return -9;
-    NetlinkSock &s = g_netlink[slot];
-    const uint16_t type = (len >= 6) ? nl_r16(data + 4) : 0;
-    const uint32_t seq = (len >= 12) ? nl_r32(data + 8) : 0;
-    if (type == 18 /*RTM_GETLINK*/) s.len = netlink_build_getlink(s.buf, sizeof(s.buf), seq);
-    else if (type == 22 /*RTM_GETADDR*/) s.len = netlink_build_getaddr(s.buf, sizeof(s.buf), seq);
-    else if (type == 26 /*RTM_GETROUTE*/) s.len = netlink_build_getroute(s.buf, sizeof(s.buf), seq);
-    else if (type == 16 /*RTM_NEWLINK*/ || type == 17 /*RTM_DELLINK*/ ||
-             type == 19 /*RTM_SETLINK*/ || type == 20 /*RTM_NEWADDR*/) {
-        // `ip link add/del/set` and `ip addr add` requests. Reply with an
-        // NLMSG_ERROR ack carrying the result (0 = success) + echoed request header.
-        int rc;
-        if (type == 20) rc = netlink_do_newaddr(data, len);
-        else if (type == 19) rc = netlink_do_setlink(data, len, (len >= 24) ? nl_r32(data + 20) : 0);
-        else if (type == 17) rc = netlink_do_dellink(data, len);
-        else rc = netlink_do_link(data, len);
-        uint8_t *m = s.buf;
-        nl_w32(m + 0, 36); nl_w16(m + 4, 2 /*NLMSG_ERROR*/); nl_w16(m + 6, 0);
-        nl_w32(m + 8, seq); nl_w32(m + 12, 0);
-        nl_w32(m + 16, static_cast<uint32_t>(rc)); // error: 0 ack, else -errno
-        for (uint32_t k = 0; k < 16 && k < len; ++k) m[20 + k] = data[k];
-        s.len = 36;
-    }
-    else { uint8_t *m = s.buf; nl_w32(m + 0, 20); nl_w16(m + 4, 3); nl_w16(m + 6, 0); nl_w32(m + 8, seq); nl_w32(m + 12, 0); nl_w32(m + 16, 0); s.len = 20; }
-    s.off = 0;
-    return len;
-}
-int64_t netlink_recv(int slot, uint8_t *out, uint32_t cap) {
-    if (slot < 0 || slot >= 8 || !g_netlink[slot].used) return -9;
-    NetlinkSock &s = g_netlink[slot];
-    const uint32_t avail = (s.len > s.off) ? (s.len - s.off) : 0;
-    const uint32_t n = (avail < cap) ? avail : cap;
-    for (uint32_t k = 0; k < n; ++k) out[k] = s.buf[s.off + k];
-    s.off += n;
-    return static_cast<int64_t>(n);
-}
-
-// ---- Native IPv6 loopback (真原生 v6 milestone 1) --------------------------
-// The existing AF_INET6 path collapses every v6 address to a v4 one (::1->127.x,
-// ::ffff:a.b.c.d/low-32 otherwise) and routes over the v4 Antenna. That works for
-// dual-stack apps talking to v4 hosts but LOSES the full 16-byte address -- two
-// distinct v6 addresses sharing low bytes collide, and recvfrom reports a v4-mapped
-// source. This adds a small NATIVE v6 loopback: a socket bound to a real v6 address
-// (a6[0] != 0, i.e. fe80::/fec0::/fd00:: -- NOT ::1 or ::ffff:) registers its FULL
-// address; a native-v6 sendto to such an address is delivered locally by full
-// address, and recvfrom returns the true 16-byte source. Purely additive: ::1 and
-// ::ffff: still take the v4 path unchanged, and non-v6 traffic never touches this.
-bool v6_is_native(const uint8_t a6[16]) { return a6[0] != 0; }
-bool v6_eq(const uint8_t a[16], const uint8_t b[16]) { for (int i = 0; i < 16; ++i) if (a[i] != b[i]) return false; return true; }
-struct V6Dgram { bool used; uint8_t src[16]; uint16_t sport; uint32_t len; uint8_t data[512]; };
-struct V6Sock {
-    bool used; int sock_slot; uint8_t addr[16]; uint16_t port; V6Dgram rx[4];
-    bool listening; int backlog[8]; int nback; // native-v6 TCP loopback accept queue (M2)
-};
-V6Sock g_v6socks[16] = {};
-int v6_find_bound(const uint8_t addr[16], uint16_t port) {
-    for (uint32_t i = 0; i < 16; ++i)
-        if (g_v6socks[i].used && g_v6socks[i].port == port && v6_eq(g_v6socks[i].addr, addr)) return static_cast<int>(i);
-    return -1;
-}
-int v6_entry_for_slot(int sock_slot) {
-    for (uint32_t i = 0; i < 16; ++i) if (g_v6socks[i].used && g_v6socks[i].sock_slot == sock_slot) return static_cast<int>(i);
-    return -1;
-}
-// Register a v6 socket's full bound address. Reuses an existing entry for the slot.
-void v6_bind(int sock_slot, const uint8_t addr[16], uint16_t port) {
-    int e = v6_entry_for_slot(sock_slot);
-    if (e < 0) { for (uint32_t i = 0; i < 16; ++i) if (!g_v6socks[i].used) { e = static_cast<int>(i); break; } }
-    if (e < 0) return;
-    g_v6socks[e] = V6Sock{}; g_v6socks[e].used = true; g_v6socks[e].sock_slot = sock_slot;
-    for (int i = 0; i < 16; ++i) g_v6socks[e].addr[i] = addr[i];
-    g_v6socks[e].port = port;
-}
-void v6_release_slot(int sock_slot) { int e = v6_entry_for_slot(sock_slot); if (e >= 0) g_v6socks[e].used = false; }
-
-// Forward decl: native v6 TCP wire-format round-trip (defined with the UDP wire
-// stack below). v6stream_write routes every byte through it so a native-v6 TCP
-// write goes over a REAL IPv6+TCP encode/decode/checksum, mirroring v6 UDP M2b.
-bool v6_tcp_roundtrip(const uint8_t src[16], const uint8_t dst[16],
-                      uint16_t sport, uint16_t dport,
-                      const uint8_t *payload, uint32_t plen,
-                      uint8_t *out_payload, uint32_t *out_plen);
-
-// ---- native IPv6 TCP loopback (M2) ------------------------------------------
-// A connected pair of byte streams keyed by the FULL 16-byte v6 address, kept
-// entirely separate from the v4 antenna (FdKind::v6_stream) so v4/apt/SSH TCP is
-// byte-identical. The g_v6streams array INDEX is the endpoint's identity: an fd's
-// sock_idx holds it directly, and the same value is the ipc wake/park key. Each
-// endpoint's rbuf holds bytes the PEER wrote; write pushes into the peer's rbuf
-// and wakes it, read drains this endpoint's rbuf.
-struct V6Stream {
-    bool used;
-    int peer;         // the other endpoint's index (-1 once the peer closed)
-    uint8_t laddr[16]; uint16_t lport; // this endpoint's local v6 address (peer's getpeername)
-    uint8_t rbuf[4096]; uint32_t rhead, rtail; // ring of bytes readable here
-    bool eof;         // peer closed -> read returns 0 once rbuf drains
-};
-V6Stream g_v6streams[16] = {};
-int v6stream_alloc() { for (uint32_t i = 0; i < 16; ++i) if (!g_v6streams[i].used) { g_v6streams[i] = V6Stream{}; g_v6streams[i].used = true; g_v6streams[i].peer = -1; return static_cast<int>(i); } return -1; }
-bool v6stream_valid(int i) { return i >= 0 && i < 16 && g_v6streams[i].used; }
-bool v6stream_readable(int i) { return v6stream_valid(i) && ((g_v6streams[i].rtail - g_v6streams[i].rhead) > 0 || g_v6streams[i].eof); }
-// Push bytes into the PEER's rbuf and wake it; returns bytes accepted. Each
-// chunk is carried through a REAL IPv6+TCP wire frame (v6_tcp_roundtrip: build
-// the segment, parse it back, verify the TCP checksum) and the DECODED bytes are
-// what get delivered -- so a wire encode/decode/checksum bug corrupts the stream
-// and the byte-exact test (v6tcpw) catches it. Mirrors v6 UDP M2b. On the
-// (deterministic, should-never-happen) round-trip miss it falls back to the raw
-// bytes, so the loopback data path is never regressed.
-int64_t v6stream_write(int i, const uint8_t *buf, uint32_t len) {
-    if (!v6stream_valid(i)) return -9;
-    const int p = g_v6streams[i].peer;
-    if (p < 0 || !g_v6streams[p].used) return -32; // -EPIPE: peer closed
-    V6Stream &st = g_v6streams[i];
-    V6Stream &ps = g_v6streams[p];
-    uint32_t wrote = 0;
-    uint8_t dec[1024];
-    while (wrote < len && (ps.rtail - ps.rhead) < sizeof ps.rbuf) {
-        uint32_t space = static_cast<uint32_t>(sizeof ps.rbuf - (ps.rtail - ps.rhead));
-        uint32_t chunk = len - wrote;
-        if (chunk > 1024) chunk = 1024;
-        if (chunk > space) chunk = space; // space >= 1 (while-guard); chunk >= 1
-        uint32_t dplen = 0;
-        const uint8_t *out = buf + wrote; // fallback: raw bytes
-        if (v6_tcp_roundtrip(st.laddr, ps.laddr, st.lport, ps.lport,
-                             buf + wrote, chunk, dec, &dplen) && dplen == chunk) {
-            out = dec; // bytes that survived the real v6+TCP wire encode/decode
-        }
-        for (uint32_t k = 0; k < chunk; ++k) {
-            ps.rbuf[ps.rtail % sizeof ps.rbuf] = out[k];
-            ps.rtail++;
-        }
-        wrote += chunk;
-    }
-    if (wrote > 0) linux_ipc_wake(Esper::IpcWaitKind::AntennaRecv, p);
-    return wrote > 0 ? static_cast<int64_t>(wrote) : (len == 0 ? 0 : -11 /*EAGAIN: full*/);
-}
-// Drain up to `cap` bytes from this endpoint's rbuf. peer_gone set at EOF.
-int64_t v6stream_read(int i, uint8_t *buf, uint32_t cap, bool *peer_gone) {
-    if (!v6stream_valid(i)) return -9;
-    V6Stream &st = g_v6streams[i];
-    uint32_t got = 0;
-    while (got < cap && (st.rtail - st.rhead) > 0) {
-        buf[got++] = st.rbuf[st.rhead % sizeof st.rbuf];
-        st.rhead++;
-    }
-    if (got > 0) return static_cast<int64_t>(got);
-    if (st.eof || st.peer < 0) { if (peer_gone) *peer_gone = true; return 0; }
-    return -11; // -EAGAIN (caller parks)
-}
-void v6stream_close(int i) {
-    if (!v6stream_valid(i)) return;
-    const int p = g_v6streams[i].peer;
-    if (p >= 0 && g_v6streams[p].used) {
-        g_v6streams[p].eof = true;   // tell the peer we're gone
-        g_v6streams[p].peer = -1;
-        linux_ipc_wake(Esper::IpcWaitKind::AntennaRecv, p);
-    }
-    g_v6streams[i].used = false;
-}
-// The listening native-v6 socket bound to (addr,port), or -1.
-int v6_find_listening(const uint8_t addr[16], uint16_t port) {
-    for (uint32_t i = 0; i < 16; ++i)
-        if (g_v6socks[i].used && g_v6socks[i].listening &&
-            g_v6socks[i].port == port && v6_eq(g_v6socks[i].addr, addr)) return static_cast<int>(i);
-    return -1;
-}
-
-// ---- native IPv6 UDP wire-format packet stack (M2) --------------------------
-// The real encode/decode + checksum, exercised on every native-v6 datagram via
-// internal loopback (build a genuine IPv6+UDP frame, parse it back, verify the
-// UDP checksum, deliver the DECODED fields). This proves the wire format is
-// correct end-to-end without needing an external v6 peer; only the SLIRP
-// transport (handing the built frame to the NIC) is left for external interop.
-// UDP-over-IPv6 checksum: RFC 2460 pseudo-header (src16 + dst16 + upper-len32 +
-// zero24 + nexthdr8) + the UDP header (checksum field 0) + payload.
-uint16_t v6_udp_checksum(const uint8_t src[16], const uint8_t dst[16],
-                         uint16_t sport, uint16_t dport,
-                         const uint8_t *payload, uint32_t plen) {
-    uint32_t sum = 0;
-    const uint32_t ulen = 8 + plen;
-    for (int i = 0; i < 16; i += 2) sum += static_cast<uint32_t>((src[i] << 8) | src[i + 1]);
-    for (int i = 0; i < 16; i += 2) sum += static_cast<uint32_t>((dst[i] << 8) | dst[i + 1]);
-    sum += (ulen >> 16) & 0xffff; sum += ulen & 0xffff;
-    sum += 17; // next header = UDP
-    sum += sport; sum += dport; sum += ulen & 0xffff; // UDP hdr (checksum field = 0)
-    uint32_t i = 0;
-    for (; i + 1 < plen; i += 2) sum += static_cast<uint32_t>((payload[i] << 8) | payload[i + 1]);
-    if (i < plen) sum += static_cast<uint32_t>(payload[i] << 8); // odd trailing byte
-    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
-    const uint16_t cs = static_cast<uint16_t>(~sum & 0xffff);
-    return cs == 0 ? 0xffff : cs; // 0 means "no checksum"; send all-ones instead
-}
-// Build an IPv6+UDP frame, then parse it back verifying version(6)/next-header
-// (17)/lengths/checksum, returning the decoded fields. false = the round-trip
-// didn't validate (a build/checksum/parse bug), so the datagram is dropped.
-bool v6_udp_roundtrip(const uint8_t src[16], const uint8_t dst[16],
-                      uint16_t sport, uint16_t dport,
-                      const uint8_t *payload, uint32_t plen,
-                      uint8_t out_src[16], uint8_t out_dst[16],
-                      uint16_t *out_sport, uint16_t *out_dport,
-                      uint8_t *out_payload, uint32_t *out_plen) {
-    if (plen > 1024) return false;
-    uint8_t pkt[40 + 8 + 1024];
-    const uint16_t ulen = static_cast<uint16_t>(8 + plen);
-    pkt[0] = 0x60; pkt[1] = 0; pkt[2] = 0; pkt[3] = 0; // v6, TC 0, flow 0
-    pkt[4] = static_cast<uint8_t>(ulen >> 8); pkt[5] = static_cast<uint8_t>(ulen & 0xff);
-    pkt[6] = 17; pkt[7] = 64; // next header UDP, hop limit 64
-    for (int i = 0; i < 16; ++i) pkt[8 + i] = src[i];
-    for (int i = 0; i < 16; ++i) pkt[24 + i] = dst[i];
-    pkt[40] = static_cast<uint8_t>(sport >> 8); pkt[41] = static_cast<uint8_t>(sport & 0xff);
-    pkt[42] = static_cast<uint8_t>(dport >> 8); pkt[43] = static_cast<uint8_t>(dport & 0xff);
-    pkt[44] = static_cast<uint8_t>(ulen >> 8);  pkt[45] = static_cast<uint8_t>(ulen & 0xff);
-    pkt[46] = 0; pkt[47] = 0;
-    for (uint32_t i = 0; i < plen; ++i) pkt[48 + i] = payload[i];
-    const uint16_t cs = v6_udp_checksum(src, dst, sport, dport, payload, plen);
-    pkt[46] = static_cast<uint8_t>(cs >> 8); pkt[47] = static_cast<uint8_t>(cs & 0xff);
-    // ---- decode ----
-    if ((pkt[0] >> 4) != 6 || pkt[6] != 17) return false;
-    if (static_cast<uint16_t>((pkt[4] << 8) | pkt[5]) != ulen) return false;
-    for (int i = 0; i < 16; ++i) out_src[i] = pkt[8 + i];
-    for (int i = 0; i < 16; ++i) out_dst[i] = pkt[24 + i];
-    *out_sport = static_cast<uint16_t>((pkt[40] << 8) | pkt[41]);
-    *out_dport = static_cast<uint16_t>((pkt[42] << 8) | pkt[43]);
-    const uint16_t ulen_hdr = static_cast<uint16_t>((pkt[44] << 8) | pkt[45]);
-    if (ulen_hdr < 8 || static_cast<uint32_t>(ulen_hdr - 8) != plen) return false;
-    const uint16_t got = static_cast<uint16_t>((pkt[46] << 8) | pkt[47]);
-    pkt[46] = 0; pkt[47] = 0;
-    if (got != v6_udp_checksum(out_src, out_dst, *out_sport, *out_dport, pkt + 48, plen)) return false;
-    *out_plen = plen;
-    for (uint32_t i = 0; i < plen; ++i) out_payload[i] = pkt[48 + i];
-    return true;
-}
-// TCP-over-IPv6 checksum: RFC 2460 pseudo-header (src16 + dst16 + tcp-len32 +
-// zero24 + nexthdr8=6) + the TCP segment (header+payload) with its checksum
-// field (seg[16..17]) already zeroed. Same folding as v6_udp_checksum.
-uint16_t v6_tcp_checksum(const uint8_t src[16], const uint8_t dst[16],
-                         const uint8_t *seg, uint32_t seglen) {
-    uint32_t sum = 0;
-    for (int i = 0; i < 16; i += 2) sum += static_cast<uint32_t>((src[i] << 8) | src[i + 1]);
-    for (int i = 0; i < 16; i += 2) sum += static_cast<uint32_t>((dst[i] << 8) | dst[i + 1]);
-    sum += (seglen >> 16) & 0xffff; sum += seglen & 0xffff; // TCP length (pseudo-header)
-    sum += 6; // next header = TCP
-    uint32_t i = 0;
-    for (; i + 1 < seglen; i += 2) sum += static_cast<uint32_t>((seg[i] << 8) | seg[i + 1]);
-    if (i < seglen) sum += static_cast<uint32_t>(seg[i] << 8); // odd trailing byte
-    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
-    return static_cast<uint16_t>(~sum & 0xffff);
-}
-// Build an IPv6+TCP frame (20-byte TCP header, PSH|ACK, one data segment), then
-// parse it back verifying version(6)/next-header(6)/data-offset/checksum, and
-// return the decoded payload. false = the round-trip didn't validate (a build/
-// checksum/parse bug) -> caller keeps the raw bytes (no data-path regression).
-bool v6_tcp_roundtrip(const uint8_t src[16], const uint8_t dst[16],
-                      uint16_t sport, uint16_t dport,
-                      const uint8_t *payload, uint32_t plen,
-                      uint8_t *out_payload, uint32_t *out_plen) {
-    if (plen > 1024) return false;
-    const uint32_t seglen = 20 + plen; // TCP header + payload
-    uint8_t pkt[40 + 20 + 1024];
-    // IPv6 header
-    pkt[0] = 0x60; pkt[1] = 0; pkt[2] = 0; pkt[3] = 0; // v6, TC 0, flow 0
-    pkt[4] = static_cast<uint8_t>(seglen >> 8); pkt[5] = static_cast<uint8_t>(seglen & 0xff);
-    pkt[6] = 6; pkt[7] = 64; // next header = TCP, hop limit 64
-    for (int i = 0; i < 16; ++i) pkt[8 + i] = src[i];
-    for (int i = 0; i < 16; ++i) pkt[24 + i] = dst[i];
-    // TCP header at offset 40
-    uint8_t *t = pkt + 40;
-    t[0] = static_cast<uint8_t>(sport >> 8); t[1] = static_cast<uint8_t>(sport & 0xff);
-    t[2] = static_cast<uint8_t>(dport >> 8); t[3] = static_cast<uint8_t>(dport & 0xff);
-    t[4] = t[5] = t[6] = t[7] = 0;    // seq 0
-    t[8] = t[9] = t[10] = t[11] = 0;  // ack 0
-    t[12] = 0x50;                     // data offset 5 (20-byte header), reserved 0
-    t[13] = 0x18;                     // flags PSH|ACK
-    t[14] = 0xff; t[15] = 0xff;       // window
-    t[16] = 0; t[17] = 0;             // checksum (filled below)
-    t[18] = 0; t[19] = 0;             // urgent pointer
-    for (uint32_t i = 0; i < plen; ++i) t[20 + i] = payload[i];
-    const uint16_t cs = v6_tcp_checksum(src, dst, t, seglen);
-    t[16] = static_cast<uint8_t>(cs >> 8); t[17] = static_cast<uint8_t>(cs & 0xff);
-    // ---- decode ----
-    if ((pkt[0] >> 4) != 6 || pkt[6] != 6) return false;
-    if (static_cast<uint32_t>((pkt[4] << 8) | pkt[5]) != seglen) return false;
-    const uint32_t doff = static_cast<uint32_t>((t[12] >> 4) * 4);
-    if (doff < 20 || doff > seglen) return false;
-    const uint16_t got = static_cast<uint16_t>((t[16] << 8) | t[17]);
-    t[16] = 0; t[17] = 0;
-    if (got != v6_tcp_checksum(pkt + 8, pkt + 24, t, seglen)) return false;
-    if (seglen - doff != plen) return false;
-    *out_plen = plen;
-    for (uint32_t i = 0; i < plen; ++i) out_payload[i] = t[doff + i];
-    return true;
-}
-// Deliver a datagram to the v6 socket bound to (dst,dport). Returns true if queued.
-bool v6_deliver(const uint8_t dst[16], uint16_t dport, const uint8_t src[16], uint16_t sport,
-                const uint8_t *data, uint32_t len) {
-    const int e = v6_find_bound(dst, dport);
-    if (e < 0) return false;
-    if (len > 512) len = 512;
-    for (int q = 0; q < 4; ++q) {
-        if (g_v6socks[e].rx[q].used) continue;
-        V6Dgram &d = g_v6socks[e].rx[q];
-        d.used = true; d.sport = sport; d.len = len;
-        for (int i = 0; i < 16; ++i) d.src[i] = src[i];
-        for (uint32_t i = 0; i < len; ++i) d.data[i] = data[i];
-        // Wake a receiver blocked on this socket (parked on AntennaRecv/sock_slot).
-        // Mirrors antenna_deliver_udp's linux_ipc_wake -- closes the lost wakeup for
-        // a cross-process / blocking native-v6 recv.
-        linux_ipc_wake(Esper::IpcWaitKind::AntennaRecv, g_v6socks[e].sock_slot);
-        return true;
-    }
-    return false; // queue full -> drop (UDP semantics)
-}
-// Readiness probe for a native-v6 socket (a queued datagram). For ipc_park_unless_ready.
-bool v6_readable(int sock_slot) {
-    const int e = v6_entry_for_slot(sock_slot);
-    return e >= 0 && g_v6socks[e].rx[0].used;
-}
-
-// ---- ICMPv6 loopback echo (ping6 to a local/loopback v6 addr) --------------
-// A raw/dgram ICMPv6 socket that sends an Echo Request (type 128) to a v6 address
-// gets an Echo Reply (type 129) generated locally -- self-contained ping6, no NDP
-// or external v6 needed. The pending reply is keyed by (owner Esper, fd). This is
-// the first ICMPv6 brick of the native v6 stack (external ping6 needs the full
-// 0x86DD RX/TX + NDP, deferred).
-struct Icmp6Echo { bool used; void *owner; int fd; uint8_t src[16]; uint8_t data[96]; uint32_t len; };
-Icmp6Echo g_icmp6[16] = {};
-// Queue an Echo Reply for a just-sent Echo Request. `req` is the ICMPv6 message
-// the app wrote (type@0=128, code@1, csum@2..3, id@4..5, seq@6..7, payload@8..).
-bool icmp6_echo(void *owner, int fd, const uint8_t dst[16], const uint8_t *req, uint32_t rlen) {
-    if (rlen < 8 || req[0] != 128 /*Echo Request*/) return false;
-    int e = -1;
-    for (uint32_t i = 0; i < 16; ++i) if (g_icmp6[i].used && g_icmp6[i].owner == owner && g_icmp6[i].fd == fd) { e = static_cast<int>(i); break; }
-    if (e < 0) for (uint32_t i = 0; i < 16; ++i) if (!g_icmp6[i].used) { e = static_cast<int>(i); break; }
-    if (e < 0) return false;
-    Icmp6Echo &q = g_icmp6[e];
-    q.used = true; q.owner = owner; q.fd = fd;
-    for (int i = 0; i < 16; ++i) q.src[i] = dst[i]; // reply comes FROM the pinged addr
-    uint32_t n = rlen; if (n > 96) n = 96;
-    for (uint32_t i = 0; i < n; ++i) q.data[i] = req[i];
-    q.data[0] = 129; // Echo Reply (id/seq/payload echoed unchanged)
-    q.data[2] = 0; q.data[3] = 0; // checksum recomputed by the stack; 0 for loopback
-    q.len = n;
-    return true;
-}
-// Pop a pending Echo Reply for (owner,fd). Returns bytes + source, or -1.
-int64_t icmp6_recv(void *owner, int fd, uint8_t out_src[16], uint8_t *buf, uint32_t cap) {
-    for (uint32_t i = 0; i < 16; ++i) {
-        if (!g_icmp6[i].used || g_icmp6[i].owner != owner || g_icmp6[i].fd != fd) continue;
-        uint32_t n = g_icmp6[i].len < cap ? g_icmp6[i].len : cap;
-        for (uint32_t k = 0; k < n; ++k) buf[k] = g_icmp6[i].data[k];
-        for (int k = 0; k < 16; ++k) out_src[k] = g_icmp6[i].src[k];
-        g_icmp6[i].used = false;
-        return static_cast<int64_t>(n);
-    }
-    return -1;
-}
-// Pop the oldest queued v6 datagram for `sock_slot`. Returns bytes copied or -1.
-int64_t v6_recv(int sock_slot, uint8_t out_src[16], uint16_t *out_sport, uint8_t *buf, uint32_t cap) {
-    const int e = v6_entry_for_slot(sock_slot);
-    if (e < 0) return -1;
-    if (!g_v6socks[e].rx[0].used) return -1;
-    V6Dgram &d = g_v6socks[e].rx[0];
-    uint32_t n = d.len < cap ? d.len : cap;
-    for (uint32_t i = 0; i < n; ++i) buf[i] = d.data[i];
-    for (int i = 0; i < 16; ++i) out_src[i] = d.src[i];
-    *out_sport = d.sport;
-    for (int q = 0; q < 3; ++q) g_v6socks[e].rx[q] = g_v6socks[e].rx[q + 1]; // shift FIFO
-    g_v6socks[e].rx[3] = V6Dgram{};
-    return static_cast<int64_t>(n);
-}
-
-// ---- Bind mounts (mount --bind / MS_BIND). A bind makes `source` visible at
-// `target`: any resolved path under `target` is rewritten to `source` + the
-// remainder, in resolve_at (the single path chokepoint), so EVERY path syscall
-// honours it. Scoped to the creator's mount namespace. Empty table -> no rewrite
-// -> zero behaviour change when no binds exist.
-struct BindMount { char target[128]; char source[128]; int mount_ns; bool used; };
-BindMount g_binds[16] = {};
-void bind_str_copy(char *dst, const char *src, uint32_t cap) {
-    uint32_t i = 0; for (; src[i] && i < cap - 1; ++i) dst[i] = src[i]; dst[i] = 0;
-}
-bool bind_str_eq(const char *a, const char *b) {
-    for (uint32_t k = 0; ; ++k) { if (a[k] != b[k]) return false; if (a[k] == 0) return true; }
-}
-bool bind_mount_add(Esper *e, const char *target, const char *source) {
-    if (e == nullptr) return false;
-    for (uint32_t i = 0; i < 16; ++i) {
-        if (!g_binds[i].used) {
-            bind_str_copy(g_binds[i].target, target, sizeof(g_binds[i].target));
-            bind_str_copy(g_binds[i].source, source, sizeof(g_binds[i].source));
-            g_binds[i].mount_ns = e->mount_ns;
-            g_binds[i].used = true;
-            return true;
-        }
-    }
-    return false; // table full
-}
-void bind_mount_remove(Esper *e, const char *target) {
-    if (e == nullptr) return;
-    for (uint32_t i = 0; i < 16; ++i)
-        if (g_binds[i].used && g_binds[i].mount_ns == e->mount_ns && bind_str_eq(g_binds[i].target, target))
-            g_binds[i].used = false;
-}
-// Rewrite `out` if it falls under a bind target (longest match wins). Single pass.
-void bind_mount_rewrite(Esper *e, char *out, uint32_t cap) {
-    if (e == nullptr) return;
-    int best = -1; uint32_t best_len = 0;
-    for (uint32_t i = 0; i < 16; ++i) {
-        if (!g_binds[i].used || g_binds[i].mount_ns != e->mount_ns) continue;
-        const char *t = g_binds[i].target;
-        uint32_t tl = 0; while (t[tl]) ++tl;
-        bool match = true;
-        for (uint32_t k = 0; k < tl; ++k) if (out[k] != t[k]) { match = false; break; }
-        if (match && (out[tl] == '/' || out[tl] == 0) && tl > best_len) { best = static_cast<int>(i); best_len = tl; }
-    }
-    if (best < 0) return;
-    char tmp[kCwdCap];
-    const char *src = g_binds[best].source;
-    uint32_t o = 0;
-    for (uint32_t k = 0; src[k] && o < cap - 1; ++k) tmp[o++] = src[k];
-    for (uint32_t k = best_len; out[k] && o < cap - 1; ++k) tmp[o++] = out[k];
-    tmp[o] = 0;
-    for (uint32_t k = 0; k <= o && k < cap; ++k) out[k] = tmp[k];
-}
-
-// ---- overlayfs (read-only merge) --------------------------------------------
-// `mount -t overlay -o lowerdir=/a:/b <target>` merges the lowerdirs so a path
-// under <target> resolves to the FIRST lowerdir that has that file (upper layers
-// win). Read-only M1: a file lookup is redirected in resolve_at (same chokepoint
-// as bind mounts); directory-listing union and a writable upperdir are later work.
-// Empty table -> no rewrite -> zero behaviour change when no overlay is mounted.
-struct Overlay {
-    char target[120]; char lower[3][120]; int n_lower; int mount_ns; bool used;
-    char upper[120]; bool has_upper; // M3: writable top layer (copy-up)
-};
-Overlay g_overlays[8] = {};
-bool overlay_add(Esper *e, const char *target, const char *lowerdirs, const char *upperdir) {
-    if (e == nullptr) return false;
-    int slot = -1;
-    for (uint32_t i = 0; i < 8; ++i) if (!g_overlays[i].used) { slot = static_cast<int>(i); break; }
-    if (slot < 0) return false;
-    Overlay &o = g_overlays[slot];
-    o = Overlay{};
-    bind_str_copy(o.target, target, sizeof o.target);
-    o.mount_ns = e->mount_ns;
-    if (upperdir != nullptr && upperdir[0] == '/') {
-        // Copy the upperdir path up to the next -o key separator (',') or end.
-        uint32_t u = 0;
-        for (; upperdir[u] && upperdir[u] != ',' && u < sizeof(o.upper) - 1; ++u) o.upper[u] = upperdir[u];
-        o.upper[u] = 0;
-        o.has_upper = (u > 0);
-    }
-    int n = 0; char cur[120]; uint32_t cl = 0;
-    for (uint32_t p = 0;; ++p) {
-        const char c = lowerdirs[p];
-        if (c == ':' || c == ',' || c == 0) {
-            if (cl > 0 && n < 3) { cur[cl] = 0; bind_str_copy(o.lower[n], cur, sizeof o.lower[n]); ++n; }
-            cl = 0;
-            if (c == 0 || c == ',') break; // stop at end or the next -o key
-        } else if (cl < 119) cur[cl++] = c;
-    }
-    o.n_lower = n;
-    o.used = (n > 0);
-    return o.used;
-}
-// overlayfs M4 (whiteout): a ".wh.<name>" file in the upperdir marks <name> as
-// deleted -- it hides any lowerdir version and is itself never listed (our
-// simplified stand-in for real overlayfs's char-dev 0/0 whiteouts). Build the
-// marker path "<upper><dir>/.wh.<name>" into out.
-void overlay_wh_build(const char *upper, const char *dir, const char *name, char *out, uint32_t cap) {
-    uint32_t o = 0;
-    for (uint32_t k = 0; upper[k] && o < cap - 1; ++k) out[o++] = upper[k];
-    for (uint32_t k = 0; dir[k] && o < cap - 1; ++k) out[o++] = dir[k];
-    if ((o == 0 || out[o - 1] != '/') && o < cap - 1) out[o++] = '/';
-    const char *wh = ".wh.";
-    for (uint32_t k = 0; wh[k] && o < cap - 1; ++k) out[o++] = wh[k];
-    for (uint32_t k = 0; name[k] && o < cap - 1; ++k) out[o++] = name[k];
-    out[o < cap ? o : cap - 1] = 0;
-}
-// mkdir -p "<upper><sub>" -- create <sub>'s every path component (sub starts with
-// '/'), INCLUDING its final leaf, inside the upperdir. Used to materialize the
-// parent directory of a whiteout marker for a lowerdir-only path in a subdir.
-void overlay_mkdir_p(const char *upper, const char *sub) {
-    char dir[kCwdCap]; uint32_t d = 0;
-    for (uint32_t k = 0; upper[k] && d < sizeof(dir) - 1; ++k) dir[d++] = upper[k];
-    const uint32_t base = d;
-    for (uint32_t k = 0; sub[k] && d < sizeof(dir) - 1; ++k) {
-        dir[d++] = sub[k];
-        if ((sub[k + 1] == '/' || sub[k + 1] == 0) && sub[k] != '/' && d > base) {
-            dir[d] = 0;
-            if (!lateran_is_dir(dir)) lateran_mkdir(dir);
-        }
-    }
-}
-// Split rem ("/a/b/c", "/c", or "") into parent ("/a/b", "", "") and base ("c").
-void overlay_split_rem(const char *rem, char *parent, uint32_t pcap, char *base, uint32_t bcap) {
-    int last = -1;
-    for (int k = 0; rem[k]; ++k) if (rem[k] == '/') last = k;
-    uint32_t p = 0;
-    for (int k = 0; k < last && p < pcap - 1; ++k) parent[p++] = rem[k];
-    parent[p] = 0;
-    uint32_t b = 0;
-    for (int k = last + 1; rem[k] && b < bcap - 1; ++k) base[b++] = rem[k];
-    base[b] = 0;
-}
-// Is the file at sub-path `rem` inside overlay `o` whiteouted? (has_upper only)
-bool overlay_is_whiteouted(const Overlay &o, const char *rem) {
-    if (!o.has_upper) return false;
-    char par[kCwdCap], base[256];
-    overlay_split_rem(rem, par, sizeof par, base, sizeof base);
-    if (base[0] == 0) return false;
-    char wh[kCwdCap];
-    overlay_wh_build(o.upper, par, base, wh, sizeof wh);
-    LateranEntry st;
-    return lateran_stat(wh, &st);
-}
-// Is the upper version of directory `rem` opaque? An opaque dir (marked by a
-// ".wh..wh..opq" file inside its upper copy) hides ALL lowerdir entries at that
-// path -- set when a dir is deleted then recreated, so resurrected lower children
-// don't merge back. overlay_wh_build(upper, rem, ".wh..opq") yields
-// "<upper><rem>/.wh..wh..opq" (the ".wh." prefix makes union hidden() drop it).
-bool overlay_dir_opaque(const Overlay &o, const char *rem) {
-    if (!o.has_upper) return false;
-    char opq[kCwdCap];
-    overlay_wh_build(o.upper, rem, ".wh..opq", opq, sizeof opq);
-    LateranEntry st;
-    return lateran_stat(opq, &st);
-}
-void overlay_rewrite(Esper *e, char *out, uint32_t cap) {
-    if (e == nullptr) return;
-    for (uint32_t i = 0; i < 8; ++i) {
-        if (!g_overlays[i].used || g_overlays[i].mount_ns != e->mount_ns) continue;
-        const char *t = g_overlays[i].target;
-        uint32_t tl = 0; while (t[tl]) ++tl;
-        bool match = true;
-        for (uint32_t k = 0; k < tl; ++k) if (out[k] != t[k]) { match = false; break; }
-        if (!match || (out[tl] != '/' && out[tl] != 0)) continue;
-        const char *rem = out + tl; // remainder incl. leading '/' (empty at the mount root)
-        // Helper: build `<dir><rem>` into cand, return whether it exists.
-        char cand[kCwdCap];
-        auto build = [&](const char *dir) {
-            uint32_t o2 = 0;
-            for (uint32_t k = 0; dir[k] && o2 < sizeof(cand) - 1; ++k) cand[o2++] = dir[k];
-            for (uint32_t k = 0; rem[k] && o2 < sizeof(cand) - 1; ++k) cand[o2++] = rem[k];
-            cand[o2] = 0;
-        };
-        // M4: a whiteouted path reads as absent -- resolve to the (non-existent)
-        // upper location and stop, so open/stat return ENOENT and no lowerdir
-        // version is consulted.
-        if (overlay_is_whiteouted(g_overlays[i], rem)) {
-            build(g_overlays[i].upper);
-            uint32_t k = 0;
-            for (; cand[k] && k < cap - 1; ++k) out[k] = cand[k];
-            out[k] = 0;
-            return;
-        }
-        // Dir-whiteout opaque: if this path's immediate parent dir is opaque, a
-        // lower-only entry under it is masked -- resolve to the (absent) upper
-        // location so it reads ENOENT, UNLESS the upper actually has it.
-        {
-            char par[kCwdCap], base[256];
-            overlay_split_rem(rem, par, sizeof par, base, sizeof base);
-            if (base[0] != 0 && overlay_dir_opaque(g_overlays[i], par)) {
-                build(g_overlays[i].upper);
-                LateranEntry st;
-                if (!lateran_is_dir(cand) && !lateran_stat(cand, &st)) {
-                    uint32_t k = 0;
-                    for (; cand[k] && k < cap - 1; ++k) out[k] = cand[k];
-                    out[k] = 0;
-                    return;
-                }
-            }
-        }
-        // Layer priority: upperdir (M3, writable top) wins, then lowerdirs in order.
-        const char *win = nullptr;
-        if (g_overlays[i].has_upper) {
-            build(g_overlays[i].upper);
-            LateranEntry st;
-            if (lateran_is_dir(cand) || lateran_stat(cand, &st)) { win = g_overlays[i].upper; }
-        }
-        for (int L = 0; win == nullptr && L < g_overlays[i].n_lower; ++L) {
-            build(g_overlays[i].lower[L]);
-            LateranEntry st;
-            if (lateran_is_dir(cand) || lateran_stat(cand, &st)) { win = g_overlays[i].lower[L]; }
-        }
-        // Absent in every layer: land on the upperdir (so O_CREAT writes there) if
-        // there is one, else the first lower (M1 behaviour, consistent ENOENT).
-        if (win == nullptr) win = g_overlays[i].has_upper ? g_overlays[i].upper : g_overlays[i].lower[0];
-        char tmp[kCwdCap]; uint32_t o2 = 0;
-        for (uint32_t k = 0; win[k] && o2 < cap - 1; ++k) tmp[o2++] = win[k];
-        for (uint32_t k = 0; rem[k] && o2 < cap - 1; ++k) tmp[o2++] = rem[k];
-        tmp[o2] = 0;
-        for (uint32_t k = 0; k <= o2 && k < cap; ++k) out[k] = tmp[k];
-        return;
-    }
-}
-
-// overlayfs M3 (copy-up): a file that lives only in a lowerdir, opened for
-// writing, must be copied up into the writable upperdir first, then the open
-// redirected there -- the modification lands on the top layer and the lowerdir
-// stays pristine (real overlayfs semantics). `abs` is the already-rewritten
-// path; if it points into a lowerdir of an overlay that has an upperdir, copy
-// the file up (creating parent dirs) and rewrite `abs` to the upper path.
-// No-op otherwise (no overlay / no upperdir / already on the upper layer), so
-// zero behaviour change when overlays aren't in use. Per-CPU copy buffer (EL1
-// syscalls don't migrate, so this_cpu_id() is stable across the call).
-LateranEntry g_ovl_st; // scratch for existence checks (kernel stack is tight)
-char g_ovl_copybuf[kGetdentsScratchCpus][8192];
-void overlay_copyup(Esper *e, char *abs, uint32_t cap) {
-    if (e == nullptr) return;
-    const uint32_t cpu = (arch::this_cpu_id() < kGetdentsScratchCpus) ? arch::this_cpu_id() : 0;
-    for (uint32_t i = 0; i < 8; ++i) {
-        Overlay &o = g_overlays[i];
-        if (!o.used || o.mount_ns != e->mount_ns || !o.has_upper) continue;
-        // Is `abs` under one of this overlay's lowerdirs? (If it's already under
-        // the upperdir, overlay_rewrite put it there -- nothing to copy up.)
-        int matched = -1; uint32_t ll = 0;
-        for (int L = 0; L < o.n_lower; ++L) {
-            const char *low = o.lower[L];
-            uint32_t l = 0; while (low[l]) ++l;
-            bool m = true;
-            for (uint32_t k = 0; k < l; ++k) if (abs[k] != low[k]) { m = false; break; }
-            if (m && (abs[l] == '/' || abs[l] == 0)) { matched = L; ll = l; break; }
-        }
-        if (matched < 0) continue;
-        const char *rem = abs + ll; // sub-path within the overlay (incl leading '/')
-        char up[kCwdCap]; uint32_t uo = 0;
-        for (uint32_t k = 0; o.upper[k] && uo < sizeof(up) - 1; ++k) up[uo++] = o.upper[k];
-        for (uint32_t k = 0; rem[k] && uo < sizeof(up) - 1; ++k) up[uo++] = rem[k];
-        up[uo] = 0;
-        if (!lateran_stat(up, &g_ovl_st) && !lateran_is_dir(up)) {
-            // Not yet on the upper layer: mkdir -p the parent chain, then copy the
-            // lower file's bytes up (creating the upper file via ext2_pwrite).
-            for (uint32_t k = 1; rem[k]; ++k) {
-                if (rem[k] == '/') {
-                    char dir[kCwdCap]; uint32_t d = 0;
-                    for (uint32_t j = 0; o.upper[j] && d < sizeof(dir) - 1; ++j) dir[d++] = o.upper[j];
-                    for (uint32_t j = 0; j < k && d < sizeof(dir) - 1; ++j) dir[d++] = rem[j];
-                    dir[d] = 0;
-                    if (!lateran_is_dir(dir)) lateran_mkdir(dir);
-                }
-            }
-            char *buf = g_ovl_copybuf[cpu];
-            uint64_t off = 0;
-            for (;;) {
-                int64_t got = lateran_pread(abs, off, buf, sizeof g_ovl_copybuf[0]);
-                if (got <= 0) break;
-                lateran_pwrite(up, off, buf, static_cast<uint32_t>(got));
-                off += static_cast<uint64_t>(got);
-                if (static_cast<uint32_t>(got) < sizeof g_ovl_copybuf[0]) break;
-            }
-            if (off == 0) lateran_write_file(up, "", 0); // empty lower file -> empty upper
-        }
-        for (uint32_t k = 0; k <= uo && k < cap; ++k) abs[k] = up[k]; // redirect to upper
-        return;
-    }
-}
-
-// Is directory `rem` empty across the MERGED overlay view? (used to gate rmdir:
-// real overlayfs refuses ENOTEMPTY on the union, not per-layer.) An opaque upper
-// dir hides all lower entries. ".", "..", ".wh.*" markers, and names hidden by an
-// upper ".wh.<name>" don't count as live entries.
-bool overlay_merged_dir_empty(const Overlay &o, const char *rem) {
-    const uint32_t cpu = (arch::this_cpu_id() < kGetdentsScratchCpus) ? arch::this_cpu_id() : 0;
-    LateranEntry *tmp = g_dirents_ovl[cpu];
-    const bool opaque = overlay_dir_opaque(o, rem);
-    const char *layers[4]; int nl = 0;
-    if (o.has_upper) layers[nl++] = o.upper;
-    if (!opaque) for (int L = 0; L < o.n_lower; ++L) layers[nl++] = o.lower[L];
-    for (int L = 0; L < nl; ++L) {
-        char d[kCwdCap]; uint32_t p = 0;
-        for (uint32_t k = 0; layers[L][k] && p < sizeof(d) - 1; ++k) d[p++] = layers[L][k];
-        for (uint32_t k = 0; rem[k] && p < sizeof(d) - 1; ++k) d[p++] = rem[k];
-        d[p] = 0;
-        const uint32_t n = lateran_list_dir(d, tmp, kOvlUnionCap);
-        for (uint32_t x = 0; x < n; ++x) {
-            const char *nm = tmp[x].name;
-            if (nm[0] == '.' && (nm[1] == 0 || (nm[1] == '.' && nm[2] == 0))) continue; // . ..
-            if (nm[0] == '.' && nm[1] == 'w' && nm[2] == 'h' && nm[3] == '.') continue; // .wh.*
-            char wh[kCwdCap];
-            overlay_wh_build(o.upper, rem, nm, wh, sizeof wh);
-            LateranEntry st;
-            if (lateran_stat(wh, &st)) continue; // whiteouted -> not a live entry
-            return false;
-        }
-    }
-    return true;
-}
-// overlayfs M4/M5 (whiteout on delete): deleting a file OR directory through an
-// overlay must not touch the read-only lowerdir. Drop any copy in the upperdir
-// and, if a lowerdir still has the name, leave a ".wh.<name>" marker in the
-// upperdir so it reads as gone. For directories (is_dir), first refuse ENOTEMPTY
-// on the MERGED view. `abs` is the resolved path (upper- or lower-side). Returns
-// true if this was an overlay path and was handled (result written to *res:
-// 0 ok, negative errno); false => not an overlay path, caller unlinks normally.
-bool overlay_unlink_intercept(Esper *e, const char *abs, bool is_dir, int *res) {
-    if (e == nullptr) return false;
-    for (uint32_t i = 0; i < 8; ++i) {
-        Overlay &o = g_overlays[i];
-        if (!o.used || o.mount_ns != e->mount_ns || !o.has_upper) continue;
-        // Which layer (upper or a lower) is `abs` under? Record the sub-path rem.
-        const char *rem = nullptr; bool on_upper = false;
-        auto under = [&](const char *d) -> const char * {
-            uint32_t l = 0; while (d[l]) ++l;
-            for (uint32_t k = 0; k < l; ++k) if (abs[k] != d[k]) return nullptr;
-            return (abs[l] == '/' || abs[l] == 0) ? abs + l : nullptr;
-        };
-        if ((rem = under(o.upper)) != nullptr) on_upper = true;
-        for (int L = 0; rem == nullptr && L < o.n_lower; ++L) rem = under(o.lower[L]);
-        if (rem == nullptr) continue; // not this overlay
-        if (rem[0] == 0) { *res = -21; return true; } // the mount root itself -> EISDIR-ish
-        // rmdir must refuse a directory that is non-empty in the merged view.
-        if (is_dir && !overlay_merged_dir_empty(o, rem)) { *res = -39; return true; } // -ENOTEMPTY
-        // Does a lowerdir still hold this name? (then we must whiteout to hide it)
-        bool in_lower = false;
-        for (int L = 0; !in_lower && L < o.n_lower; ++L) {
-            char lp[kCwdCap]; uint32_t p = 0;
-            for (uint32_t k = 0; o.lower[L][k] && p < sizeof(lp) - 1; ++k) lp[p++] = o.lower[L][k];
-            for (uint32_t k = 0; rem[k] && p < sizeof(lp) - 1; ++k) lp[p++] = rem[k];
-            lp[p] = 0;
-            LateranEntry st;
-            if (lateran_stat(lp, &st) || lateran_is_dir(lp)) in_lower = true; // dirs: is_dir probe too
-        }
-        // If it only ever existed via a lowerdir and isn't even there, it's gone.
-        LateranEntry ust;
-        const bool up_exists = on_upper && (lateran_stat(abs, &ust) || lateran_is_dir(abs));
-        if (!up_exists && !in_lower) { *res = -2; return true; } // -ENOENT
-        // Remove the upper copy if present (the writable instance). For a dir, first
-        // purge any ".wh.*"/opaque markers it holds (leftovers from whiteouting its
-        // children) so the now-logically-empty dir can actually be rmdir'd.
-        if (up_exists) {
-            if (is_dir) {
-                const uint32_t cpu = (arch::this_cpu_id() < kGetdentsScratchCpus) ? arch::this_cpu_id() : 0;
-                LateranEntry *tmp = g_dirents_ovl[cpu];
-                const uint32_t n = lateran_list_dir(abs, tmp, kOvlUnionCap);
-                for (uint32_t x = 0; x < n; ++x) {
-                    const char *nm = tmp[x].name;
-                    if (!(nm[0] == '.' && nm[1] == 'w' && nm[2] == 'h' && nm[3] == '.')) continue;
-                    char mp[kCwdCap]; uint32_t p = 0;
-                    for (uint32_t k = 0; abs[k] && p < sizeof(mp) - 1; ++k) mp[p++] = abs[k];
-                    if (p < sizeof(mp) - 1 && (p == 0 || mp[p - 1] != '/')) mp[p++] = '/';
-                    for (uint32_t k = 0; nm[k] && p < sizeof(mp) - 1; ++k) mp[p++] = nm[k];
-                    mp[p] = 0;
-                    lateran_unlink(mp);
-                }
-            }
-            lateran_unlink(abs);
-        }
-        // Leave a whiteout so any lowerdir version is hidden.
-        if (in_lower) {
-            char par[kCwdCap], base[256];
-            overlay_split_rem(rem, par, sizeof par, base, sizeof base);
-            // Materialize the marker's parent dir (all of `par`) inside the upperdir.
-            if (par[0] != 0) overlay_mkdir_p(o.upper, par);
-            char wh[kCwdCap];
-            overlay_wh_build(o.upper, par, base, wh, sizeof wh);
-            lateran_write_file(wh, "", 0);
-        }
-        *res = 0;
-        return true;
-    }
-    return false;
-}
-
-// overlayfs M5: after mkdir succeeds on an overlay path (resolved into the upper
-// layer), if it recreates a name that was previously whiteouted, drop the stale
-// ".wh.<name>" marker; and if a lowerdir still holds that name, mark the fresh
-// upper dir OPAQUE so the resurrected lower contents don't merge back into it.
-// No-op unless an overlay with an upperdir covers `abs`.
-void overlay_mkdir_finish(Esper *e, const char *abs) {
-    if (e == nullptr) return;
-    for (uint32_t i = 0; i < 8; ++i) {
-        Overlay &o = g_overlays[i];
-        if (!o.used || o.mount_ns != e->mount_ns || !o.has_upper) continue;
-        uint32_t l = 0; while (o.upper[l]) ++l;
-        bool m = true;
-        for (uint32_t k = 0; k < l; ++k) if (abs[k] != o.upper[k]) { m = false; break; }
-        if (!m || (abs[l] != '/' && abs[l] != 0)) continue; // not under this upper
-        const char *rem = abs + l;
-        if (rem[0] == 0) return;
-        char par[kCwdCap], base[256];
-        overlay_split_rem(rem, par, sizeof par, base, sizeof base);
-        char wh[kCwdCap];
-        overlay_wh_build(o.upper, par, base, wh, sizeof wh);
-        LateranEntry st;
-        if (!lateran_stat(wh, &st)) return; // not a recreate-over-delete
-        lateran_unlink(wh);                 // drop the stale whiteout
-        bool in_lower = false;
-        for (int L = 0; !in_lower && L < o.n_lower; ++L) {
-            char lp[kCwdCap]; uint32_t p = 0;
-            for (uint32_t k = 0; o.lower[L][k] && p < sizeof(lp) - 1; ++k) lp[p++] = o.lower[L][k];
-            for (uint32_t k = 0; rem[k] && p < sizeof(lp) - 1; ++k) lp[p++] = rem[k];
-            lp[p] = 0;
-            LateranEntry s2;
-            if (lateran_stat(lp, &s2) || lateran_is_dir(lp)) in_lower = true;
-        }
-        if (in_lower) {
-            char opq[kCwdCap];
-            overlay_wh_build(o.upper, rem, ".wh..opq", opq, sizeof opq); // <upper><rem>/.wh..wh..opq
-            lateran_write_file(opq, "", 0);
-        }
-        return;
-    }
-}
-
-// overlayfs M2 (directory union): a getdents on an overlay dir must show the
-// union of every lowerdir's entries, not just the one layer overlay_rewrite
-// resolved the fd's path to. `path` is that already-rewritten path
-// (lower[matched]+rem); if it sits under a lowerdir of an active overlay, merge
-// in the entries of the OTHER lowerdirs, deduped by name -- the layer already in
-// `dents` (the higher-priority lowerdir picked by overlay_rewrite) wins on a
-// name collision, matching "upper lowerdir wins". Returns the new entry count.
-// No overlay mounted => returns `count` unchanged, so normal listings and apt
-// are byte-identical.
-uint32_t overlay_union_dents(Esper *e, uint32_t cpu, const char *path,
-                             LateranEntry *dents, uint32_t count) {
-    if (e == nullptr) return count;
-    for (uint32_t i = 0; i < 8; ++i) {
-        Overlay &o = g_overlays[i];
-        if (!o.used || o.mount_ns != e->mount_ns) continue;
-        // Layer list: upperdir (M3, if any) is the top layer, then the lowerdirs.
-        const char *layers[4]; int nl = 0;
-        if (o.has_upper) layers[nl++] = o.upper;
-        for (int L = 0; L < o.n_lower; ++L) layers[nl++] = o.lower[L];
-        int matched = -1; uint32_t ll = 0;
-        for (int L = 0; L < nl; ++L) {
-            const char *d = layers[L];
-            uint32_t l = 0; while (d[l]) ++l;
-            bool m = true;
-            for (uint32_t k = 0; k < l; ++k) if (path[k] != d[k]) { m = false; break; }
-            if (m && (path[l] == '/' || path[l] == 0)) { matched = L; ll = l; break; }
-        }
-        if (matched < 0) continue;
-        const char *rem = path + ll; // sub-path within the overlay (incl leading '/')
-        // M4: an entry is hidden if it's a ".wh.*" marker itself, or if a
-        // ".wh.<name>" marker for it exists in the upperdir version of this dir.
-        auto hidden = [&](const char *nm) -> bool {
-            if (nm[0] == '.' && nm[1] == 'w' && nm[2] == 'h' && nm[3] == '.') return true;
-            if (!o.has_upper) return false;
-            char wh[kCwdCap];
-            overlay_wh_build(o.upper, rem, nm, wh, sizeof wh);
-            LateranEntry st;
-            return lateran_stat(wh, &st);
-        };
-        // Filter the matched layer's entries already in `dents` (compact in place).
-        uint32_t kept = 0;
-        for (uint32_t y = 0; y < count; ++y) {
-            if (!hidden(dents[y].name)) { if (kept != y) dents[kept] = dents[y]; ++kept; }
-        }
-        count = kept;
-        // M5: an opaque dir hides ALL lowerdir entries -- keep only the upper
-        // layer's (already in `dents`, filtered above) and skip the lower merge.
-        const bool opaque = o.has_upper && overlay_dir_opaque(o, rem);
-        LateranEntry *extra = g_dirents_ovl[cpu];
-        for (int L = 0; L < nl; ++L) {
-            if (L == matched || count >= 2048 || opaque) continue;
-            char other[kCwdCap]; uint32_t oo = 0;
-            const char *d = layers[L];
-            for (uint32_t k = 0; d[k] && oo < sizeof(other) - 1; ++k) other[oo++] = d[k];
-            for (uint32_t k = 0; rem[k] && oo < sizeof(other) - 1; ++k) other[oo++] = rem[k];
-            other[oo] = 0;
-            const uint32_t n = lateran_list_dir(other, extra, kOvlUnionCap);
-            for (uint32_t x = 0; x < n && count < 2048; ++x) {
-                if (hidden(extra[x].name)) continue;
-                bool dup = false;
-                for (uint32_t y = 0; y < count && !dup; ++y) {
-                    bool same = true;
-                    for (uint32_t z = 0;; ++z) {
-                        if (dents[y].name[z] != extra[x].name[z]) { same = false; break; }
-                        if (dents[y].name[z] == 0) break;
-                    }
-                    if (same) dup = true;
-                }
-                if (!dup) dents[count++] = extra[x];
-            }
-        }
-        return count;
-    }
-    return count;
-}
-
-bool resolve_at(Esper *e, int32_t dirfd, const char *path, char *out, uint32_t cap) {
-    // Copy the user path into a kernel buffer up front (prefaulting page by page)
-    // so resolve_path never dereferences an unmapped user page at EL1. Every
-    // caller passes a user pointer (a syscall's path_va).
-    char kpath[kCwdCap];
-    if (!copy_user_cstr(e, reinterpret_cast<uint64_t>(path), kpath, sizeof(kpath))) {
-        return false;
-    }
-    path = kpath;
-    bool ok;
-    if (path[0] == '/' || dirfd == kAtFdCwd) {
-        ok = resolve_path(e, nullptr, path, out, cap);
-    } else if (e != nullptr && static_cast<uint32_t>(dirfd) < kMaxFds &&
-               e->fds[dirfd].kind == FdKind::file) {
-        ok = resolve_path(e, e->fds[dirfd].path, path, out, cap);
-    } else {
-        ok = resolve_path(e, nullptr, path, out, cap);
-    }
-    if (ok) bind_mount_rewrite(e, out, cap); // redirect bind-mounted paths
-    if (ok) overlay_rewrite(e, out, cap);    // redirect overlay-merged paths to a lowerdir
-    return ok;
-}
-
-uint32_t *termios_lflag() { return reinterpret_cast<uint32_t *>(g_termios + 12); }
-
-void termios_default() {
-    for (auto &b : g_termios) b = 0;
-    *reinterpret_cast<uint32_t *>(g_termios + 0) = 0x0500;   // c_iflag: ICRNL|IXON
-    *reinterpret_cast<uint32_t *>(g_termios + 4) = 0x0005;   // c_oflag: OPOST|ONLCR
-    *reinterpret_cast<uint32_t *>(g_termios + 8) = 0x00bf;   // c_cflag: B38400|CS8|CREAD
-    *reinterpret_cast<uint32_t *>(g_termios + 12) = kISIG | kICANON | kECHO | 0x10 | 0x8000;
-    g_termios[16] = 0;        // c_line
-    g_termios[17 + 0] = 3;    // VINTR = Ctrl-C
-    g_termios[17 + 2] = 0x7f; // VERASE = DEL
-    g_termios[17 + 4] = 4;    // VEOF  = Ctrl-D
-    g_termios[17 + 6] = 1;    // VMIN  = 1
-    g_termios[17 + 10] = 26;  // VSUSP = Ctrl-Z (job-control stop)
-    g_termios_init = true;
-}
-
-uint8_t *termios_blob() {
-    if (!g_termios_init) termios_default();
-    return g_termios;
-}
-
-// Sentinel: the read was interrupted by Ctrl-C (VINTR) and the caller should
-// deliver SIGINT. Distinct from a normal byte count / EOF.
-constexpr int64_t kTtyInterrupted = -100;
-
-// Sentinel: this syscall parked (load_ctx already swapped the trap frame to
-// another Esper); caller should propagate up the chain and NOT write frame[0].
-// Defined earlier than its original site (fd_read_dispatch precedent) because
-// console_read_tty now uses it too. The numeric value must match line 466.
-constexpr int64_t kFdParked = -1000;
-
-// Read from the console honouring the current termios. Canonical mode does
-// line editing (backspace) + optional echo and returns at newline; raw mode
-// returns the first available byte(s) with no echo. Ctrl-C with ISIG set
-// returns kTtyInterrupted so the caller can raise SIGINT.
-int64_t console_read_tty(int idx, char *buf, uint64_t cap, uint64_t *frame) {
-    namespace district = imaginary_number_district;
-    const uint32_t lflag = *termios_lflag();
-    const bool canon = (lflag & kICANON) != 0;
-    const bool echo = (lflag & kECHO) != 0;
-    const bool isig = (lflag & kISIG) != 0;
-
-    if (!canon) {
-        // Raw mode: block for one byte, then drain whatever else is ready (up
-        // to cap). No echo -- the program is responsible for display.
-        // No-data path used to yield-spin (this was the idle CPU heat source
-        // -- busybox interactive reads land here). Now we park on ConsoleRead
-        // and the 100 Hz network_tick PL011 poll wakes us when a byte arrives.
-        uint64_t n = 0;
-        for (;;) {
-            const int ch = district::try_read();
-            if (ch < 0) {
-                if (n > 0) break; // nothing more pending
-                if (linux_ipc_park(idx, Esper::IpcWaitKind::ConsoleRead, -1,
-                                   frame) >= 0) {
-                    return kFdParked;
-                }
-                __builtin_unreachable();
-            }
-            if (ch == 3 && isig) return kTtyInterrupted; // Ctrl-C
-            if (n < cap) buf[n++] = static_cast<char>(ch);
-            if (n >= cap) break;
-        }
-        return static_cast<int64_t>(n);
-    }
-
-    // Linux's n_tty keeps the in-progress canonical line in tty->read_buf
-    // (a tty-struct field, not the syscall's stack) so blocking on more
-    // input never loses what's been typed. Mirror that: accumulate into
-    // me->tty_line_buf, park when the ring empties, return the whole line
-    // on '\n'. Without this the busybox login on a secondary core hangs --
-    // svc retry after park restarts console_read_tty with n=0 and the
-    // already-typed bytes (which were popped from the ring during the
-    // previous attempt) are gone forever.
-    Esper *me = esper_at(static_cast<uint32_t>(idx));
-    if (me == nullptr) return -14; // -EFAULT
-    uint32_t n = me->tty_line_n;
-    constexpr uint32_t kLineCap = sizeof(me->tty_line_buf);
-    for (;;) {
-        const int ch = district::try_read();
-        if (ch < 0) {
-            // No bytes ready. Park: the in-progress line lives in the Esper
-            // struct so it survives the svc-retry on wake. PL011 RX IRQ's
-            // linux_ipc_wake(ConsoleRead, -1) flips us back to ready.
-            me->tty_line_n = n;
-            if (linux_ipc_park(idx, Esper::IpcWaitKind::ConsoleRead, -1,
-                               frame) >= 0) {
-                return kFdParked;
-            }
-            __builtin_unreachable();
-        }
-        if (ch == 3 && isig) {
-            me->tty_line_n = 0; // SIGINT discards the line
-            return kTtyInterrupted;
-        }
-        if (ch == '\r' || ch == '\n') {
-            if (echo) district::putc('\n');
-            if (n < kLineCap) me->tty_line_buf[n++] = '\n';
-            // Hand the completed line to the caller's buffer; truncate to cap.
-            const uint64_t out = n < cap ? n : cap;
-            for (uint64_t i = 0; i < out; ++i) buf[i] = me->tty_line_buf[i];
-            me->tty_line_n = 0;
-            return static_cast<int64_t>(out);
-        }
-        if ((ch == '\b' || ch == 0x7f) && n > 0) {
-            --n;
-            if (echo) district::write("\b \b");
-            continue;
-        }
-        if (ch != '\t' && ch != 0x1b && (ch < 0x20 || ch == 0x7f || ch > 0xff)) {
-            continue;
-        }
-        if (n < kLineCap) {
-            me->tty_line_buf[n++] = static_cast<char>(ch);
-            if (echo && ch >= 0x20 && ch <= 0x7e) district::putc(static_cast<char>(ch));
-        } else {
-            break;
-        }
-    }
-    // Line buffer full (no newline) -- flush what we have and reset.
-    const uint64_t out = n < cap ? n : cap;
-    for (uint64_t i = 0; i < out; ++i) buf[i] = me->tty_line_buf[i];
-    me->tty_line_n = 0;
-    return static_cast<int64_t>(out);
-}
-
-// Ctrl-C (VINTR) was typed: raise SIGINT on the running Esper. Sets frame[0]
-// itself (caller must not write it after). Makes the interrupted read look
-// like -EINTR; runs a SIGINT handler if installed, else terminates the process.
-void deliver_sigint(Esper *me, uint64_t *frame) {
-    frame[0] = static_cast<uint64_t>(-4); // -EINTR (saved into the sigframe)
-    if (me != nullptr && linux_deliver_signal(me, kSigInt, frame)) {
-        return; // handler entered; frame already set up by linux_deliver_signal
-    }
-    const int idx = esper_running_index();
-    if (idx >= 0) {
-        linux_exit_running(idx, 128 + kSigInt, frame);
-    }
-}
-
-// Console read for fd 0 that also handles Ctrl-C, setting frame[0] itself.
-void console_read_signalled(Esper *me, int idx, char *buf, uint64_t cap,
-                             uint64_t *frame) {
-    const int64_t n = console_read_tty(idx, buf, cap, frame);
-    if (n == kTtyInterrupted) {
-        deliver_sigint(me, frame);
-    } else if (n == kFdParked) {
-        // frame[0] must NOT be set: ipc_park's load_ctx already swapped the
-        // trap frame to the next Esper's saved context, and the dispatcher
-        // returns kFdParked so the syscall path won't overwrite frame[0]
-        // either. When this Esper later wakes (timer-tick ConsoleRead wake),
-        // run_espers calls resume_user and the svc re-executes (elr -= 4),
-        // landing back in console_read_tty with the byte now drainable.
-        return;
-    } else {
-        frame[0] = static_cast<uint64_t>(n);
-    }
-}
-
-// Write `len` bytes from a kernel buffer to fd 1/2 (the console). Returns the
-// count written or -EBADF.
-int64_t console_write(uint64_t fd, const char *buf, uint64_t len) {
-    if (fd != 1 && fd != 2) {
-        return -9; // -EBADF
-    }
-    for (uint64_t i = 0; i < len; ++i) {
-        imaginary_number_district::putc(buf[i]);
-    }
-    return static_cast<int64_t>(len);
-}
-
-// Forward decl: defined in usermode.cpp. The Linux ABI dispatcher delegates to
-// these so a Linux write/read to a pipe-redirected fd 1/0 actually crosses the
-// pipe instead of bypassing it to the console. Mirrors the Index ABI's
-// kind-aware dispatch path.
-int64_t linux_pipe_write(int idx, uint32_t fd, const char *buf, uint64_t len,
-                         uint64_t *frame);
-int64_t linux_pipe_read(int idx, uint32_t fd, char *buf, uint64_t len,
-                        uint64_t *frame);
-
-// Kind-aware write to fd `fd` for the running Esper. Routes to console / pipe
-// / file based on what's actually installed in e->fds[fd] (so dup3'd
-// redirections take effect). Returns the byte count, -errno, or kFdParked
-// (defined earlier; means "parked, caller must just return").
+// [JohannsPen] Not just now: the disk has more to write than it can keep up with. Nothing has been changed yet, and the
+// call sleeps, and is made from the beginning, when there is room: linux_syscall_dispatch().
+constexpr int64_t kDiskLater = -1001;
+static int64_t disk_has_room(const LateranHandle &file) { return file.fs == kLateranHandleExt2 && pen_crowded() ? kDiskLater : 0; }
 
 bool str_eq(const char *a, const char *b) {
     while (*a && *b && *a == *b) { ++a; ++b; }
@@ -1945,85 +353,46 @@ bool str_prefix(const char *s, const char *pfx) {
     return true;
 }
 
-// inotify IN_* event bits (Linux uapi/inotify.h).
-constexpr uint32_t IN_MODIFY      = 0x00000002;
-constexpr uint32_t IN_MOVED_FROM  = 0x00000040;
-constexpr uint32_t IN_MOVED_TO    = 0x00000080;
-constexpr uint32_t IN_CREATE      = 0x00000100;
-constexpr uint32_t IN_DELETE      = 0x00000200;
-constexpr uint32_t IN_ISDIR       = 0x40000000;
-
-// Kazakiri: the inotify producer. Called from the VFS mutation syscalls after a
-// successful change to `abs`. Scans every inotify instance's watches: a watch on
-// the parent directory of `abs` gets a child event carrying the basename; a watch
-// on `abs` itself gets a name-less self event. Cheap when no watches exist (the
-// common case) -- it only enqueues + wakes when an interested watch is present.
-static void kazakiri_notify(const char *abs, uint32_t mask, uint32_t cookie = 0) {
-    if (abs == nullptr || abs[0] == 0) return;
-    if (!inotify_any_watches()) return; // fast path: nobody is watching
-    uint32_t len = 0; while (abs[len] != 0) ++len;
-    int slash = -1;
-    for (int i = static_cast<int>(len) - 1; i >= 0; --i)
-        if (abs[i] == '/') { slash = i; break; }
-    char dir[kInotifyPathCap];
-    char base[kInotifyNameCap];
-    if (slash < 0) {
-        dir[0] = 0; // relative path -> no parent to match (absolute watches won't hit)
-        uint32_t j = 0; for (; j + 1 < kInotifyNameCap && abs[j]; ++j) base[j] = abs[j]; base[j] = 0;
-    } else {
-        const uint32_t dl = static_cast<uint32_t>(slash);
-        if (dl == 0) { dir[0] = '/'; dir[1] = 0; }          // parent is root
-        else { uint32_t j = 0; for (; j + 1 < kInotifyPathCap && j < dl; ++j) dir[j] = abs[j]; dir[j] = 0; }
-        const char *b = abs + slash + 1;
-        uint32_t j = 0; for (; j + 1 < kInotifyNameCap && b[j]; ++j) base[j] = b[j]; base[j] = 0;
-    }
-    const uint32_t core = mask & 0xfffu; // selector bits (exclude IN_ISDIR etc.)
-    bool any = false;
-    for (uint32_t i = 0; i < kMaxInotify; ++i) {
-        Inotify *in = inotify_at(static_cast<int>(i));
-        if (in == nullptr) continue;
-        for (uint32_t w = 0; w < kInotifyWatches; ++w) {
-            InotifyWatch &wt = in->watches[w];
-            if (!wt.in_use || (wt.mask & core) == 0) continue;
-            if (str_eq(wt.path, dir)) { inotify_enqueue(in, wt.wd, mask, cookie, base); any = true; }
-            else if (str_eq(wt.path, abs)) { inotify_enqueue(in, wt.wd, mask, cookie, ""); any = true; }
-        }
-    }
-    if (any) {
-        linux_ipc_wake(Esper::IpcWaitKind::InotifyRead, -1);
-        linux_ipc_wake(Esper::IpcWaitKind::PollWait, -1);
-        linux_ipc_wake(Esper::IpcWaitKind::EpollWait, -1);
-    }
+// A number for what is open without being a file, the same through every descriptor of it.
+uint32_t linux_nameless(FdKind kind, int index) {
+    return static_cast<uint32_t>(kind) << 16 | static_cast<uint32_t>(index + 1);
 }
-// Resolve fd -> the pathname /proc/<pid>/fd/<n> symlinks to. This is the Linux
-// mechanism musl/glibc ttyname() relies on: a pty slave fd resolves to the
-// "/dev/pts/N" string it then stats. Returns false for fds with no stable path
-// (sockets, pipes, eventfds -- Linux uses "socket:[ino]" etc., not needed here).
-bool fd_link_target(Esper *me, int fdn, char *out, uint32_t cap) {
-    if (me == nullptr || fdn < 0 || static_cast<uint32_t>(fdn) >= kMaxFds || cap < 2) {
-        return false;
-    }
+// (A namespace's: those that were there first have the ones Linux gives to its first.)
+static uint32_t namespace_number(int kind, int n) {
+    if (kind == kNsPidForChildren) kind = kNsPid;
+    if (kind == kNsTimeForChildren) kind = kNsTime;
+    static constexpr uint32_t kFirst[] = {838, 841, 837, 840, 836, 839, 834, 835};
+    return n <= 0 ? 4026531000u + kFirst[kind] : 4026532000u + static_cast<uint32_t>(kind) * 0x1000000u + static_cast<uint32_t>(n);
+}
+static uint32_t nameless_number(const Genten &f) {
+    if (f.kind == FdKind::nsfd) return namespace_number(f.pipe_idx, f.sock_idx);
+    const bool pipe = f.kind == FdKind::pipe_read || f.kind == FdKind::pipe_write;
+    return linux_nameless(pipe ? FdKind::pipe_read : f.kind, pipe ? f.pipe_idx : f.sock_idx);
+}
+// What /proc/<pid>/fd/<N> says when it is read, to somebody whose root is `root`, and what
+// /proc/<pid>/maps calls it when it is mapped. Its length in `out`; 0: it has none; -ENAMETOOLONG.
+constexpr char kDeleted[] = " (deleted)";
+static int64_t open_name(const Genten &f, const Place &root, char *out, uint32_t cap) {
+    uint32_t length = 0;
     auto put = [&](const char *s) {
         uint32_t i = 0;
         while (s[i] != 0 && i + 1 < cap) { out[i] = s[i]; ++i; }
         out[i] = 0;
+        length = i;
     };
     // "<prefix>[<n>]" -- the Linux form for anonymous-inode fds (pipe:[12345],
     // socket:[12345]). `prefix` already ends with '['.
-    auto put_anon = [&](const char *prefix, int n) {
+    auto put_anon = [&](const char *prefix) {
         char buf[40];
         uint32_t i = 0;
         while (prefix[i] != 0 && i + 1 < sizeof(buf)) { buf[i] = prefix[i]; ++i; }
-        if (n < 0) n = 0;
         char d[12]; int k = 0;
-        if (n == 0) d[k++] = '0';
-        while (n > 0) { d[k++] = static_cast<char>('0' + n % 10); n /= 10; }
+        for (uint32_t n = nameless_number(f); n != 0; n /= 10) d[k++] = static_cast<char>('0' + n % 10);
         while (k > 0 && i + 1 < sizeof(buf)) buf[i++] = d[--k];
         if (i + 1 < sizeof(buf)) buf[i++] = ']';
         buf[i] = 0;
         put(buf);
     };
-    const Fd &f = me->fds[fdn];
     switch (f.kind) {
     case FdKind::pty_slave: {
         // "/dev/pts/<sock_idx>" (sock_idx == SisterRelay id == pts number).
@@ -2032,55 +401,85 @@ bool fd_link_target(Esper *me, int fdn, char *out, uint32_t cap) {
         uint32_t i = 0;
         while (pfx[i] != 0) { buf[i] = pfx[i]; ++i; }
         int n = f.sock_idx < 0 ? 0 : f.sock_idx;
+        if (n == kConsoleRelay) { put("/dev/console"); return length; }
         char d[12]; int k = 0;
         if (n == 0) d[k++] = '0';
         while (n > 0) { d[k++] = static_cast<char>('0' + n % 10); n /= 10; }
         while (k > 0 && i + 1 < sizeof(buf)) buf[i++] = d[--k];
         buf[i] = 0;
         put(buf);
-        return true;
+        return length;
     }
-    case FdKind::pty_master: put("/dev/ptmx");   return true;
-    case FdKind::devnull:    put("/dev/null");   return true;
-    case FdKind::devzero:    put("/dev/zero");   return true;
-    case FdKind::devrandom:  put("/dev/urandom"); return true;
-    case FdKind::devtty:     put("/dev/tty");    return true;
-    case FdKind::console:    put("/dev/console"); return true;
-    case FdKind::file: {
-        const char *p = linux_fd_path(me, static_cast<uint32_t>(fdn));
-        if (p == nullptr || p[0] == 0) return false;
-        put(p);
-        return true;
-    }
+    case FdKind::pty_master: put("/dev/ptmx");    return length;
+    case FdKind::devnull:    put("/dev/null");    return length;
+    case FdKind::devzero:    put("/dev/zero");    return length;
+    case FdKind::devfull:    put("/dev/full");    return length;
+    case FdKind::devrandom:  put("/dev/urandom"); return length;
     // Anonymous-inode fds: match Linux's /proc/<pid>/fd/<N> link text so lsof,
     // ttyname, and `ls -l /proc/self/fd` see a stable name instead of ENOENT.
     case FdKind::pipe_read:
-    case FdKind::pipe_write: put_anon("pipe:[", f.pipe_idx);   return true;
+    case FdKind::pipe_write:
+        if (f.place.mount == 0) { // (else it is a FIFO)
+            put_anon("pipe:[");
+            return length;
+        }
+        [[fallthrough]];
+    case FdKind::file: {
+        if (f.place.mount == 0) { // memory without a name (memfd_create())
+            put(f.place.text);
+            for (uint32_t i = 0; f.file.fs != 0 && length + 1 < cap && kDeleted[i] != 0; ++i) {
+                out[length++] = kDeleted[i];
+                out[length] = 0;
+            }
+            return length;
+        }
+        LateranSection section;
+        LateranEntry st;
+        bool below = false, gone = false;
+        const int64_t n = place_name(f.place, root, out, cap - (sizeof(kDeleted) - 1), &below, &gone);
+        if (n < 0) return n;
+        length = static_cast<uint32_t>(n);
+        if (f.file.fs != 0 && lateran_handle_stat(f.file, &st) && st.nlink == 0) gone = true;
+        for (uint32_t i = 0; gone && i < sizeof(kDeleted); ++i) out[length + i] = kDeleted[i];
+        return length + (gone ? sizeof(kDeleted) - 1 : 0);
+    }
     case FdKind::socket:
-    case FdKind::unix_sock:  put_anon("socket:[", f.sock_idx); return true;
-    case FdKind::eventfd:    put("anon_inode:[eventfd]");      return true;
-    case FdKind::epoll:      put("anon_inode:[eventpoll]");    return true;
-    case FdKind::timerfd:    put("anon_inode:[timerfd]");      return true;
-    case FdKind::signalfd:   put("anon_inode:[signalfd]");     return true;
-    case FdKind::inotify:    put("anon_inode:inotify");        return true;
-    default:
-        return false;
+    case FdKind::unix_sock:
+    case FdKind::netlink:    put_anon("socket:[");             return length;
+    case FdKind::nsfd: {
+        const char *name = kNsNames[f.pipe_idx == kNsPidForChildren ? kNsPid : f.pipe_idx == kNsTimeForChildren ? kNsTime : f.pipe_idx];
+        char prefix[16];
+        uint32_t i = 0;
+        for (; name[i] != 0; ++i) prefix[i] = name[i];
+        prefix[i] = ':';
+        prefix[i + 1] = '[';
+        prefix[i + 2] = 0;
+        put_anon(prefix);
+        return length;
+    }
+    case FdKind::devfb:      put("/dev/fb0");                  return length;
+    case FdKind::evdev:      put("/dev/input/event0");         return length;
+    case FdKind::eventfd:    put("anon_inode:[eventfd]");      return length;
+    case FdKind::epoll:      put("anon_inode:[eventpoll]");    return length;
+    case FdKind::timerfd:    put("anon_inode:[timerfd]");      return length;
+    case FdKind::signalfd:   put("anon_inode:[signalfd]");     return length;
+    case FdKind::inotify:    put("anon_inode:inotify");        return length;
+    default:                 return 0;
     }
 }
 // cgroup v2 control-file writes: a write to /sys/fs/cgroup/<g>/pids.max sets that
 // cgroup's process cap; a write to .../cgroup.procs moves a pid into it. The bytes
 // also land in the tmpfs file (so reads echo them back); this just updates the
 // kernel cgroup table that gates fork().
-static void cgroup_intercept_write(const char *path, const char *buf, uint64_t len) {
-    if (path == nullptr || !str_prefix(path, "/sys/fs/cgroup/")) return;
-    uint32_t plen = 0; while (path[plen]) ++plen;
-    int slash = -1;
-    for (int i = static_cast<int>(plen) - 1; i >= 0; --i) if (path[i] == '/') { slash = i; break; }
-    if (slash <= 0) return;
-    const char *leaf = path + slash + 1;
-    char dir[128];
-    int dn = slash < 127 ? slash : 127;
-    for (int i = 0; i < dn; ++i) dir[i] = path[i]; dir[dn] = 0;
+static void cgroup_intercept_write(const Genten &f, const char *buf, uint64_t len) {
+    if (mount_of(f.place.mount).type != MountType::groups || f.place.up.fs == 0) return;
+    const char *leaf = f.place.text;
+    char at[kLateranPath], dir[128];
+    {
+        LateranSection section;
+        (void)lateran_anchor(at, f.place.up);
+        if (!testament_group(at, dir, sizeof(dir))) return;
+    }
     // parse the first base-10 integer (or the "max" keyword) in the written bytes
     bool is_max_kw = len >= 3 && buf[0] == 'm' && buf[1] == 'a' && buf[2] == 'x';
     long val = 0; bool has = false;
@@ -2126,874 +525,6068 @@ static void cgroup_intercept_write(const char *path, const char *buf, uint64_t l
         };
         cgroup_set_io_max(cgroup_find_or_create(dir), rate_key("rbps"), rate_key("wbps"));
     } else if (str_eq(leaf, "cgroup.procs") && has) {
-        cgroup_assign_pid(static_cast<uint32_t>(val), cgroup_find_or_create(dir));
+        const Esper *const me = cur_esper();
+        const int to = cgroup_find_or_create(dir);
+        const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+        // (0 is whoever writes. The number of any of its threads stands for the process.)
+        if (const Esper *const t = val == 0 ? me : esper_meant_locked(me, val); t != nullptr) cgroup_moves_locked(*t->group, to);
+        anti_skill_unlock_irqrestore(g_esper_lock, flags);
     }
-}
-
-int64_t fd_write_dispatch(Esper *me, int idx, uint32_t fd, const char *buf,
-                          uint64_t len, uint64_t *frame) {
-    if (me == nullptr) return -14; // -EFAULT
-    if (fd >= kMaxFds) return -9;
-    const FdKind kind = me->fds[fd].kind;
-    if (kind == FdKind::usermap) {
-        // write to /proc/self/{uid,gid}_map -> install the user-ns mapping.
-        userns_set_map(me, me->fds[fd].sock_idx == 0, buf, static_cast<uint32_t>(len));
-        return static_cast<int64_t>(len);
-    }
-    if (kind == FdKind::timens) {
-        // write to /proc/self/timens_offsets -> set the time-ns MONOTONIC offset.
-        timens_set_offset(me, buf, static_cast<uint32_t>(len));
-        return static_cast<int64_t>(len);
-    }
-    if (kind == FdKind::netlink) { // write/send of a netlink request -> generate the dump
-        return netlink_send(me->fds[fd].sock_idx, reinterpret_cast<const uint8_t *>(buf), static_cast<uint32_t>(len));
-    }
-    if (kind == FdKind::file) {
-        if (!me->fds[fd].writable) return -9; // -EBADF: opened read-only
-        const int64_t w = linux_file_write(me, fd, buf, len);
-        if (w > 0 && me->fds[fd].path[0] != 0) {
-            kazakiri_notify(me->fds[fd].path, IN_MODIFY);
-            cgroup_intercept_write(me->fds[fd].path, buf, len); // cgroup v2 control files
-        }
-        return w;
-    }
-    if (kind == FdKind::pipe_write) {
-        return linux_pipe_write(idx, fd, buf, len, frame);
-    }
-    if (kind == FdKind::socket) {
-        const int s = me->fds[fd].sock_idx;
-        // UDP write() == sendto() to the connect()ed remote (nullptr dst -> the
-        // connected peer; antenna returns -EDESTADDRREQ if never connected).
-        // connect()+write on a UDP socket is legal & common: busybox nslookup,
-        // some getaddrinfo paths. Was wrongly routed through the TCP send path.
-        if (antenna_is_udp(s)) {
-            return antenna_sendto(s, nullptr, 0,
-                                  reinterpret_cast<const uint8_t *>(buf),
-                                  static_cast<uint32_t>(len));
-        }
-        return antenna_tcp_send(s, reinterpret_cast<const uint8_t *>(buf),
-                                static_cast<uint32_t>(len));
-    }
-    if (kind == FdKind::v6_stream) {
-        // native-v6 TCP loopback: push into the peer's rbuf and wake it.
-        return v6stream_write(me->fds[fd].sock_idx,
-                              reinterpret_cast<const uint8_t *>(buf),
-                              static_cast<uint32_t>(len));
-    }
-    if (kind == FdKind::unix_sock) {
-        return inc_send(me->fds[fd].sock_idx,
-                        reinterpret_cast<const uint8_t *>(buf),
-                        static_cast<uint32_t>(len));
-    }
-    if (kind == FdKind::eventfd) {
-        if (len < 8) return -22; // -EINVAL: eventfd write needs a u64
-        EventFd *e = eventfd_at(me->fds[fd].sock_idx);
-        if (e == nullptr) return -9;
-        const uint64_t v = *reinterpret_cast<const uint64_t *>(buf);
-        if (v == 0xffffffffffffffffULL) return -22; // reserved sentinel
-        // Saturate just below the sentinel.
-        const uint64_t max = 0xfffffffffffffffeULL;
-        if (max - e->counter < v) e->counter = max;
-        else e->counter += v;
-        if (e->counter > 0) {
-            linux_ipc_wake(Esper::IpcWaitKind::EventfdRead,
-                           me->fds[fd].sock_idx);
-            linux_ipc_wake(Esper::IpcWaitKind::EpollWait, -1); // wildcard
-        }
-        return 8;
-    }
-    if (kind == FdKind::pty_master) {
-        return sr_master_write(me->fds[fd].sock_idx,
-                               reinterpret_cast<const uint8_t *>(buf),
-                               static_cast<uint32_t>(len));
-    }
-    if (kind == FdKind::pty_slave) {
-        return sr_slave_write(me->fds[fd].sock_idx,
-                              reinterpret_cast<const uint8_t *>(buf),
-                              static_cast<uint32_t>(len));
-    }
-    // Check the explicit device kinds BEFORE the `fd <= 2` console fallback:
-    // a shell redirect (dup2(devnull, 1)) leaves fd 1 with kind devnull, and a
-    // write to it must be DISCARDED, not leaked to the console. The fallback only
-    // applies to fds 0/1/2 that are still the (default) console.
-    if (kind == FdKind::devnull || kind == FdKind::devzero) {
-        return static_cast<int64_t>(len); // discard (incl. `>/dev/null` redirects)
-    }
-    if (kind == FdKind::devrandom) {
-        return static_cast<int64_t>(len); // entropy sink; accept silently
-    }
-    if (kind == FdKind::console || kind == FdKind::devtty || fd <= 2) {
-        return console_write(fd, buf, len);
-    }
-    return -9; // -EBADF
-}
-
-// Non-consuming readiness probes for ipc_park_unless_ready (invoked under
-// g_esper_lock; must not take any lock themselves). The POLLIN bit (0x1) covers
-// both "bytes available" and "peer gone -> EOF is readable".
-static bool channel_readable(int s) { return (inc_poll(s) & 0x1u) != 0; }
-static bool antenna_readable(int s) { return (antenna_poll(s) & 0x1u) != 0; }
-// A blocking timerfd read is "ready" once the timer has expired.
-static bool timerfd_expired(int tid) {
-    TimerFd *t = timerfd_at(tid);
-    return t != nullptr && t->expire_cnt != 0 && read_cntpct() >= t->expire_cnt;
-}
-static bool pty_master_readable(int s) { return (sr_poll_master(s) & 0x1u) != 0; }
-static bool pty_slave_readable(int s) { return (sr_poll_slave(s) & 0x1u) != 0; }
-// ppoll's "readiness" probe: not a per-fd check but "did any producer fire since
-// the snapshot `snap`?". A changed generation means an fd may have become ready
-// in the check-then-park window, so ipc_park_unless_ready returns false (don't
-// sleep) and ppoll re-scans. O(1) -- no under-lock fd rescan. (`snap` is the
-// uint32_t generation round-tripped through the int `id` parameter.)
-static bool poll_gen_changed(int snap) {
-    return linux_poll_gen() != static_cast<uint32_t>(snap);
-}
-
-int64_t fd_read_dispatch(Esper *me, int idx, uint32_t fd, char *buf,
-                         uint64_t len, uint64_t *frame) {
-    if (me == nullptr) return -14;
-    if (fd >= kMaxFds) return -9;
-    const FdKind kind = me->fds[fd].kind;
-    if (kind == FdKind::file) {
-        return linux_file_read(me, fd, buf, len);
-    }
-    if (kind == FdKind::pipe_read) {
-        return linux_pipe_read(idx, fd, buf, len, frame);
-    }
-    if (kind == FdKind::socket) {
-        const int s = me->fds[fd].sock_idx;
-        // UDP read() == recvfrom() from the connect()ed peer (no src address
-        // returned). Mirrors recvfrom(207)'s blocking pattern (1000-tick RX
-        // pump) and honours the fd's O_NONBLOCK. connect()+read on a UDP socket:
-        // busybox nslookup, some getaddrinfo paths.
-        if (antenna_is_udp(s)) {
-            return antenna_recvfrom(s, reinterpret_cast<uint8_t *>(buf),
-                                    static_cast<uint32_t>(len), nullptr, nullptr,
-                                    1000, me->fds[fd].nonblock);
-        }
-        // Try non-blocking first to short-circuit synchronous loopback (where
-        // the producer side just delivered into our rx ring); otherwise park.
-        for (;;) {
-            bool peer_gone = false;
-            const int64_t r = antenna_tcp_try_recv(s,
-                                                   reinterpret_cast<uint8_t *>(buf),
-                                                   static_cast<uint32_t>(len),
-                                                   &peer_gone);
-            if (r > 0) return r;
-            if (peer_gone) return 0; // EOF
-            // NB: we deliberately do NOT honour O_NONBLOCK here with -EAGAIN.
-            // busybox wget (and curl/apt) set the socket non-blocking for the
-            // connect() timeout and then fread()/read() the body WITHOUT clearing
-            // it; musl's buffered fread treats a mid-stream EAGAIN as a hard error
-            // and aborts ("connection closed prematurely" at ~40 KB). Parking
-            // until data arrives (the long-standing behaviour) is what makes those
-            // downloaders work over this stack. A true non-blocking client that
-            // wants EAGAIN uses recvfrom/recvmsg with MSG_DONTWAIT, handled there.
-            // Drain the NIC right now instead of waiting for the 100 Hz
-            // network_tick. A receiver that only advances its window once per
-            // 10 ms tick is slow enough that the mirror's TCP idle-timeout fires
-            // mid-transfer -- SLIRP/the CDN FIN the connection after only tens of
-            // KB, truncating large apt index downloads ("connection closed
-            // prematurely", non-deterministic by timing). Pulling in-flight
-            // segments here + the arrival-ACK they trigger keeps the receive
-            // window moving at wire speed, so a 1.8 MB Packages.gz completes.
-            // CPU0 only: misaka_mail_drain() is the lock-free virtio consumer
-            // that network_tick (also CPU0-gated) owns; EL1 syscalls run with
-            // IRQs masked so network_tick can't re-enter us here, but a drain on
-            // another core WOULD race CPU0's tick over the used-ring index. Off
-            // CPU0 we just park -- CPU0's 100 Hz tick still drives RX. (apt caps
-            // EL0 to 1 core for downloads, so its reads always take this path.)
-            if (arch::this_cpu_id() == 0 && drivers::misaka_mail_drain() != 0) {
-                const int64_t r2 = antenna_tcp_try_recv(
-                    s, reinterpret_cast<uint8_t *>(buf),
-                    static_cast<uint32_t>(len), &peer_gone);
-                if (r2 > 0) return r2;
-                if (peer_gone) return 0;
-            }
-            // Atomic re-check under g_esper_lock before parking: deliver_tcp runs
-            // from network_tick on CPU0 and wakes AntennaRecv when the HTTP
-            // response lands; if that delivery+wake fell between try_recv (saw
-            // empty) and a plain park, the wake was LOST and the reader slept
-            // forever -- exactly the unix_sock lost-wakeup the line below already
-            // guards. apt's http method blocking-reads the socket after sending
-            // GET, so on -smp >1 it intermittently hung waiting on a response
-            // that had already arrived. ipc_park_unless_ready makes park-vs-wake
-            // one critical section (the waker takes the same lock).
-            if (ipc_park_unless_ready(idx, Esper::IpcWaitKind::AntennaRecv, s,
-                                      frame, antenna_readable)) {
-                return kFdParked;
-            }
-            // Became ready in the park window -- loop and re-read.
-        }
-    }
-    if (kind == FdKind::unix_sock) {
-        const int s = me->fds[fd].sock_idx;
-        for (;;) {
-            bool peer_gone = false;
-            const int64_t r = inc_try_recv(s,
-                                           reinterpret_cast<uint8_t *>(buf),
-                                           static_cast<uint32_t>(len),
-                                           &peer_gone);
-            if (r > 0) return r;
-            if (peer_gone) return 0;
-            // Park on ChannelRecv, but re-check readiness atomically under
-            // g_esper_lock so a peer that delivered + woke between inc_try_recv
-            // and the park (on another CPU) can't be missed -- the privsep
-            // monitor<->child RPC lost-wakeup hang on -smp >1. If it became
-            // ready in that window, loop and re-read instead of sleeping.
-            if (ipc_park_unless_ready(idx, Esper::IpcWaitKind::ChannelRecv, s,
-                                      frame, channel_readable)) {
-                return kFdParked;
-            }
-        }
-    }
-    if (kind == FdKind::v6_stream) {
-        const int i = me->fds[fd].sock_idx;
-        for (;;) {
-            bool peer_gone = false;
-            const int64_t r = v6stream_read(i, reinterpret_cast<uint8_t *>(buf),
-                                            static_cast<uint32_t>(len), &peer_gone);
-            if (r > 0) return r;
-            if (peer_gone) return 0; // EOF (peer closed and buffer drained)
-            if (me->fds[fd].nonblock) return -11; // -EAGAIN
-            // Park on AntennaRecv keyed by this stream's index; the peer's write /
-            // close wakes it. Atomic re-check under g_esper_lock avoids the lost
-            // wakeup if the peer delivered between v6stream_read and the park.
-            if (ipc_park_unless_ready(idx, Esper::IpcWaitKind::AntennaRecv, i,
-                                      frame, v6stream_readable)) {
-                return kFdParked;
-            }
-        }
-    }
-    if (kind == FdKind::timerfd) {
-        if (len < 8) return -22;
-        TimerFd *t = timerfd_at(me->fds[fd].sock_idx);
-        if (t == nullptr) return -9;
-        for (;;) {
-            uint64_t exp = 0;
-            const uint64_t now = read_cntpct();
-            if (t->expire_cnt != 0 && now >= t->expire_cnt) {
-                exp = 1;
-                if (t->interval_cnt != 0) {
-                    exp += (now - t->expire_cnt) / t->interval_cnt;
-                    t->expire_cnt += exp * t->interval_cnt; // advance past all missed periods
-                } else {
-                    t->expire_cnt = 0; // one-shot: disarm
-                }
-            }
-            if (exp != 0) { *reinterpret_cast<uint64_t *>(buf) = exp; return 8; }
-            // Not expired. A non-blocking fd (or a disarmed timer, which would
-            // block forever) returns -EAGAIN; epoll/poll already report readiness
-            // on expiry, so event loops use that. A BLOCKING read parks until the
-            // deadline (re-polled at 100 Hz via PollWait) -- previously it wrongly
-            // returned -EAGAIN, which busy-loops a read-without-poll caller.
-            if (me->fds[fd].nonblock || t->expire_cnt == 0) return -11; // -EAGAIN
-            if ((me->sig_pending & ~me->sig_mask) != 0) return -4;      // -EINTR
-            if (ipc_park_unless_ready(idx, Esper::IpcWaitKind::PollWait,
-                                      me->fds[fd].sock_idx, frame, timerfd_expired,
-                                      me->sig_mask)) {
-                return kFdParked;
-            }
-            // woken (expiry or signal) -> loop and re-check
-        }
-    }
-    if (kind == FdKind::signalfd) {
-        SignalFd *s = signalfd_at(me->fds[fd].sock_idx);
-        if (s == nullptr) return -9;
-        const uint64_t deliverable = me->sig_pending & s->mask;
-        if (deliverable == 0) return -11; // -EAGAIN: nothing pending in the mask
-        if (len < 128) return -22;        // struct signalfd_siginfo is 128 bytes
-        const int sig = __builtin_ctzll(deliverable) + 1;
-        sig_consume_pending(me, sig); // consume: delivered via the fd
-        for (uint32_t i = 0; i < 128; ++i) buf[i] = 0;
-        *reinterpret_cast<uint32_t *>(buf) = static_cast<uint32_t>(sig); // ssi_signo
-        return 128;
-    }
-    if (kind == FdKind::inotify) {
-        Inotify *in = inotify_at(me->fds[fd].sock_idx);
-        if (in == nullptr) return -9;
-        const int64_t r = inotify_read_one(in, reinterpret_cast<uint8_t *>(buf), len);
-        if (r != -11) return r; // an event (>0) or -EINVAL (buffer too small)
-        if (in->nonblock) return -11; // -EAGAIN: ring empty, non-blocking
-        // Block until a mutation queues an event (kazakiri_notify wakes us).
-        if (linux_ipc_park(idx, Esper::IpcWaitKind::InotifyRead,
-                           me->fds[fd].sock_idx, frame) >= 0) {
-            return kFdParked;
-        }
-        return -11;
-    }
-    if (kind == FdKind::eventfd) {
-        if (len < 8) return -22;
-        const int s = me->fds[fd].sock_idx;
-        EventFd *e = eventfd_at(s);
-        if (e == nullptr) return -9;
-        if (e->counter == 0) {
-            if (e->nonblock) return -11; // -EAGAIN
-            if (linux_ipc_park(idx, Esper::IpcWaitKind::EventfdRead, s, frame) >= 0) {
-                return kFdParked;
-            }
-            return -11;
-        }
-        const uint64_t v = e->semaphore ? 1ULL : e->counter;
-        e->counter -= v;
-        *reinterpret_cast<uint64_t *>(buf) = v;
-        return 8;
-    }
-    if (kind == FdKind::pty_master) {
-        const int s = me->fds[fd].sock_idx;
-        for (;;) {
-            bool peer_gone = false;
-            const int64_t r = sr_master_try_read(s, reinterpret_cast<uint8_t *>(buf),
-                                                 static_cast<uint32_t>(len), &peer_gone);
-            if (r > 0) return r;
-            if (peer_gone) return 0;
-            if (me->fds[fd].nonblock) return -11; // -EAGAIN: empty, non-blocking
-            // Recheck-under-lock park: a slave write + wake on another CPU
-            // between the try and the park must not be lost (SMP pty hang).
-            if (ipc_park_unless_ready(idx, Esper::IpcWaitKind::PtyMasterRead, s,
-                                      frame, pty_master_readable))
-                return kFdParked;
-        }
-    }
-    if (kind == FdKind::pty_slave) {
-        const int s = me->fds[fd].sock_idx;
-        for (;;) {
-            bool peer_gone = false;
-            const int64_t r = sr_slave_try_read(s, reinterpret_cast<uint8_t *>(buf),
-                                                static_cast<uint32_t>(len), &peer_gone);
-            if (r > 0) return r;
-            if (peer_gone) return 0;
-            // O_NONBLOCK: a non-blocking pty read with no data returns -EAGAIN
-            // instead of parking. apt's dpkg pty child sets stdin non-blocking
-            // and read()s 1 byte to drain the terminal before exec'ing dpkg;
-            // without this it parked forever holding the --status-fd pipe write
-            // end, so apt's pselect on the status read end never saw EOF and the
-            // whole `apt-get install` deadlocked. (The pipe/eventfd read paths
-            // already honour nonblock; the pty paths silently ignored it.)
-            if (me->fds[fd].nonblock) return -11; // -EAGAIN
-            if (ipc_park_unless_ready(idx, Esper::IpcWaitKind::PtySlaveRead, s,
-                                      frame, pty_slave_readable))
-                return kFdParked;
-        }
-    }
-    if (kind == FdKind::netlink) { // read/recv of the generated netlink dump
-        return netlink_recv(me->fds[fd].sock_idx, reinterpret_cast<uint8_t *>(buf), static_cast<uint32_t>(len));
-    }
-    if (kind == FdKind::devnull) {
-        return 0; // immediate EOF
-    }
-    if (kind == FdKind::devzero) {
-        for (uint64_t i = 0; i < len; ++i) buf[i] = 0;
-        return static_cast<int64_t>(len);
-    }
-    if (kind == FdKind::devrandom) {
-        // Prefer hardware entropy from the RandomVector (virtio-rng); fall
-        // back to a CNTPCT-mixed LCG when the device isn't present.
-        const uint32_t hw = drivers::random_vector_read(
-            reinterpret_cast<uint8_t *>(buf), static_cast<uint32_t>(len));
-        if (hw > 0) return static_cast<int64_t>(hw);
-        uint64_t s = read_cntpct() ^ 0x9e3779b97f4a7c15ULL;
-        for (uint64_t i = 0; i < len; ++i) {
-            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
-            buf[i] = static_cast<char>(s >> 33);
-        }
-        return static_cast<int64_t>(len);
-    }
-    if (kind == FdKind::evdev) {
-        // Deliver queued console keystrokes as input_event records. Empty -> EAGAIN
-        // (evdev consumers poll/epoll for readiness before reading -- see poll's
-        // evdev branch -- so they don't spin on this).
-        const int n = imaginary_number_district::evdev_read(buf, static_cast<int>(len));
-        return n > 0 ? static_cast<int64_t>(n) : static_cast<int64_t>(-11); // -EAGAIN
-    }
-    if (kind == FdKind::console || kind == FdKind::devtty || fd == 0) {
-        // Sets frame[0] itself (or parks; either way the syscall dispatcher
-        // must not touch frame[0] -- that's the contract of kFdParked).
-        console_read_signalled(me, idx, buf, len, frame);
-        return kFdParked;
-    }
-    return 0; // EOF for unbacked fds (1/2 etc.)
 }
 
 // Linux struct iovec { void *iov_base; size_t iov_len; } -- 16 bytes each.
-struct IoVec {
-    uint64_t base;
-    uint64_t len;
-};
+// PTY and timerfd readv and eventfd readv/writev may park mid-vector.
+// The entry points have already bounded the count by UIO_MAXIOV.
+// SkillOut owns the final release if this task is killed while parked.
+static int snapshot_io_vector(Esper *me, const uint64_t *frame) {
+    if (!frame[2] || me->io_iov) return 0;
+    const uint64_t size = frame[2] * sizeof(IoVec);
+    me->io_iov = dark_matter_alloc(size);
+    if (!me->io_iov) return -12;
+    return pr2_copy_from_user(me, frame[1], me->io_iov, size) ? 0 : -14;
+}
 
-// EL0t, IRQ enabled, F/A/D masked -- the PSTATE a signal handler starts with
-// (matches how the loader starts EL0 code).
-constexpr uint64_t kSpsrEl0Handler = 0x340;
+// The writer checks under the scheduler lock. POLLOUT promises room
+// for one, but the transaction needs the entire increment.
+static bool eventfd_writer_ready(int slot) {
+    Esper *me = cur_esper();
+    return !me || eventfd_has_room(slot, me->io_wait.event_increment);
+}
 
-// Signal numbers that cannot be blocked, ignored, or caught (POSIX).
-constexpr uint64_t kSigKillBit = 1ULL << (9 - 1);
-constexpr uint64_t kSigStopBit = 1ULL << (19 - 1);
-constexpr uint64_t kNonmaskable = kSigKillBit | kSigStopBit;
-
-// Does a signal's DEFAULT action (SIG_DFL, no handler) terminate the process?
-// True for most signals (SIGHUP/INT/QUIT/TERM/ABRT/ALRM/USR1/USR2/PIPE/...).
-// False for the default-IGNORE set (SIGCHLD/SIGCONT/SIGURG/SIGWINCH) and the
-// default-STOP set (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU -- Index has no job-control
-// stop, so those are dropped rather than killing). Used to decide whether a
-// pending SIG_DFL signal, once unblocked/drained, kills the process. (Non-static:
-// linux_nanosleep_park in usermode.cpp uses it to deliver signals during sleep.)
-bool sig_default_is_terminate(int sig) {
-    switch (sig) {
-    case 17: /*SIGCHLD*/ case 18: /*SIGCONT*/ case 23: /*SIGURG*/ case 28: /*SIGWINCH*/
-        return false; // default: ignore
-    case 19: /*SIGSTOP*/ case 20: /*SIGTSTP*/ case 21: /*SIGTTIN*/ case 22: /*SIGTTOU*/
-        return false; // default: stop (not implemented -> don't kill)
-    default:
-        return true;  // default: terminate
+static int64_t eventfd_write_record(Esper *me, int idx, const Genten &f, uint64_t *frame, uint64_t base, uint64_t len, uint64_t done) {
+    if (len != sizeof(uint64_t)) return -22;
+    auto &w = me->io_wait;
+    uint64_t v = w.event_increment;
+    if (w.identity && w.identity != f.identity) return -9;
+    // Once copied, an increment belongs to this request even if another
+    // thread changes the source or replaces the descriptor during a wait.
+    if (!v && !pr2_copy_from_user(me, base, &v, sizeof v)) return -14;
+    for (;;) {
+        const int r = eventfd_try_add(f.sock_idx, v);
+        if (r == 8) {
+            w.event_increment = 0; // the next record supplies a new value
+            (void)item_ring(Thing::eventfd, f.sock_idx, kHearIn);
+            return r;
+        }
+        if (r != -11 || f.nonblock()) return r;
+        if (!w.identity) linux_begin_io_wait(me, f);
+        w.event_increment = v;
+        linux_xfer_note(me, done);
+        if (ipc_park_unless_ready(idx, rest_for(Thing::eventfd, f.sock_idx, kHearOut), frame, eventfd_writer_ready))
+            return kFdParked;
     }
 }
 
-// Internal helper: assumes caller holds g_esper_lock. Used by both the
-// public linux_deliver_signal wrapper below and by fortis931_kill, which
-// needs to hold the lock across the abi/state check + the signal delivery
-// + the teardown writes as one atomic block.
-bool linux_deliver_signal_locked(Esper *e, int sig, uint64_t *frame) {
-    if (e == nullptr || e->abi != Abi::Linux || sig <= 0 || sig >= 64) {
-        return false;
+// Only complete records before the one that parked are skipped. Invalid sizes end the request.
+static int64_t eventfd_write_vector(Esper *me, int idx, const Genten &f, uint64_t *frame) {
+    auto &w = me->io_wait;
+    if (!w.identity) linux_begin_io_wait(me, f);
+    if (w.identity != f.identity) return -9;
+    const int error = snapshot_io_vector(me, frame);
+    if (error) return error;
+    const auto *iov = static_cast<const IoVec *>(me->io_iov);
+    uint64_t done = linux_xfer_resume(me);
+    uint64_t skip = done;
+    for (uint64_t i = 0; i < frame[2]; ++i) {
+        const IoVec &v = iov[i];
+        if (!v.len) continue;
+        // Linux calls the scalar writer on the first segment if there
+        // is any data. Only advancing past a record skips empty segments.
+        if (!iov[0].len) return -22;
+        if (skip >= v.len) { skip -= v.len; continue; }
+        const int64_t r = eventfd_write_record(me, idx, f, frame, v.base, v.len, done);
+        if (r == kFdParked) return r;
+        if (r < 0) return done ? static_cast<int64_t>(done) : r;
+        done += static_cast<uint64_t>(r);
     }
-    const uint64_t bit = 1ULL << (sig - 1);
+    return static_cast<int64_t>(done);
+}
 
-    // ptrace "Mental Out" intercept: a traced tracee turns most signals into a
-    // pending ptrace signal-stop (the syscall-return drain parks it + reports to
-    // the tracer's wait4) instead of delivering them. SIGKILL is never trapped.
-    // A signal injected by the tracer (CONT/SYSCALL data arg) passes through once
-    // via ptrace_inject_sig so the tracer can actually deliver a signal. Setting
-    // the sig_pending bit makes an interruptible blocking syscall (ppoll/read)
-    // wake so the tracee reaches the drain and stops.
-    if (e->ptrace_tracer >= 0 && sig != 9 /*SIGKILL*/) {
-        if (e->ptrace_inject_sig == sig) {
-            e->ptrace_inject_sig = 0; // one-shot pass-through -> deliver normally
+// [Telepath] What a socket carries: a stream of bytes, or whole messages.
+enum class Wire : uint8_t { None, UnixStream, UnixPacket, UnixDgram, Tcp, Dgram /* UDP, ping, raw */, Netlink };
+static Wire wire_of(const Genten &f) {
+    switch (f.kind) {
+    case FdKind::unix_sock: return inc_type(f.sock_idx) == 1 ? Wire::UnixStream : inc_type(f.sock_idx) == 5 ? Wire::UnixPacket : Wire::UnixDgram;
+    case FdKind::socket:    return antenna_kind(f.sock_idx) == AntennaKind::tcp ? Wire::Tcp : Wire::Dgram;
+    case FdKind::netlink:   return Wire::Netlink;
+    default:                return Wire::None;
+    }
+}
+static bool is_stream(Wire w) { return w == Wire::UnixStream || w == Wire::Tcp; }
+static bool is_unix(Wire w) { return w == Wire::UnixStream || w == Wire::UnixPacket || w == Wire::UnixDgram; }
+// Is read() of it recvmsg() without the rest, and write() sendmsg()? That is so of all sockets.
+static bool is_message_fd(const Genten &f) { return wire_of(f) != Wire::None; }
+// read / write / readv / writev on such a socket, and
+// sendto / recvfrom / sendmsg / recvmsg on any socket. The result, or
+// kFdParked. (Defined with the rest of [Telepath], before the dispatcher.)
+static int64_t linux_message_call(Esper *me, uint64_t *frame);
+
+// [SisterRelay] (Defined with the rest of it.) Has everybody been sent away from this
+// terminal since it was opened? Then it leads nowhere.
+static bool terminal_gone(const Genten &f);
+// May `me` read this terminal, or change it? If it sits there, only from the foreground group.
+// 0: yes. An errno. kRestart: its group has been sent `sig`; it asks again once that has been seen to.
+static int64_t terminal_turn(Esper *me, int tty, int sig);
+
+// A syscall stays on its CPU between PR2 copy and the relay operation.
+// Nothing in this scratch area lives across a park.
+static uint8_t g_tty_input[kMaxCpus][kRelayRingBytes];
+
+// The most that one try moves on this descriptor: nothing in there holds more.
+static uint64_t most_at_once(const Genten &f) {
+    switch (f.kind) {
+    case FdKind::pipe_read: case FdKind::pipe_write: {
+        const uint32_t room = aiwass_room(f.pipe_idx);
+        return room != 0 ? room : kPipeRoom; // (0: it is being closed, and the call itself will see that)
+    }
+    case FdKind::pty_master: case FdKind::pty_slave: return kRelayRingBytes;
+    case FdKind::eventfd: case FdKind::timerfd: return 8; // the count
+    default: return UINT64_MAX;
+    }
+}
+// How much of its destination a read can reach: only that is looked at, and only there pages are made, as on Linux.
+// (Whoever reads no more than this from a file that is growing has read it a moment ago.)
+static uint64_t within_reach(const Genten &f, uint64_t len, uint64_t at) {
+    uint64_t most = most_at_once(f), size;
+    if (f.kind == FdKind::file && f.file.fs != 0 && lateran_handle_size(f.file, &size))
+        most = size > at ? size - at : 0;
+    return len < most ? len : most;
+}
+
+// A file on the disk or in a tmpfs: it is the thing itself that is open, not a name (/proc, /host, a directory).
+static bool is_kept_file(const Genten &f) { return f.kind == FdKind::file && f.file.fs != 0; }
+
+// Is it open for this at all? That is asked before anybody looks at the buffer.
+static bool open_for(const Genten &f, bool write) {
+    switch (f.kind) {
+    case FdKind::pipe_read:  return !write || f.pipe_both; // (a FIFO opened for both)
+    case FdKind::pipe_write: return write;
+    case FdKind::file:       return write ? f.writable : f.is_dir || !f.unreadable;
+    default:                 return write ? !f.unwritable : !f.unreadable;
+    }
+}
+
+// [JohannsPen] Something has been written to `f`. With O_DSYNC (O_SYNC has that in it) the call comes back only when the
+// disk has it.
+static void keep_written(Esper *me, const Genten &f, bool this_one = false) {
+    constexpr uint32_t kDsync = 0x1000;
+    this_one |= (__atomic_load_n(&f.flags, __ATOMIC_RELAXED) & kDsync) != 0;
+    if (PenTicket in; this_one && lateran_changed(f.file, &in)) me->keeps.until(in);
+}
+
+// (`staged`: `buf` is this CPU's g_message_stage, and what is in there is all right. `first`: nothing
+// has been written by this call before.)
+int64_t fd_write_dispatch(Esper *me, int idx, Genten &f, const char *buf, uint64_t len, uint64_t *frame,
+                          bool *hit_limit = nullptr, bool staged = false, bool first = true) {
+    if (!open_for(f, true)) return -9;
+    if (!staged && out_of_bounds(reinterpret_cast<uint64_t>(buf), len)) return -14;
+    if (len > kMostPerCall) len = kMostPerCall;
+    if (is_message_fd(f)) return linux_message_call(me, frame); // [Telepath]
+    // What this try can take has to be there, and nothing else: a pipe takes a large buffer in pieces.
+    // Of a source that ends too early a file takes what there is, a pipe whole pages, all others nothing.
+    if (f.kind == FdKind::eventfd && len != 8) return -22; // -EINVAL: one count, neither more nor less
+    if (const uint64_t most = most_at_once(f); len > most) len = most;
+    if (!staged) {
+        const uint64_t good = usable(me, reinterpret_cast<uint64_t>(buf), len, false);
+        if (good < len) {
+            const bool pipe = f.kind == FdKind::pipe_write || f.kind == FdKind::pipe_read;
+            len = f.kind == FdKind::file ? good : pipe ? good & ~uint64_t(4095) : 0;
+            if (len == 0) return -14;
+        }
+    }
+    const int s = f.sock_idx;
+    switch (f.kind) {
+    case FdKind::pipe_write:
+    case FdKind::pipe_read: { // [Windowless] (a FIFO opened O_RDWR)
+        const int64_t w = linux_pipe_write(idx, f, buf, len, frame);
+        if (w > 0 && first) kazakiri_through(f, IN_MODIFY); // (what has no name has no place, either)
+        return w;
+    }
+    case FdKind::file: {
+        // [Genten] The position is read, the bytes are written there and it is moved on as one
+        // step: the other names of this open file (a dup, a forked child) wait.
+        if (const int64_t no = first ? disk_has_room(f.file) : 0; no != 0) return no;
+        FilePosGuard position(f);
+        const int64_t w = linux_file_write(me, f, buf, len, hit_limit);
+        position.release();
+        if (w > 0) {
+            keep_written(me, f);
+            if (first) kazakiri_through(f, IN_MODIFY);
+            cgroup_intercept_write(f, buf, len); // cgroup v2 control files
+        }
+        return w;
+    }
+    case FdKind::eventfd:
+        return eventfd_write_record(me, idx, f, frame, reinterpret_cast<uint64_t>(buf), len, 0);
+    case FdKind::pty_master:
+    case FdKind::pty_slave: {
+        // A pty takes what fits; when nothing fits a blocking write waits for
+        // the other side to read (it used to return 0 -- "wrote nothing" --
+        // and the writer came straight back: every program printing faster
+        // than its terminal was read spun on write()), a non-blocking one is
+        // told EAGAIN. The second look before sleeping asks what the write
+        // asks (sr_*_write_ready); the reader tells this side when it makes
+        // room in a full ring, and so does the other side closing.
+        const bool master = f.kind == FdKind::pty_master;
+        // `stty tostop`: a job in the background does not print, either.
+        if (!master && (sr_modes(s) & kTOSTOP) != 0 && !terminal_gone(f)) {
+            if (const int64_t turn = terminal_turn(me, s, 22 /*SIGTTOU*/); turn != 0) return turn;
+        }
+        for (;;) {
+            if (!master && terminal_gone(f)) return -5; // -EIO
+            uint8_t *own = g_tty_input[arch::this_cpu_id()];
+            const uint8_t *bytes = staged ? reinterpret_cast<const uint8_t *>(buf) : own;
+            const uint32_t size = len < kRelayRingBytes ? static_cast<uint32_t>(len) : kRelayRingBytes;
+            if (!staged && size && !pr2_copy_from_user(me, reinterpret_cast<uint64_t>(buf), own, size))
+                return -14;
+            const int64_t sent = master ? sr_master_write(s, bytes, size) : sr_slave_write(s, bytes, size);
+            if (sent != -11 || f.nonblock()) return sent;
+            if (ipc_park_unless_ready(idx, rest_for(master ? Thing::master : Thing::slave, s, kHearOut | kHearEnd), frame,
+                                      master ? sr_master_write_ready : sr_slave_write_ready))
+                return kFdParked;
+        }
+    }
+    default:                return -22;                       // -EINVAL: nothing can be written to one of these
+    }
+}
+
+// ---- [Windowless] open() of a FIFO (Linux fifo_open) ------------------------
+// A FIFO is opened by taking an end of its pipe (windowless_open) and then,
+// unless O_NONBLOCK says otherwise, waiting for the other side:
+//   O_RDONLY            waits until a writer has it open -- or has had it open
+//                       since the wait began (it may have written and left);
+//   O_WRONLY            waits for a reader the same way;
+//   O_RDONLY|O_NONBLOCK opens at once; poll() then reports no hang-up until a
+//                       writer has come and gone (Genten::pipe_seen);
+//   O_WRONLY|O_NONBLOCK without a reader is ENXIO;
+//   O_RDWR              opens at once: the descriptor is its own partner.
+// The opener waits WITH its end in hand: the other side's open() sees a
+// partner and goes through, which is what lets the two meet. The end is an open
+// file without a number that the call keeps while it sleeps (linux_file_keep()),
+// so a signal that ends the open(), or the task dying, gives it back, and the
+// replayed svc picks it up again (linux_file_kept(), at the top of openat)
+// instead of opening the FIFO a second time.
+struct FifoWait {
+    bool reader = false;
+    uint32_t seen = 0;
+};
+// What the sleeper on this CPU waits for; set just before the probe runs
+// (system calls do not migrate, and the probe runs inside the same call).
+static FifoWait g_fifo_wait[kMaxCpus];
+
+static bool fifo_partner_came(int pipe, bool reader, uint32_t seen) {
+    return aiwass_refs(pipe, /*write_end=*/reader) != 0 ||
+           aiwass_opens(pipe, /*write_end=*/reader) != seen;
+}
+// The second look of an open() about to sleep (under g_esper_lock).
+static bool fifo_wait_over(int pipe) {
+    const FifoWait &w = g_fifo_wait[arch::this_cpu_id() % kMaxCpus];
+    return fifo_partner_came(pipe, w.reader, w.seen);
+}
+
+// The call keeps `f`, an end already taken (f.pipe_seen: the partner's open count when it
+// was). Waits for the partner as the flags say, then gives it the number that has been set
+// aside for it. Returns that, -errno, or kFdParked.
+static int64_t linux_fifo_wait(Esper *me, uint64_t *frame, Genten &f, uint32_t flags) {
+    const int idx = esper_running_index();
+    const int pipe = f.pipe_idx;
+    const bool reader = f.kind == FdKind::pipe_read;
+    bool before_any_writer = false;
+    while (!f.pipe_both && !fifo_partner_came(pipe, reader, f.pipe_seen)) {
+        if (f.nonblock()) {
+            if (!reader) return -6; // -ENXIO: nobody is reading
+            before_any_writer = true;
+            break;
+        }
+        FifoWait &w = g_fifo_wait[arch::this_cpu_id() % kMaxCpus];
+        w.reader = reader;
+        w.seen = f.pipe_seen;
+        if (ipc_park_unless_ready(idx, rest_for(Thing::pipe, pipe, kHearOpen), frame, fifo_wait_over))
+            return kFdParked;
+    }
+    f.pipe_seen = before_any_writer ? aiwass_opens(pipe, /*write_end=*/true) : 0;
+    const int fd = linux_lead(me, genten_hold(&f), (flags & kOpenCloexec) != 0); // (its number has been set aside since the call began)
+    kazakiri_through(f, IN_OPEN);
+    return fd;
+}
+
+// (`file`: the FIFO's, with a pin that this takes over.)
+static int64_t linux_fifo_begin(Esper *me, uint64_t *frame, const LateranHandle &file, const Place &at, uint32_t flags) {
+    const uint32_t acc = flags & 0x3u;
+    const bool rd = acc != 1, wr = acc != 0;
+    const int pipe = windowless_open(file, rd, wr, linux_pipe_maker(me)); // (it owns the pin now)
+    if (pipe < 0) return pipe;
+    Genten end;
+    end.kind = rd ? FdKind::pipe_read : FdKind::pipe_write;
+    end.pipe_both = rd && wr;
+    end.pipe_idx = pipe;
+    end.writable = wr;
+    end.place = at;
+    genten_opened(end, flags);
+    {
+        LateranSection section;
+        mount_use(at.mount, end.counts(), true);
+    }
+    end.pipe_seen = aiwass_opens(pipe, /*write_end=*/rd); // what this open() waits to see move
+    int64_t no = 0;
+    Genten *const f = linux_opened(me, end, &no);
+    if (f == nullptr) return no;
+    linux_file_keep(me, f);
+    // Whoever waits for this end -- an open() on the other side, a poll() --
+    // looks again.
+    (void)item_ring(Thing::pipe, pipe, kHearOpen | kHearIn | kHearOut);
+    return linux_fifo_wait(me, frame, *f, flags);
+}
+static int64_t linux_fifo_open(Esper *me, uint64_t *frame, Route &way, const Found &found, uint32_t flags, LateranSection &section) {
+    if ((flags & 0x3u) == 3) return -22; // -EINVAL
+    if (!lateran_handle_dup(found.st.handle)) return -12;
+    section.leave();
+    way.drop();
+    return linux_fifo_begin(me, frame, found.st.handle, found.place, flags);
+}
+
+// [Accelerator] Does a write on this descriptor go on until everything is
+// written? A blocking pipe, and a blocking pty (and a blocking stream socket: linux_send_message()).
+// Everything else takes what it takes: a regular
+// file's short write means the disk is full, a datagram is one message.
+static bool linux_fd_writes_all(const Genten &f) {
+    if (f.nonblock()) return false;
+    switch (f.kind) {
+    case FdKind::pipe_write: return true;
+    case FdKind::pipe_read:  return f.pipe_both; // [Windowless] a FIFO opened O_RDWR
+    case FdKind::pty_master:
+    case FdKind::pty_slave:  return true; // Linux n_tty_write
+    default:                 return false;
+    }
+}
+
+// [Accelerator] write() of one buffer: fd_write_dispatch -- one
+// attempt, which sleeps only when nothing at all fits -- repeated until the
+// whole buffer is written, for the descriptors where a blocking write means
+// that (linux_fd_writes_all). The count so far is noted before every attempt:
+// when the attempt sleeps the svc is replayed, and the replay starts here
+// again with that count (linux_xfer_resume).
+// Once part is written an error ends the call with the count (the error is
+// the next call's); a PIPE that lost its reader raises SIGPIPE all the same
+// (Linux pipe_write), a socket does not (unix_stream_sendmsg, tcp_sendmsg).
+// Returns the call's result, or kFdParked.
+static int64_t linux_write_buffer(Esper *me, int idx, Genten &f, const char *buf, uint64_t len, uint64_t *frame, bool *hit_limit) {
+    if (is_message_fd(f)) return linux_message_call(me, frame); // [Telepath] (it counts by itself)
+    const bool all = linux_fd_writes_all(f);
+    uint64_t done = linux_xfer_resume(me);
+    if (done > len) done = len;
+    int64_t result;
+    for (;;) {
+        linux_xfer_note(me, done); // a sleep in there replays the call from this count
+        const int64_t r = fd_write_dispatch(me, idx, f, buf + done, len - done, frame, hit_limit, /*staged=*/false, /*first=*/done == 0);
+        if (r == kFdParked) return kFdParked;
+        if (r < 0) {
+            if (done == 0) {
+                result = r;
+            } else {
+                if (r == -32 && f.kind == FdKind::pipe_write) me->xfer_sigpipe = true;
+                result = static_cast<int64_t>(done);
+            }
+            break;
+        }
+        done += static_cast<uint64_t>(r);
+        if (!all || r == 0 || done >= len) {
+            result = static_cast<int64_t>(done);
+            break;
+        }
+    }
+    linux_xfer_end(me);
+    return result;
+}
+
+// ---- [MovePoint] 座標移動: the memory calls ------------------------------------
+// What the caller may ask for is judged here, in the order Linux judges it: a
+// program that probes (musl for the size of its main stack, BoringSSL for
+// MADV_WIPEONFORK, the JVM for a good place for its heap) draws its conclusions
+// from WHICH error comes back. What becomes of the address space is decided in
+// personal_reality_v2.cpp, under one hold of the VM lock per operation.
+
+constexpr uint64_t kUserEnd = 0x8000000000ULL; // 1 << 39, the end of a user's addresses
+
+// `len` in whole pages, in bytes. 0 for a length so large that rounding it wraps.
+constexpr uint64_t whole_pages(uint64_t len) { return (len + 0xFFF) & ~uint64_t(0xFFF); }
+
+// PROT_* as a mapping keeps it. 0 = nobody may touch it. What can be written or
+// executed can be read as well: the CPU has no other kind of page.
+static uint8_t vm_prot(uint64_t prot) {
+    uint8_t p = (prot & 7) != 0 ? kVmaProtR : 0;
+    if ((prot & 2) != 0) p |= kVmaProtW;
+    if ((prot & 4) != 0) p |= kVmaProtX;
+    return p;
+}
+
+static bool may_lock_at_all(const Esper *me) {
+    return me->group->rlimits[8 /*RLIMIT_MEMLOCK*/].cur != 0 || (me->cap_eff & (1ULL << 14 /*CAP_IPC_LOCK*/)) != 0;
+}
+
+// mmap(addr, len, prot, flags, fd, offset)
+static int64_t linux_mmap(Esper *me, const uint64_t *frame) {
+    constexpr uint64_t kFixed = 0x10, kAnonymous = 0x20, kGrowsDown = 0x100, kLocked = 0x2000, kNoReserve = 0x4000,
+                       kPopulate = 0x8000, kNonBlock = 0x10000, kHugePages = 0x40000, kKeep = 0x100000; // MAP_FIXED_NOREPLACE
+    constexpr uint64_t kOldFlags = 0x7F933; // what MAP_SHARED_VALIDATE lets pass
+    const uint64_t addr = frame[0], len = frame[1], prot = frame[2], flags = frame[3], offset = frame[5];
+    const uint32_t fd = static_cast<uint32_t>(frame[4]);
+    const bool anonymous = (flags & kAnonymous) != 0;
+    if ((offset & 0xFFF) != 0) return -22;
+    ScopedFdLease lease;
+    if (!anonymous && !lease.acquire(me, fd)) return -9; // -EBADF
+    if ((flags & kHugePages) != 0) return anonymous ? -12 : -22; // there are none; everybody has a second plan
+    if (len == 0) return -22;
+    const uint64_t size = whole_pages(len);
+    if (size == 0) return -12;
+    if (offset + size < offset) return -75; // -EOVERFLOW
+    const uint64_t type = flags & 0xF; // MAP_SHARED, MAP_PRIVATE, MAP_SHARED_VALIDATE
+    const bool shared = type == 1 || type == 3;
+    if ((!shared && type != 2) || (anonymous && type == 3)) return -22;
+    if ((flags & kLocked) != 0 && !may_lock_at_all(me)) return -1;
+
+    // Private memory that grows downwards is a stack. (No other can: -EINVAL.)
+    const bool grows = (flags & kGrowsDown) != 0;
+    if (grows && anonymous && shared) return -22;
+    Vma what;
+    what.kind = grows ? VmaKind::Stack : VmaKind::Anon;
+    what.prot = vm_prot(prot);
+    if ((flags & kLocked) != 0) what.flags |= kVmaLocked;
+    if ((flags & kNoReserve) != 0) what.flags |= kVmaNoReserve;
+    if (!anonymous) {
+        const Genten &f = *lease.file;
+        // How it was opened: asked of the file that is held, not of the number, which
+        // another thread may have given to another file by now.
+        const uint32_t mode = f.flags & 3; // 0 = read, 1 = write, 2 = both, 3 = neither
+        const bool writes = shared && (prot & 2) != 0;
+        if (f.name_only()) return -9;                           // O_PATH: a name, no file
+        if (type == 3 && (flags & ~kOldFlags) != 0) return -95; // -EOPNOTSUPP
+        // A shared mapping writes the FILE, so the descriptor has to be open for it;
+        // and there is no mapping that is not read.
+        if ((writes && mode != 2) || mode == 1 || mode == 3) return -13; // -EACCES
+        if (shared && mode == 0) what.flags |= kVmaNoWrite; // nor will mprotect() make it so
+        what.file = lease.file; // the mapping holds on to it: the descriptor may be closed
+        if (f.kind == FdKind::devzero) {
+            // Memory full of zeros, by its old name. (Shared, it is what MAP_ANONYMOUS gives: no file at all.)
+            what.file_off = offset;
+            if (shared) what.file = nullptr;
+        } else if (f.kind == FdKind::devfb) {
+            uint64_t pa = 0;
+            uint32_t height = 0, stride = 0;
+            if (!drivers::ramfb_info(&pa, nullptr, &height, &stride)) return -19;
+            const uint64_t bytes = whole_pages(static_cast<uint64_t>(height) * stride);
+            if (offset > bytes || size > bytes - offset) return -22;
+            what.kind = VmaKind::Device;
+            what.file_off = pa + offset;
+            // There is no private copy of the screen here: a store would show on it.
+            if (!shared && (prot & 2) != 0) return -22;
+            if (!shared) what.flags |= kVmaNoWrite;
+        } else if (f.kind == FdKind::file && !f.is_dir && !linux_file_in_proc(f)) {
+            if (offset + size > static_cast<uint64_t>(INT64_MAX)) return -75;
+            // Of the file there is one copy in memory, which all who map it have in
+            // common (shahon.hpp). It is the file the DESCRIPTOR has open, which may
+            // have been renamed or have no name left.
+            what.kind = shared ? VmaKind::FileShared : VmaKind::File;
+            what.file_off = offset;
+            if ((mount_of(f.place.mount).flags & kMountNoExec) != 0) {
+                if ((prot & 4) != 0) return -1; // -EPERM
+                what.flags |= kVmaNoExec;
+            }
+            if (f.file.fs != 0) {
+                what.object = shahon_of(f.file);
+                if (what.object == nullptr) return -12;
+            } else {
+                if (shared && mode != 0) return -22; // no way back into the file (what Linux says of 9p)
+                int64_t error = -12;
+                char room[kLateranPath];
+                {
+                    LateranSection section;
+                    if (!linux_file_place(f, room)) return -2;
+                }
+                what.object = file_snapshot(me, room, &error);
+                if (what.object == nullptr) return error;
+            }
         } else {
-            if (e->ptrace_pending_stop == 0) e->ptrace_pending_stop = sig;
-            e->sig_pending |= bit;
-            return true; // consumed: turned into a pending ptrace-stop
+            return -19; // -ENODEV: a directory, a pipe, a socket, a terminal...
+        }
+        if (grows) {
+            shahon_drop(what.object);
+            pr2_settle();
+            return -22;
         }
     }
+    if ((prot & 1) != 0 && (me->persona & kReadImpliesExec) != 0 && (what.flags & kVmaNoExec) == 0) what.prot |= kVmaProtX;
+    const MapHow how = (flags & kKeep) != 0    ? MapHow::keep
+                       : (flags & kFixed) != 0 ? MapHow::fixed
+                       : addr != 0             ? MapHow::hint
+                                               : MapHow::anywhere;
+    if (shared && what.kind == VmaKind::Anon) { // memory that stays shared across fork()
+        what.kind = VmaKind::Shared;
+        what.object = shahon_memory(size >> 12);
+        if (what.object == nullptr) return -12;
+    }
+    const int64_t at = pr2_map(me, addr, size, how, what);
+    shahon_drop(what.object); // the mapping has a reference of its own
+    pr2_settle();
+    // MAP_POPULATE and locked memory: the first pages are there at once, without a
+    // fault for each. The rest comes like any other.
+    if (at >= 0 && ((flags & (kPopulate | kNonBlock)) == kPopulate || (flags & kLocked) != 0 || me->mm->lock_future == 1))
+        pr2_populate(me, static_cast<uint64_t>(at), static_cast<uint64_t>(at) + size, 512);
+    return at;
+}
 
-    // rt_sigsuspend wake: a signal arriving at a sigsuspend-parked Esper
-    // restores its pre-sigsuspend mask and flips it back to ready. The
-    // signal is then delivered to the handler unconditionally (the kernel
-    // unblocked it for sigsuspend's duration by definition). Mirrors Linux:
-    // restore task->blocked = saved_sigmask BEFORE the handler is set up,
-    // so the sigframe gets the original mask and rt_sigreturn restores it
-    // after the handler returns.
-    const bool waking_sigsuspend = e->wait_sigsuspend;
-    if (waking_sigsuspend) {
-        e->sig_mask = e->sigsuspend_saved_mask;
-        e->wait_sigsuspend = false;
-        if (e->state == EsperState::waiting) {
-            const uint32_t cpu = arch::this_cpu_id();
-            (void)cpu;
-            e->state = EsperState::ready;
+// munmap(addr, len): holes are fine, and what is mapped partly goes partly.
+static int64_t linux_munmap(Esper *me, uint64_t at, uint64_t len) {
+    if ((at & 0xFFF) != 0 || len == 0 || at > kUserEnd || len > kUserEnd - at) return -22;
+    return pr2_unmap(me, at, whole_pages(len));
+}
+
+// mremap(addr, old_len, new_len, flags, new_addr)
+static int64_t linux_mremap(Esper *me, const uint64_t *frame) {
+    constexpr uint64_t kMayMove = 1, kFixed = 2, kDontUnmap = 4;
+    const uint64_t flags = frame[3], new_len = whole_pages(frame[2]);
+    if ((flags & ~(kMayMove | kFixed | kDontUnmap)) != 0) return -22;
+    if ((flags & (kFixed | kDontUnmap)) != 0 && (flags & kMayMove) == 0) return -22;
+    if ((flags & kDontUnmap) != 0 && frame[1] != frame[2]) return -22;
+    if ((frame[0] & 0xFFF) != 0 || new_len == 0) return -22;
+    return pr2_remap(me, frame[0], whole_pages(frame[1]), new_len, static_cast<uint32_t>(flags), frame[4]);
+}
+
+static int64_t linux_mprotect(Esper *me, uint64_t at, uint64_t len, uint64_t prot) {
+    constexpr uint64_t kGrowsDown = 0x01000000, kGrowsUp = 0x02000000, kKnown = 0xF; // read, write, execute, PROT_SEM
+    const bool down = (prot & kGrowsDown) != 0, up = (prot & kGrowsUp) != 0;
+    if ((down && up) || (at & 0xFFF) != 0) return -22;
+    if (len == 0) return 0;
+    const uint64_t end = at + whole_pages(len);
+    if (end <= at) return -12;
+    if ((prot & ~(kGrowsDown | kGrowsUp | kKnown)) != 0) return -22;
+    if (up) { // no mapping here grows upwards
+        Vma there;
+        return pr2_mapping_at(me, at, &there) ? -22 : -12;
+    }
+    const bool also = (prot & 1) != 0 && (me->persona & kReadImpliesExec) != 0;
+    return pr2_protect(me, at, end, also ? vm_prot(prot) | kVmaProtMayX : vm_prot(prot), down);
+}
+
+// Which advice there is depends on how a kernel was built; this one has neither
+// huge pages nor page merging. An unknown one must not be answered with "done":
+// BoringSSL asks for -1 to find out whether the answers mean anything, and then
+// relies on MADV_WIPEONFORK.
+static int64_t linux_madvise(Esper *me, uint64_t at, uint64_t len, uint32_t advice) {
+    constexpr uint32_t kKnown = 0x1Fu | 0xF00u | 0x3F0000u | 1u << 24; // 0-4, 8-11, 16-21, 24
+    if (advice > 31 || (kKnown >> advice & 1u) == 0 || (at & 0xFFF) != 0) return -22;
+    const uint64_t end = at + whole_pages(len);
+    if ((len != 0 && whole_pages(len) == 0) || end < at) return -22;
+    return end == at ? 0 : pr2_advise(me, at, end, static_cast<int>(advice));
+}
+
+// Two calls may have to look at, or bring in, more than can be done while
+// interrupts and the other CPUs wait. They do a part of it, note how far they came
+// ([Accelerator], usermode.cpp) and are made again from their svc.
+
+// mincore(addr, len, vec)
+static void linux_mincore(Esper *me, uint64_t *frame) {
+    const uint64_t at = frame[0], len = frame[1], vec = frame[2];
+    const uint64_t pages = (len >> 12) + ((len & 0xFFF) != 0 ? 1 : 0);
+    int64_t r = 0;
+    if ((at & 0xFFF) != 0) r = -22;
+    else if (at > kUserEnd || len > kUserEnd - at) r = -12;
+    else if (vec > kUserEnd || pages > kUserEnd - vec) r = -14;
+    uint64_t done = linux_xfer_resume(me);
+    for (uint32_t round = 0; r == 0 && done < pages; ++round) {
+        if (round == 32) {
+            linux_xfer_note(me, done);
+            call_goes_on(*me);
+            return;
+        }
+        uint8_t there[512];
+        const uint64_t n = pages - done < sizeof(there) ? pages - done : sizeof(there);
+        const uint64_t from = at + (done << 12);
+        r = pr2_resident(me, from, from + (n << 12), there);
+        if (!pr2_copy_to_user(me, vec + done, there, n)) r = -14;
+        done += n;
+    }
+    linux_xfer_end(me);
+    frame[0] = static_cast<uint64_t>(r);
+}
+
+// mlock(addr, len), mlock2(addr, len, flags), mlockall(flags)
+static void linux_mlock(Esper *me, uint64_t *frame) {
+    const bool all = frame[8] == 230;
+    const uint32_t flags = static_cast<uint32_t>(all ? frame[0] : frame[8] == 284 ? frame[2] : 0);
+    constexpr uint32_t kCurrent = 1, kFuture = 2, kOnTouch = 4; // mlockall's; mlock2 has MLOCK_ONFAULT = 1
+    const bool on_touch = (flags & (all ? kOnTouch : 1u)) != 0; // locked, but not brought in
+    const uint64_t lo = all ? 0 : frame[0] & ~uint64_t(0xFFF);
+    const uint64_t hi = all ? kUserEnd : lo + whole_pages(frame[1] + (frame[0] & 0xFFF));
+    uint64_t at = linux_xfer_resume(me);
+    if (at == 0) { // the call itself, not a repetition
+        int64_t r;
+        if (all ? flags == 0 || flags == kOnTouch || flags > (kCurrent | kFuture | kOnTouch) : flags > 1) r = -22;
+        else if (!may_lock_at_all(me)) r = -1;
+        else if (all) r = pr2_lock_all(me, (flags & kCurrent) != 0, (flags & kFuture) == 0 ? 0 : on_touch ? 2 : 1);
+        else r = hi < lo ? -22 : pr2_lock(me, lo, hi, true);
+        if (r != 0 || on_touch || (all && (flags & kCurrent) == 0)) {
+            frame[0] = static_cast<uint64_t>(r);
+            return;
+        }
+        at = lo;
+    }
+    const int64_t reached = pr2_populate(me, at, hi, 512);
+    if (reached >= 0 && static_cast<uint64_t>(reached) < hi) {
+        linux_xfer_note(me, static_cast<uint64_t>(reached));
+        call_goes_on(*me);
+        return;
+    }
+    linux_xfer_end(me);
+    frame[0] = reached < 0 && !all ? static_cast<uint64_t>(-11) : 0; // -EAGAIN: it is locked, but not all there
+}
+
+// ---- [Group] who somebody is, and what belongs to a process ----
+
+// The PROCESS that is its father's, the same in every thread. 0: there is none, or it is not to be seen from there.
+static uint32_t linux_getppid(const Esper *me) {
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const Esper *const father = me->group->father;
+    const uint32_t n = father != nullptr ? number_seen(father->group->number, me) : 0;
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return n;
+}
+// getpgid(), getsid()
+static int64_t linux_group_of(const Esper *me, int32_t pid, bool session) {
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const Esper *const t = pid == 0 ? me : esper_meant_locked(me, pid);
+    const int64_t n = t == nullptr ? -3 : int64_t{number_seen(session ? t->group->session : t->group->pgrp, me)}; // -ESRCH
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return n;
+}
+// The caller, or a child of it that has not started a program yet, moves to the group `pgid` of its
+// session, or becomes the leader of one. (Linux sys_setpgid())
+static int64_t linux_setpgid(Esper *me, int32_t pid, int32_t pgid) {
+    if (pgid < 0) return -22;
+    int64_t r = 0;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    Group &mine = *me->group;
+    Esper *const t = pid == 0 ? mine.leader : esper_meant_locked(me, pid);
+    Group *const g = t != nullptr ? t->group : nullptr;
+    if (g == nullptr) r = -3;                        // -ESRCH
+    else if (!esper_is_group_leader(*t)) r = -22;    // a thread's number
+    else if (g->father != nullptr && g->father->group == &mine) {
+        if (g->session != mine.session) r = -1;      // -EPERM
+        else if (g->has_run) r = -13;                // -EACCES
+    } else if (g != &mine) {
+        r = -3;
+    }
+    if (r == 0 && g->session == g->number) r = -1; // the leader of a session stays where it is
+    if (r == 0) {
+        Number *const to = pgid == 0 ? g->number : number_meant_locked(me, pgid);
+        if (to == nullptr || (to != g->number && (to->group.first == nullptr || to->group.first->session != mine.session))) r = -1;
+        else group_moves_locked(*g, *to, *g->session);
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return r;
+}
+// The caller begins a new session, with a group of its own in it and without a terminal. Not while
+// there is a group with its number (its own, or one it has left): that would be in two sessions
+// then. (Linux ksys_setsid())
+static int64_t linux_setsid(Esper *me) {
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    Group &g = *me->group;
+    const bool taken = g.session == g.number || g.number->group.first != nullptr;
+    if (!taken) {
+        group_moves_locked(g, *g.number, *g.number);
+        g.no_terminal = false;
+    }
+    const int64_t n = taken ? -1 : int64_t{number_seen(g.number, me)}; // -EPERM
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return n;
+}
+
+// setpriority() with a new `nice`, getpriority() without: 0 or 20 - nice, or an errno
+// (Linux set_one_prio()).
+static int64_t linux_priority(Esper *me, uint32_t which, uint32_t who, const int32_t *nice) {
+    if (me == nullptr || which > 2) return -22; // PRIO_PROCESS, PRIO_PGRP, PRIO_USER
+    const bool powerful = ((me->cap_eff >> kCapSysNice) & 1u) != 0;
+    int64_t r = -3; // -ESRCH: nobody is meant
+    const auto one = [&](Esper &e) {
+        if (nice == nullptr) {
+            if (r < 20 - e.turn.nice) r = 20 - e.turn.nice;
+        } else if (!powerful && me->euid != e.uid && me->euid != e.euid) {
+            r = -1; // -EPERM
+        } else if (!powerful && *nice < e.turn.nice && 20 - *nice > static_cast<int64_t>(e.group->rlimits[13 /*RLIMIT_NICE*/].cur)) {
+            r = -13; // -EACCES
+        } else {
+            TurnWish wish(e.turn);
+            wish.nice = static_cast<int8_t>(*nice);
+            esper_wishes_locked(e, wish);
+            if (r == -3) r = 0;
+        }
+    };
+    uint32_t uid = me->uid;
+    if (which == 2 && who != 0 && !linux_id_meant(me, who, false, &uid)) return r;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    if (which == 0) {
+        if (Esper *const e = who == 0 ? me : esper_meant_locked(me, who); e != nullptr) one(*e);
+    } else if (which == 1) {
+        const Number *const n = who == 0 ? me->group->pgrp : number_meant_locked(me, who);
+        for (const Group *g = n != nullptr ? n->group.first : nullptr; g != nullptr; g = g->in_pgrp.after)
+            for (Esper *e = g->tasks.first; e != nullptr; e = e->in_group.after) one(*e);
+    } else {
+        for (Esper *e = esper_next_locked(0); e != nullptr; e = esper_next_locked(e->slot + 1))
+            if (e->state != EsperState::making && e->uid == uid && number_seen(e->number, me) != 0) one(*e);
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return r;
+}
+
+// `pid` 0 is the caller. `set`: `wish` is to be the new one; *had is what it was. (Linux do_prlimit())
+static int64_t linux_rlimit(Esper *me, uint64_t pid, uint64_t resource, bool set, const Rlim &wish, Rlim *had) {
+    const bool powerful = (me->cap_eff & (1ULL << 24 /*CAP_SYS_RESOURCE*/)) != 0;
+    int64_t r = 0;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const Esper *const t = pid == 0 ? me : esper_meant_locked(me, static_cast<int64_t>(pid));
+    if (t == nullptr) {
+        r = -3; // -ESRCH
+    } else if (t != me && !powerful &&
+               !(me->uid == t->uid && me->uid == t->euid && me->uid == t->suid &&
+                 me->gid == t->gid && me->gid == t->egid && me->gid == t->sgid)) {
+        r = -1;
+    } else if (resource >= kRlimits) {
+        r = -22;
+    } else {
+        Rlim &limit = t->group->rlimits[resource];
+        *had = limit;
+        if (set && wish.cur > wish.max) r = -22;
+        else if (set && resource == 7 /*RLIMIT_NOFILE*/ && wish.max > kFilesMost) r = -1; // (more than a table can have)
+        else if (set && wish.max > had->max && !powerful) r = -1; // the upper limit only goes down
+        if (set && r == 0) {
+            limit = wish;
+            if (resource == 0 /*RLIMIT_CPU*/) group_measured_locked(*t->group);
         }
     }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return r;
+}
 
-    // Blocked? Queue as pending unless this is SIGKILL/SIGSTOP which never
-    // get blocked. The pending bit is drained when the mask clears (in
-    // rt_sigprocmask / rt_sigreturn). The sigsuspend-wake path skips this
-    // mask check -- that signal is what we were waiting for, deliver it.
-    if (!waking_sigsuspend && !(bit & kNonmaskable) && (e->sig_mask & bit)) {
-        e->sig_pending |= bit;
-        return true; // "delivered" by being queued
+// What the caller's process has used, its children that it has waited for, or its thread.
+enum class Whose { process, children, thread };
+static Usage linux_usage(const Esper *me, Whose whose) {
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    Usage u = whose == Whose::children ? me->group->waited : scan_process_locked(*me->group);
+    if (whose == Whose::thread) {
+        const uint64_t most = u.max_rss; // (the memory is the process's)
+        u = scan_thread_locked(*me);
+        u.max_rss = most;
     }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return u;
+}
 
-    const uint64_t handler = e->sig_handler[sig];
-    if (handler == 0 /*SIG_DFL*/ || handler == 1 /*SIG_IGN*/) {
-        return false; // caller applies the default action
-    }
-
-    // Any non-current target (frame == nullptr): just mark the signal pending
-    // and let the TARGET build its own signal frame on ITS cpu, at its next
-    // preempt / syscall-return signal drain. Mainstream kernels deliver signals
-    // on the target's return-to-user path -- the sender never writes the
-    // target's user stack or mutates its page tables (CoW) off-core. The old
-    // code did that off-core write for waiting/ready targets; under SMP that
-    // races the target's own faults/execution and intermittently corrupts its
-    // user memory (the cpu-N user-pointer smashes 0x11 / 0x40081318). frame !=
-    // nullptr means the target IS this cpu's running Esper, so building now is
-    // safe and immediate.
-    if (frame == nullptr) {
-        e->sig_pending |= bit;
+// The clocks that show CPU time (Linux kernel/time/posix-cpu-timers.c): 2 and 3 are the
+// caller's process and thread. A negative number names somebody's: ~pid from bit 3 on, bit 2
+// for a thread (of the own process only), and what counts in the lowest two (1: without the
+// kernel's time). `reading`: a thread may find its process under its own number.
+static bool cpu_clock(const Esper *me, int32_t id, bool reading, CpuClock *out) {
+    if (id == 2 || id == 3) {
+        *out = {NumberRef(id == 2 ? me->group->number : me->number), id == 3, false};
         return true;
     }
+    if (id >= 0 || (id & 3) == 3) return false;
+    const bool thread = (id & 4) != 0;
+    const uint32_t pid = static_cast<uint32_t>(~(id >> 3));
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const Esper *t = pid == 0 ? me : esper_meant_locked(me, pid);
+    const bool good = t != nullptr && (thread ? t->group == me->group : pid == 0 || esper_is_group_leader(*t) || (reading && t == me));
+    if (good) *out = {NumberRef(thread ? t->number : t->group->number), thread, (id & 3) == 1};
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return good;
+}
+static bool is_cpu_clock(int32_t id) { return id < 0 || id == 2 || id == 3; }
 
-    // Gather the interrupted EL0 context. For the running Esper (frame != null)
-    // it's the live trap frame + system registers; otherwise it's the saved
-    // context in the Esper struct (stable under g_esper_lock since target
-    // is not running on another CPU -- ruled out above).
-    uint64_t regs[31];
-    uint64_t user_sp, user_pc, user_pstate;
-    if (frame != nullptr) {
-        for (uint32_t i = 0; i < 31; ++i) regs[i] = frame[i];
-        asm volatile("mrs %0, sp_el0" : "=r"(user_sp));
-        asm volatile("mrs %0, elr_el1" : "=r"(user_pc));
-        asm volatile("mrs %0, spsr_el1" : "=r"(user_pstate));
-    } else {
-        if (!e->started) return false;
-        for (uint32_t i = 0; i < 31; ++i) regs[i] = e->regs[i];
-        user_sp = e->sp_el0;
-        user_pc = e->elr;
-        user_pstate = e->spsr;
+// (Goalkeeper asks, without its lock)
+int linux_net_ns_of(bool fd, uint32_t value) {
+    Esper *me = cur_esper();
+    if (me == nullptr) return -3; // -ESRCH
+    if (fd) {
+        ScopedFdLease lease;
+        if (!lease.acquire(me, value)) return -9;
+        return lease.file->kind == FdKind::nsfd && lease.file->pipe_idx == kNsNet ? lease.file->sock_idx : -22;
     }
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const Esper *t = esper_meant_locked(me, value);
+    const int ns = t != nullptr ? t->net_ns : -3;
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return ns;
+}
 
-    // Lay out an rt_sigframe below the current SP: { siginfo info(128);
-    // ucontext uc; } with uc.uc_sigmask at uc+40 (the current process mask
-    // we save here so rt_sigreturn can restore it) and uc.uc_mcontext at
-    // uc+168 holding the saved regs.
-    constexpr uint64_t kFrameSize = 0x600;
-    // SA_ONSTACK (sa_flags bit 0x08000000): if this handler asked for the
-    // alternate signal stack and one is installed (ss_flags != SS_DISABLE) and
-    // we're not already running on it, build the sigframe at the top of the alt
-    // stack instead of below the interrupted SP. This is what lets a SIGSEGV
-    // handler run after the normal stack overflowed.
-    uint64_t frame_sp = user_sp;
-    constexpr uint64_t kSaOnstack = 0x08000000ULL;
-    if ((e->sig_flags[sig] & kSaOnstack) && e->ss_flags == 0 && e->ss_size != 0) {
-        const bool on_alt = (user_sp > e->ss_sp && user_sp <= e->ss_sp + e->ss_size);
-        if (!on_alt) frame_sp = e->ss_sp + e->ss_size; // grows down from the top
-    }
-    const uint64_t base = (frame_sp - kFrameSize) & ~uint64_t(15);
-    const uint64_t uc = base + 128;
-    const uint64_t mc = uc + 168;
-
-    // Zero the fixed region, then fill siginfo.si_signo and the mcontext.
-    // pr2_write_user only touches page_ref/page_unref (atomic, no lock) so
-    // it's safe to invoke while holding g_esper_lock. Zero in 64-byte chunks
-    // rather than from a kFrameSize (0x600 = 1.5 KiB) stack buffer: this runs on
-    // the boot core's idle-Sister kernel stack (only 8 KiB, vs 64 KiB on
-    // secondaries) deep in the syscall/IRQ chain (-> pr2_write_user -> fault ->
-    // page alloc), and a preempt here can nest a SECOND signal build -- a 1.5 KiB
-    // frame doubled the kernel-stack high-water mark and risked overrunning the
-    // 8 KiB stack into adjacent kernel memory (the broad SMP wild-write class).
-    uint8_t zero[64] = {};
-    for (uint64_t off = 0; off < kFrameSize; off += sizeof(zero)) {
-        const uint64_t chunk = (kFrameSize - off < sizeof(zero)) ? kFrameSize - off : sizeof(zero);
-        if (!pr2_write_user(e, base + off, zero, chunk)) return false;
-    }
-    const uint32_t signo = static_cast<uint32_t>(sig);
-    if (!pr2_write_user(e, base, &signo, 4)) return false; // siginfo.si_signo
-
-    // A signal with a queued instance (sigqueue/rt_sigqueueinfo) reports
-    // si_code=SI_QUEUE and the sender's si_value. The frame was zeroed, so an
-    // ordinary signal keeps si_code=SI_USER(0). Offsets: si_code@8, si_value@24.
-    // PEEK the oldest queued instance here; the pending bit + queue entry are
-    // consumed together by sig_consume_pending at the drain site after delivery.
-    int32_t queued_val = 0;
-    if (rt_sig_peek(e, sig, &queued_val) >= 0) {
-        const int32_t si_code_queue = -1; // SI_QUEUE
-        if (!pr2_write_user(e, base + 8, &si_code_queue, 4)) return false;
-        if (!pr2_write_user(e, base + 24, &queued_val, 4)) return false; // si_value.sival_int
-    }
-
-    // Save current mask in uc_sigmask (the low 8 bytes; the full sigset_t is
-    // 128 bytes but we only ever track signals 1..64).
-    const uint64_t saved_mask = e->sig_mask;
-    if (!pr2_write_user(e, uc + 40, &saved_mask, 8)) return false;
-
-    // Linux semantics: while the handler runs, block this signal itself plus
-    // anything in sigaction's sa_mask (SA_NODEFER would suppress the first;
-    // we don't honour that flag yet).
-    e->sig_mask = (saved_mask | e->sig_act_mask[sig] | bit) & ~kNonmaskable;
-
-    // mcontext: fault_address(0), regs[31], sp, pc, pstate.
-    if (!pr2_write_user(e, mc + 8, regs, 31 * 8)) return false;
-    if (!pr2_write_user(e, mc + 8 + 31 * 8, &user_sp, 8)) return false;
-    if (!pr2_write_user(e, mc + 8 + 32 * 8, &user_pc, 8)) return false;
-    if (!pr2_write_user(e, mc + 8 + 33 * 8, &user_pstate, 8)) return false;
-
-    // Build the new EL0 state: enter the handler with (sig, &info, &uc),
-    // SP at the frame base, LR = the program's restorer (musl __restore_rt,
-    // which issues rt_sigreturn).
-    uint64_t nregs[31] = {};
-    nregs[0] = static_cast<uint64_t>(sig);
-    nregs[1] = base;        // siginfo*
-    nregs[2] = uc;          // ucontext*
-    nregs[30] = e->sig_restorer[sig]; // LR -> restorer
-    if (frame != nullptr) {
-        for (uint32_t i = 0; i < 31; ++i) frame[i] = nregs[i];
-        asm volatile("msr sp_el0, %0" ::"r"(base));
-        asm volatile("msr elr_el1, %0" ::"r"(handler));
-        asm volatile("msr spsr_el1, %0" ::"r"(kSpsrEl0Handler));
-    } else {
-        for (uint32_t i = 0; i < 31; ++i) e->regs[i] = nregs[i];
-        e->sp_el0 = base;
-        e->elr = handler;
-        e->spsr = kSpsrEl0Handler;
+static bool timerfd_readable(int tid) { return timerfd_is_expired(tid); }
+static bool signalfd_readable(int sid) {
+    Esper *e = esper_at(static_cast<uint32_t>(esper_running_index()));
+    uint64_t mask = 0;
+    return e != nullptr && signalfd_get_mask(sid, &mask) && (signals_waiting(e) & mask) != 0;
+}
+static bool eventfd_readable(int eid) {
+    return eventfd_is_readable(eid);
+}
+// eventfd and timerfd readv transfer exactly one 64-bit value.
+static bool is_counter_fd(FdKind kind) {
+    return kind == FdKind::eventfd || kind == FdKind::timerfd;
+}
+// Counter and canonical TTY reads consume a single record across iovecs.
+// Return the checked prefix even when an inaccessible segment follows.
+static bool writable_record(Esper *me, const IoVec *iov, uint64_t count,
+                            uint64_t size, uint64_t &checked, uint64_t first_offset = 0) {
+    checked = 0;
+    for (uint64_t i = 0; i < count && checked < size; ++i) {
+        const uint64_t start = i ? 0 : first_offset;
+        const uint64_t len = iov[i].len - start;
+        const uint64_t part = len < size - checked ? len : size - checked;
+        if (!part) continue;
+        if (iov[i].base > UINT64_MAX - start ||
+            !ensure_user_write(me, iov[i].base + start, part)) return false;
+        checked += part;
     }
     return true;
 }
 
-// Public entry point: acquires/releases g_esper_lock around the locked
-// helper. Use this from non-fortis931 call sites (rt_sigreturn,
-// kSysTgkill / kSysKill, raise) where the caller is not already holding
-// the lock.
-bool linux_deliver_signal(Esper *e, int sig, uint64_t *frame) {
-    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
-    const bool delivered = linux_deliver_signal_locked(e, sig, frame);
-    anti_skill_unlock_irqrestore(g_esper_lock, flags);
-    return delivered;
+static int64_t copy_record(Esper *me, const IoVec *iov, uint64_t count,
+                           const uint8_t *bytes, uint64_t size, uint64_t first_offset = 0) {
+    uint64_t off = 0;
+    for (uint64_t i = 0; i < count && off < size; ++i) {
+        const uint64_t start = i ? 0 : first_offset;
+        const uint64_t len = iov[i].len - start;
+        const uint64_t part = len < size - off ? len : size - off;
+        if (!part) continue;
+        if (!pr2_copy_to_user(me, iov[i].base + start, bytes + off, part))
+            return off ? static_cast<int64_t>(off) : -14;
+        off += part;
+    }
+    return static_cast<int64_t>(off);
 }
 
-// Poll/epoll readiness mask for one fd (POLLIN=1, POLLOUT=4, POLLERR=8,
-// POLLHUP=0x10, POLLNVAL=0x20), non-consuming. Real poll() needs per-fd
-// readiness instead of the old "always ready"; the socket case unblocks sshd.
-static uint32_t linux_fd_revents(Esper *me, int fd) {
-    if (fd < 0 || static_cast<uint32_t>(fd) >= kMaxFds) return 0x20; // POLLNVAL
-    switch (me->fds[fd].kind) {
-    case FdKind::socket:     return antenna_poll(me->fds[fd].sock_idx);
-    case FdKind::v6_stream:  return v6stream_readable(me->fds[fd].sock_idx) ? 0x5u : 0x4u; // POLLIN|POLLOUT / POLLOUT
-    case FdKind::unix_sock:  return inc_poll(me->fds[fd].sock_idx);
-    case FdKind::eventfd: {
-        EventFd *e = eventfd_at(me->fds[fd].sock_idx);
-        uint32_t re = 0x4; if (e != nullptr && e->counter > 0) re |= 0x1; return re;
+// Validate the entire eight-byte destination before changing the counter.
+// On replay the descriptors are stable but permissions may have changed.
+static int64_t read_counter_record(Esper *me, int idx, const Genten &f,
+                                   uint64_t *frame, const IoVec *iov,
+                                   uint64_t count, bool may_wait) {
+    uint64_t value = 0;
+    uint64_t checked;
+    if (!writable_record(me, iov, count, sizeof value, checked)) return -14;
+    if (!checked && linux_call_meant(frame) == 65) return 0;
+    if (checked != sizeof value) return -22;
+    const int slot = f.sock_idx;
+    const bool timer = f.kind == FdKind::timerfd;
+    for (;;) {
+        if (timer) {
+            const int result = timerfd_read_value(slot, &value);
+            if (result == 8) break;
+            if (result != -11) return result;
+        } else {
+            if (!eventfd_read_value(slot, &value)) return -9;
+            if (value) break;
+        }
+        if (f.nonblock() || !may_wait) return -11;
+        if (timer && !me->io_wait.identity) linux_begin_io_wait(me, f);
+        if (ipc_park_unless_ready(idx, rest_for(timer ? Thing::timerfd : Thing::eventfd, slot, kHearIn), frame,
+                                  timer ? timerfd_readable : eventfd_readable))
+            return kFdParked;
     }
-    case FdKind::timerfd: {
-        TimerFd *t = timerfd_at(me->fds[fd].sock_idx);
-        return (t != nullptr && t->expire_cnt != 0 && read_cntpct() >= t->expire_cnt) ? 0x1u : 0u;
+    if (!timer) (void)item_ring(Thing::eventfd, slot, kHearOut);
+    const auto *bytes = reinterpret_cast<const uint8_t *>(&value);
+    return copy_record(me, iov, count, bytes, sizeof value) == 8 ? 8 : -14;
+}
+static bool inotify_readable(int iid) {
+    return kazakiri_has(iid);
+}
+static bool pty_master_readable(int s) { return (sr_poll_master(s) & 0x1u) != 0; }
+static bool key_has_come(int) { return imaginary_number_district::evdev_poll(); }
+static uint64_t pty_deadline(uint8_t tenths) {
+    return linux_relative_counter_deadline(read_cntpct(), tenths / 10,
+                                           (tenths % 10) * 100000000ULL);
+}
+
+// A sleeping reader of a terminal: something has come, or everybody has been sent away.
+static bool terminal_has_news(int tty) {
+    const int idx = esper_running_index();
+    const Esper *me = idx >= 0 ? esper_at(static_cast<uint32_t>(idx)) : nullptr;
+    return sr_slave_has_input(tty) || (me != nullptr && me->io_wait.era != 0 && me->io_wait.era != sr_era(tty));
+}
+
+static int64_t pty_slave_read(Esper *me, int idx, const Genten &f, uint64_t *frame) {
+    const bool vector = linux_call_meant(frame) == 65;
+    uint64_t count = vector ? frame[2] : 1;
+    uint64_t done = linux_xfer_resume(me);
+    uint64_t skip = done;
+    const int relay = f.sock_idx;
+    auto &w = me->io_wait;
+    if (terminal_gone(f)) return static_cast<int64_t>(done); // nothing more will come
+    // What is typed is for the job in the foreground. Another that reads is stopped until
+    // it is its turn (SIGTTIN). Asked once for a call, as in Linux, and after every stop.
+    if (!w.my_turn) {
+        // (It has been stopped, and goes on: what it has been sent meanwhile comes first. That can be a SIGTERM,
+        // and this would stop it again.)
+        if (me->svc.begun && called_away(*me)) return call_cut_short(*me, frame);
+        const int64_t turn = terminal_turn(me, relay, 21 /*SIGTTIN*/);
+        if (turn != 0) return done ? static_cast<int64_t>(done) : turn;
+    }
+    if (!w.identity) {
+        uint8_t settings[kRelayTermiosBytes];
+        if (!sr_get_termios(relay, settings, sizeof settings)) return -9;
+        linux_begin_io_wait(me, f);
+        w.terminal = true;
+        w.era = f.era;
+        const bool canonical = (settings[12] & kICANON) != 0;
+        w.minimum = canonical ? 1 : settings[17 + 6];
+        w.tenths = canonical ? 0 : settings[17 + 5];
+        // VMIN == 0 starts one timer on entry. With VMIN > 0 the first
+        // byte can take arbitrarily long; only later gaps have a limit.
+        if (!w.minimum && w.tenths) w.deadline = pty_deadline(w.tenths);
+    }
+    if (!w.terminal || w.identity != f.identity)
+        return done ? static_cast<int64_t>(done) : -9;
+    w.my_turn = true;
+    // Snapshot the bounded iovec array once, before consuming any input.
+    // A concurrent edit or unmap cannot redirect later bytes on replay.
+    // Destination permissions, in contrast, must be checked every time.
+    if (vector) {
+        const int error = snapshot_io_vector(me, frame);
+        if (error) return error;
+    }
+    const IoVec scalar{frame[1], frame[2]};
+    const IoVec *iov = vector ? static_cast<const IoVec *>(me->io_iov) : &scalar;
+    while (true) {
+        while (count && skip >= iov->len) {
+            skip -= iov->len;
+            ++iov;
+            --count;
+        }
+        if (!count) return done;
+
+        // Peek, check the exact prefix outside the ring lock, then take
+        // one record atomically into the existing per-CPU scratch space.
+        // Another reader may have taken it in the meantime. Retry only
+        // when the new record needs a strictly larger checked prefix.
+        uint8_t *bytes = g_tty_input[arch::this_cpu_id()];
+        uint32_t cap = 0;
+        bool expand = true, finished = false;
+        int64_t n;
+        for (;;) {
+            uint32_t need = 0;
+            n = sr_slave_try_read(relay, bytes, cap, &finished, expand ? &need : nullptr);
+            if (!need) break;
+            uint64_t checked;
+            writable_record(me, iov, count, need, checked, skip);
+            if (!checked) return done ? static_cast<int64_t>(done) : -14;
+            cap = static_cast<uint32_t>(checked);
+            expand = cap == need;
+        }
+        if (n < 0) return done ? static_cast<int64_t>(done) : n;
+        if (n > 0) {
+            const int64_t copied = copy_record(me, iov, count, bytes, n, skip);
+            if (copied < 0) return done ? static_cast<int64_t>(done) : copied;
+            done += copied;
+            skip += copied;
+            if (finished || copied != n || !expand || done >= w.minimum || f.nonblock()) return done;
+            if (w.tenths) w.deadline = pty_deadline(w.tenths);
+            continue;
+        }
+        if (finished || (!w.minimum && !w.tenths)) return done;
+        if (f.nonblock()) return done ? static_cast<int64_t>(done) : -11;
+        if (w.deadline && read_cntpct() >= w.deadline) return done;
+        linux_xfer_note(me, done);
+        // Recheck for a committed line, one raw byte, or hangup.
+        if (ipc_park_unless_ready(idx, rest_for(Thing::slave, relay, kHearIn | kHearEnd), frame, terminal_has_news))
+            return kFdParked;
+    }
+}
+
+int64_t fd_read_dispatch(Esper *me, int idx, Genten &f, char *buf, uint64_t len, uint64_t *frame, bool may_wait = true) {
+    if (!open_for(f, false)) return -9;
+    if (out_of_bounds(reinterpret_cast<uint64_t>(buf), len)) return -14;
+    if (len > kMostPerCall) len = kMostPerCall;
+    // [Telepath] Nothing asked of a socket is nothing, connected or not (Linux
+    // sock_read_iter). Only what a message reaches of the buffer has to be there.
+    if (len == 0 && wire_of(f) != Wire::None) return 0;
+    if (is_message_fd(f)) return linux_message_call(me, frame);
+    // A slave checks only the part of this destination reached by the next
+    // line or raw batch, a file what it has left, a pipe what is in it; a signalfd copies
+    // out itself. Of a destination that ends too early the rest use what there is, but for
+    // the counters, whose eight bytes stay together.
+    if (f.kind != FdKind::pty_slave && f.kind != FdKind::file && f.kind != FdKind::signalfd && f.kind != FdKind::pipe_read) {
+        len = within_reach(f, len, 0);
+        const uint64_t good = usable(me, reinterpret_cast<uint64_t>(buf), len, true);
+        if (good < len && (good == 0 || is_counter_fd(f.kind))) return static_cast<int64_t>(linux_xfer_cut_short(me, -14));
+        len = good;
+    }
+    const int s = f.sock_idx;
+    switch (f.kind) {
+    case FdKind::file: {
+        if (f.is_dir) return -21; // -EISDIR: a directory is listed (getdents64), not read
+        FilePosGuard position(f); // [Genten] see fd_write_dispatch
+        len = within_reach(f, len, f.tell());
+        const uint64_t good = usable(me, reinterpret_cast<uint64_t>(buf), len, true);
+        if (good == 0 && len != 0) return -14;
+        const int64_t n = linux_file_read(f, buf, good);
+        position.release();
+        if (n > 0 && may_wait) kazakiri_through(f, IN_ACCESS); // (the first piece of a vector may wait)
+        return n;
+    }
+    case FdKind::pipe_read: {
+        const int64_t n = linux_pipe_read(idx, f, buf, len, frame);
+        if (n > 0 && may_wait) kazakiri_through(f, IN_ACCESS);
+        return n;
     }
     case FdKind::signalfd: {
-        SignalFd *s = signalfd_at(me->fds[fd].sock_idx);
-        return (s != nullptr && (me->sig_pending & s->mask) != 0) ? 0x1u : 0u;
+        if (len < 128) return -22; // struct signalfd_siginfo is 128 bytes
+        uint64_t total = 0;
+        for (;;) {
+            alignas(8) uint8_t record[128] = {};
+            const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+            uint64_t signal_mask = 0;
+            const bool valid = signalfd_get_mask(s, &signal_mask);
+            const int sig = valid ? signal_next(me, ~signal_mask) : 0;
+            if (SigOrigin from; sig != 0 && signal_take_locked(me, sig, &from)) {
+                // signalfd_siginfo: ssi_signo @0, ssi_code @8, ssi_pid @12, ssi_uid @16;
+                // a child's status in ssi_status @40, a queued value in ssi_int @44.
+                *reinterpret_cast<uint32_t *>(record) = static_cast<uint32_t>(sig);
+                *reinterpret_cast<int32_t *>(record + 8) = from.code;
+                if (from.code == -2 /*SI_TIMER*/) {
+                    // [Jikanwari] a timer: ssi_tid @24 (its id), ssi_overrun @32
+                    *reinterpret_cast<int32_t *>(record + 24) = from.pid;
+                    *reinterpret_cast<uint32_t *>(record + 32) = from.uid;
+                } else if (is_of_a_file(sig, from)) { // ssi_fd @20, ssi_band @28
+                    *reinterpret_cast<int32_t *>(record + 20) = static_cast<int32_t>(from.value);
+                    *reinterpret_cast<int32_t *>(record + 28) = from.pid;
+                    from.value = 0;
+                } else {
+                    *reinterpret_cast<int32_t *>(record + 12) = from.pid;
+                    *reinterpret_cast<uint32_t *>(record + 16) = from.uid;
+                }
+                if (sig == 17 /*SIGCHLD*/ && from.code > 0) {
+                    *reinterpret_cast<int32_t *>(record + 40) = static_cast<int32_t>(from.value);
+                } else { // ssi_int @44 and ssi_ptr @48: the two readings of one sigval
+                    *reinterpret_cast<int32_t *>(record + 44) = static_cast<int32_t>(from.value);
+                    *reinterpret_cast<int64_t *>(record + 48) = from.value;
+                }
+            }
+            anti_skill_unlock_irqrestore(g_esper_lock, flags);
+            if (!valid) return total != 0 ? static_cast<int64_t>(total) : -9;
+            if (sig != 0) {
+                if (!pr2_copy_to_user(me, reinterpret_cast<uint64_t>(buf) + total, record, sizeof(record)))
+                    return total != 0 ? static_cast<int64_t>(total) : -14;
+                total += sizeof(record);
+                if (len - total < sizeof(record)) return static_cast<int64_t>(total);
+                continue;
+            }
+            // Once a record was copied, never wait just to fill the buffer.
+            if (total != 0) return static_cast<int64_t>(total);
+            if (f.nonblock() || !may_wait) return -11;
+            if (ipc_park_unless_ready(idx, Rest{bell_of(Thing::signals, me->group->identity), kHearIn, s}, frame, signalfd_readable))
+                return kFdParked;
+        }
     }
-    case FdKind::inotify: {
-        Inotify *in = inotify_at(me->fds[fd].sock_idx);
-        return inotify_has_events(in) ? 0x1u : 0u;
+    case FdKind::inotify:
+        for (;;) {
+            // As many events as there is room for (Linux inotify_read).
+            uint8_t event[kKazakiriRecord];
+            uint64_t done = 0;
+            int64_t r;
+            while ((r = kazakiri_take(s, event, len - done)) > 0) {
+                if (!pr2_copy_to_user(me, reinterpret_cast<uint64_t>(buf) + done, event, static_cast<uint64_t>(r)))
+                    return -14;
+                done += static_cast<uint64_t>(r);
+            }
+            if (done != 0) return static_cast<int64_t>(done);
+            if (r != -11) return r; // -EINVAL: no room for even one
+            if (f.nonblock() || !may_wait) return -11; // -EAGAIN: there is none
+            if (ipc_park_unless_ready(idx, rest_for(Thing::inotify, s, kHearIn), frame, inotify_readable))
+                return kFdParked;
+        }
+    case FdKind::eventfd:
+    case FdKind::timerfd: {
+        if (len < 8) return -22;
+        const IoVec target{reinterpret_cast<uint64_t>(buf), len};
+        return read_counter_record(me, idx, f, frame, &target, 1, may_wait);
     }
-    case FdKind::pipe_read:  return aiwass_readable(me->fds[fd].pipe_idx) ? 0x1u : 0u;
-    case FdKind::pipe_write: return aiwass_writable(me->fds[fd].pipe_idx) ? 0x4u : 0u;
-    case FdKind::console:
-    case FdKind::devtty:
-        // POLLOUT always writable; POLLIN only when a byte is actually waiting.
-        // Returning 0x5 (always POLLIN-ready) made ppoll(stdin, POLLIN) report
-        // ready every iteration -- busybox ash in SCRIPT mode ppoll's fd 0 and
-        // busy-looped forever (`sh file.sh` / `#!/bin/sh` hung at 100% CPU, never
-        // running the script). has_input() is a non-destructive PL011 FIFO peek;
-        // with no byte we report not-readable so ppoll parks (100 Hz network_tick
-        // re-scans + wakes PollWait), and the parked reader drains via try_read.
-        return 0x4u | (imaginary_number_district::has_input() ? 0x1u : 0u);
-    case FdKind::pty_master: return sr_poll_master(me->fds[fd].sock_idx);
-    case FdKind::pty_slave:  return sr_poll_slave(me->fds[fd].sock_idx);
+    case FdKind::pty_master:
+        for (;;) {
+            bool peer_gone = false;
+            const int64_t r = sr_master_try_read(s, reinterpret_cast<uint8_t *>(buf), static_cast<uint32_t>(len), &peer_gone);
+            if (r != 0 || len == 0) return r;
+            if (peer_gone) return -5; // -EIO, not an end of file: somebody may sit down there again
+            if (f.nonblock()) return -11; // -EAGAIN: empty, non-blocking
+            if (ipc_park_unless_ready(idx, rest_for(Thing::master, s, kHearIn | kHearEnd), frame, pty_master_readable))
+                return kFdParked;
+        }
+    case FdKind::pty_slave:
+        return pty_slave_read(me, idx, f, frame);
+    case FdKind::devfb: return 0; // the end, at once
     case FdKind::evdev:
-        // /dev/input/event0: POLLIN only when the input-event queue actually holds a
-        // record, so a poll/epoll/select-based reader parks instead of busy-looping
-        // on an empty device (the standard way to wait for keyboard input). Input-
-        // only, so never POLLOUT. (Was falling through to the always-ready default.)
-        return imaginary_number_district::evdev_avail() > 0 ? 0x1u : 0u;
-    case FdKind::closed:     return 0x20;
-    default:                 return 0x5; // file/dev*: always ready
+        // What has been typed at the console, as input_event records; it waits for the next one.
+        for (;;) {
+            if (len < 24) return len == 0 ? 0 : -22; // -EINVAL: no room for even one
+            const int n = imaginary_number_district::evdev_read(buf, static_cast<int>(len));
+            if (n > 0) return n;
+            if (f.nonblock() || !may_wait) return -11;
+            if (ipc_park_unless_ready(idx, rest_for(Thing::keys, 0, kHearIn), frame, key_has_come))
+                return kFdParked;
+        }
+    default:
+        return -22; // -EINVAL: there is nothing to read in one of these (an epoll, a screen, a namespace)
     }
 }
 
-// Does `me` have search (execute) permission on directory `st`? Picks the class
-// the same way the openat file-perm check does: owner if euid==uid, else group
-// if egid==gid, else other; the x bit (1) grants traversal.
-static bool dir_search_ok(Esper *me, const LateranEntry &st) {
-    uint32_t shift;
-    if (me->euid == st.uid)      shift = 6;
-    else if (me->egid == st.gid) shift = 3;
-    else                         shift = 0;
-    return ((st.mode >> shift) & 0x1u) != 0;
+// ---- [SystemScan] RLIMIT_FSIZE -> SIGXFSZ ----------------------------------
+// (named for 身体検査 / System Scan: Academy City periodically measures every
+// esper against the level they are registered at. RLIMIT_FSIZE is the file-size
+// level a process registered through setrlimit; growing a file past it is
+// reported with SIGXFSZ.)
+//
+// It is raised as soon as the call has its answer, -EFBIG, and taken on the way out of it, so
+// that the handler runs before the program sees that. The same holds for SIGPIPE (a write to a
+// pipe or stream socket that nobody can read any more). It names its own process as the sender
+// (Linux send_sig(sig, current, 0)).
+static void linux_raise_self(Esper *me, int sig) {
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const SigOrigin self = signal_from(me, me, 0 /*SI_USER*/);
+    (void)fortis931_send_thread_locked(*me, sig, &self);
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
 }
-// POSIX directory-search enforcement: to reach a file you need x on EVERY ancestor
-// directory. Returns true if traversal is DENIED (some ancestor dir positively
-// lacks search permission for `me`). Fail-open on anything ambiguous -- a path we
-// can't stat, a non-directory prefix, mode 0, or an over-long path -- so this only
-// ever blocks when it is certain a real directory withholds x. The caller gates
-// this behind the same non-root / dropped-CAP_DAC_OVERRIDE check as file perms, so
-// crowley (euid 0) never enters here and every all-root program is unaffected.
-static bool path_search_denied(Esper *me, const char *abs) {
-    if (abs == nullptr || abs[0] != '/') return false;
-    int last = 0; // index of the final '/', separating the leaf component
-    for (int i = 0; abs[i]; ++i) { if (abs[i] == '/') last = i; }
+static void linux_raise_sigxfsz(Esper *me) { linux_raise_self(me, 25 /*SIGXFSZ*/); }
+
+// [SystemScan] Linux inode_newsize_ok: GROWING a regular file (truncate /
+// ftruncate / fallocate without KEEP_SIZE) beyond RLIMIT_FSIZE fails with
+// -EFBIG and raises SIGXFSZ. Unlike the write check this one is strict
+// (`new_size > limit`), and shrinking or keeping the size is always allowed.
+// cur_size < 0 (file missing / size unknown) skips the check so the caller's
+// existing error path still reports what Linux reports first (e.g. ENOENT).
+static bool linux_fsize_grow_denied(const Esper *me, int64_t cur_size,
+                                    uint64_t new_size) {
+    if (me == nullptr || cur_size < 0) return false;
+    const uint64_t limit = me->group->rlimits[1 /*RLIMIT_FSIZE*/].cur;
+    if (limit == ~uint64_t(0)) return false;
+    if (new_size <= static_cast<uint64_t>(cur_size)) return false; // shrink/same: always allowed
+    return new_size > limit;
+}
+
+// The open file that a call works with, by its first argument. (What was opened with O_PATH is a
+// name, and no file: it will not do.) nullptr: -EBADF.
+static Genten *file_of(Esper *me, const uint64_t *frame) {
+    Genten *const f = linux_file(me, static_cast<uint32_t>(frame[0]));
+    return f != nullptr && !f->name_only() ? f : nullptr;
+}
+
+// ---- [WalkingChurch] on the way to a file -----------------------------------
+// Adding a name to a directory or taking one away (church_names); rename and link ask
+// it from inside the file system.
+static int64_t dir_change_denied(Esper *me, const char *abs, bool removing) {
+    return church_names(visitor(me), abs, removing);
+}
+
+// /proc/<pid>/..., /proc/<pid>/task/<tid>/...: what a process has open and in its memory is
+// not for everybody (Linux ptrace_may_access()). Is that kept from `me`?
+static bool proc_shut(Esper *me, const char *abs) {
+    if (me == nullptr || !str_prefix(abs, "/proc/") || ((me->cap_eff >> kCapSysPtrace) & 1u) != 0) return false;
+    const char *q = abs + 6;
+    uint32_t pid = 0;
+    const auto number = [&] {
+        const char *from = q;
+        for (pid = 0; *q >= '0' && *q <= '9'; ++q) pid = pid * 10 + static_cast<uint32_t>(*q - '0');
+        return q != from && *q == '/';
+    };
+    if (!number()) return false;
+    if (str_prefix(q, "/task/")) {
+        q += 6;
+        if (!number()) return false;
+    }
+    ++q;
+    static const char *const kOwn[] = {"maps", "mem", "smaps", "smaps_rollup", "environ", "auxv", "io", "personality",
+                                       "fd", "fdinfo", "exe", "cwd", "root", "ns"};
+    bool own = false;
+    for (const char *name : kOwn) {
+        uint32_t n = 0;
+        while (name[n] != 0 && q[n] == name[n]) ++n;
+        // (The names in ns/ are the same for all; it is the links that say something.)
+        if (name[n] == 0 && (q[n] == '/' || (q[n] == 0 && name[0] != 'n'))) own = true;
+    }
+    if (!own) return false;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const Esper *e = procfs_task_locked(pid);
+    const bool shut = e != nullptr && e->group != me->group && !church_may_look(me, e, /*attach=*/false);
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return shut;
+}
+
+// [KillPoint] What a link of /proc can lead to that is a device, with a node in /dev.
+static bool device_kind(FdKind k) {
+    return k == FdKind::pty_slave || k == FdKind::pty_master || k == FdKind::devnull || k == FdKind::devzero ||
+           k == FdKind::devfull || k == FdKind::devrandom || k == FdKind::devtty || k == FdKind::devfb || k == FdKind::evdev;
+}
+
+// church_walk(), and on through /proc's links, which the file system knows nothing of: the way
+// goes on at the directory or the file that the link stands for. What has no file at all -- a
+// pipe, a socket, a namespace, a device -- comes back in `behind`; without one it is no more
+// than something that is no directory. What is in /proc is asked for here, without the file
+// system: `section` is left then, and whenever the way came by one of those links it was left
+// in between.
+static int64_t walks_to(Esper *me, LateranSection &section, Route &way, Last how, Found *found, const Visitor *as, Behind *behind) {
+    const Visitor v = as != nullptr ? *as : visitor(me);
+    Place opened;         // the way has come to an open file: where that was found
+    bool at_file = false;
+    for (;;) {
+        const int64_t no = church_walk(v, way, how, found);
+        if (no < 0) return no;
+        if (no == 0) {
+            if (at_file) {
+                // (In an overlay, and still called that there: it can be brought up by its name.)
+                LateranEntry now;
+                char abs[kLateranPath];
+                int overlay = -1;
+                if (opened.layered && place_look(opened, &now, abs, &overlay) && now.handle == found->st.handle) {
+                    for (uint32_t i = 0; (found->abs[i] = abs[i]) != 0;) ++i;
+                    found->overlay = overlay;
+                }
+                found->place = opened;
+            }
+            if (found->made != nullptr || !procfs_path(found->abs)) return 0;
+            section.leave();
+            if (me != nullptr && proc_shut(me, found->abs)) return -13; // -EACCES
+            found->there = lateran_stat_nofollow(found->abs, &found->st);
+            return 0;
+        }
+        section.leave();
+        if (++way.links > 40) return -40; // -ELOOP
+        Behind next;
+        if (const int64_t on = next.find(me, proc_link(found->abs)); on != 0) return on;
+        const Genten &what = next.f();
+        if (!what.is_dir && *way.rest != 0) return -20; // -ENOTDIR
+        if (what.kind != FdKind::file) {
+            if (behind == nullptr) return -20;
+            behind->take(next);
+            return 0;
+        }
+        at_file = !what.is_dir;
+        opened = what.place;
+        way.go_on(next);
+        section.enter();
+    }
+}
+// (If something on the way is still to be read nobody knows where it leads, whatever it looks like: a name that the upper
+// layer of an overlay does not seem to have, say. That attempt is void: orsola.hpp.)
+int64_t walk_to(Esper *me, LateranSection &section, Route &way, Last how, Found *found, const Visitor *as, Behind *behind) {
+    const int64_t no = walks_to(me, section, way, how, found, as, behind);
+    return folios_missed() ? -5 : no;
+}
+
+// ---- [SisterRelay] terminals and the other devices of /dev --------------------
+// A session sits at one terminal at most, and at a terminal sits one session at most
+// (Linux tty_jobctrl.c). /dev/tty leads there; what is typed there sends signals to one
+// of its groups; nobody else says to which. The serial line is a terminal like the ptys,
+// with the UART at the other end (kConsoleRelay): it has an owner, a mode, a session and a
+// line discipline as they have. (It used to have a poorer one of its own, without Ctrl-D,
+// Ctrl-U or Ctrl-\.) Who sits where is under g_esper_lock, each question together with what
+// follows from it.
+constexpr int kNoTerminal = -2, kConsole = kConsoleRelay; // else the number of a pty
+
+// Its number as a device: 5,1, or 136 and which one it is (more than 256 of them: the rest of the
+// number is further up).
+static uint32_t terminal_rdev(int tty) {
+    const uint32_t n = static_cast<uint32_t>(tty);
+    return tty == kConsole ? 0x501u : (n & ~0xFFu) << 12 | 0x8800u | (n & 0xFFu);
+}
+
+// As a file: what stat() says of it, and what church_may() asks. False: there is none.
+static bool terminal_entry(int tty, LateranEntry *st) {
+    RelayOwner owner;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const bool there = tty != kNoTerminal && sr_owner(tty, &owner);
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    *st = LateranEntry{};
+    st->uid = owner.uid;
+    st->gid = owner.gid;
+    st->mode = 0020000u | owner.mode;
+    return there;
+}
+// chmod(), or without `mode` chown(). getty takes a terminal for root, login and sshd
+// give it to the user who has come in.
+static int64_t terminal_change(Esper *me, int tty, const uint32_t *mode, uint32_t uid, uint32_t gid) {
+    RelayOwner owner;
+    int64_t no = 0;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
     LateranEntry st = {};
-    if (lateran_stat("/", &st) && st.mode != 0 &&
-        (st.mode & 0170000u) == 0040000u /*S_IFDIR*/ && !dir_search_ok(me, st))
+    if (!sr_owner(tty, &owner)) no = -2; // -ENOENT
+    st.uid = owner.uid;
+    st.gid = owner.gid;
+    st.mode = 0020000u | owner.mode;
+    if (no == 0 && !(mode != nullptr ? church_owns(visitor(me), st) : church_may_chown(visitor(me), st, uid, gid))) no = -1;
+    if (no == 0) {
+        if (mode != nullptr) owner.mode = *mode & 07777u;
+        else {
+            if (uid != ~0u) owner.uid = uid;
+            if (gid != ~0u) owner.gid = gid;
+        }
+        (void)sr_owner(tty, nullptr, &owner);
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return no;
+}
+
+// Who sits at `tty`. A session has its terminal for as long as the process lives that began it
+// (Linux disassociate_ctty()). false: nobody.
+static bool terminal_seat_locked(int tty, RelaySeat *seat) {
+    return sr_seat(tty, seat) && group_session_lives_locked(seat->session.get());
+}
+// Is that where `me` sits? (Asked for every read(): not by looking through all the terminals.)
+static bool sits_at_locked(const Esper *me, int tty) {
+    const Group &g = *me->group;
+    return !g.no_terminal && sr_sits(tty, g.session) && group_session_lives_locked(g.session);
+}
+// The terminal `me` sits at. (`open`: with a reference to its slave side.)
+static int terminal_of_locked(const Esper *me, bool open = false) {
+    const Group &g = *me->group;
+    const int tty = !g.no_terminal && group_session_lives_locked(g.session) ? sr_of_session(g.session, open) : -1;
+    return tty >= 0 ? tty : kNoTerminal;
+}
+
+static bool terminal_gone(const Genten &f) { return f.era != 0 && f.kind == FdKind::pty_slave && f.era != sr_era(f.sock_idx); }
+
+// (Linux __tty_check_change().) A group nobody does job control for is not stopped: it would
+// stay so for good. Who does not want to hear of it may go on writing and changing, but not
+// read.
+static int64_t terminal_turn(Esper *me, int tty, int sig) {
+    int64_t r = 0;
+    RelaySeat seat; // (whose foreground group is the one that reads what is typed, and gets Ctrl-C)
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    Number *const own = me->group->pgrp;
+    if (sits_at_locked(me, tty) && sr_seat(tty, &seat) && seat.front && seat.front.get() != own) {
+        const bool deaf = ((me->sig_mask >> (sig - 1)) & 1u) != 0 || esper_sigh(me)->sig_handler[sig] == 1 /*SIG_IGN*/;
+        if (deaf) r = sig == 21 ? -5 : 0; // -EIO
+        else if (group_orphaned_locked(*own)) r = -5;
+        else {
+            (void)fortis931_kill_pgrp_locked(*own, sig);
+            r = kRestart;
+        }
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    if (r == kRestart) esper_kick_secondaries();
+    return r;
+}
+
+// `me` sits down at `tty` with its session (TIOCSCTTY; or by opening it). `force`: also
+// where another session does already, which only CAP_SYS_ADMIN may do.
+static int64_t terminal_take(Esper *me, int tty, bool force, bool may_read) {
+    int64_t no = 0;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const Group &g = *me->group;
+    const bool leader = g.session == g.number, powerful = ((me->cap_eff >> kCapSysAdmin) & 1u) != 0;
+    // (A session whose leader is just ending has it still: that one tells the foreground group.)
+    RelaySeat seat;
+    const bool taken = sr_seat(tty, &seat) && seat.session;
+    if (!leader || !taken || seat.session.get() != g.session) {
+        const RelaySeat now = {NumberRef(g.session), NumberRef(g.pgrp)};
+        if (!leader || terminal_of_locked(me) != kNoTerminal || (taken && !(force && powerful)) ||
+            (!may_read && !powerful)) no = -1; // -EPERM
+        else if (!sr_seat(tty, nullptr, &now)) no = -5; // -EIO: it is gone
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return no;
+}
+// ... and gets up again (TIOCNOTTY): the leader with the whole session, whose foreground
+// group is told; anybody else alone.
+static int64_t terminal_leave(Esper *me, int tty) {
+    Group &g = *me->group;
+    const bool leader = g.session == g.number;
+    RelaySeat was;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const bool own = sits_at_locked(me, tty);
+    if (own && leader) {
+        const RelaySeat nobody;
+        (void)sr_seat(tty, &was, &nobody);
+    } else if (own) {
+        g.no_terminal = true;
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    (void)fortis931_kill_pgrp(was.front.get(), 1 /*SIGHUP*/);
+    (void)fortis931_kill_pgrp(was.front.get(), 18 /*SIGCONT*/);
+    return own ? 0 : -25; // -ENOTTY
+}
+// The leader's end does the same for good (Linux disassociate_ctty(1)); it is the reason why
+// a job in the foreground does not outlive the shell. Background jobs do. But the serial
+// line is hung up (a pty is when its master side closes): what they have open there leads
+// nowhere from now on, and nobody reads what the next one types at the login prompt.
+void linux_session_over_locked(Group &leader) {
+    RelaySeat was;
+    const int tty = sr_of_session(leader.number, false, &was, /*leave=*/true);
+    if (tty < 0) { // hung up before: its foreground group still has to hear of it
+        if (leader.hung_group == nullptr) return;
+        (void)fortis931_kill_pgrp_locked(*leader.hung_group, 1 /*SIGHUP*/);
+        (void)fortis931_kill_pgrp_locked(*leader.hung_group, 18 /*SIGCONT*/);
+        return;
+    }
+    if (was.front) (void)fortis931_kill_pgrp_locked(*was.front.get(), 1);
+    if (tty != kConsole) return;
+    sr_hang_up(tty);
+    (void)item_ring_locked(bell_of(Thing::slave, static_cast<uint32_t>(tty)), kHearIn | kHearOut | kHearEnd);
+}
+// What a shell gets when the connection breaks (Linux tty_vhangup() at the last close of the
+// master side). Nobody used to be told: the shell found out when it read the next time, and
+// what ran in it stayed for good.
+void linux_terminal_hung_up(const RelaySeat &seat) {
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    Group *const leader = seat.session ? seat.session->process : nullptr;
+    const bool there = leader != nullptr && leader->session == leader->number && !leader->over;
+    if (there) {
+        number_drop(leader->hung_group);
+        leader->hung_group = number_hold(seat.front.get());
+        (void)fortis931_kill_process_locked(*leader, 1 /*SIGHUP*/);
+        (void)fortis931_kill_process_locked(*leader, 18 /*SIGCONT*/);
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    if (there) esper_kick_secondaries();
+}
+// TIOCGPGRP, or with `session` TIOCGSID. Only who sits at the terminal is told; the master
+// side of a pty always is.
+static int64_t terminal_ask(const Esper *me, int tty, bool master, bool session, uint32_t *answer) {
+    RelaySeat seat;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const bool stranger = !master && !sits_at_locked(me, tty), taken = terminal_seat_locked(tty, &seat);
+    *answer = (session ? seat.session : seat.front).seen(me);
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return stranger || (session && !taken) ? -25 : 0; // -ENOTTY
+}
+// TIOCSPGRP. The group has to be one of the caller's session: what is typed at a terminal
+// sends signals to it, and nobody asks whose processes those are. Anybody could stop or
+// end root's like that. (Linux tiocspgrp())
+static int64_t terminal_set_group(const Esper *me, int tty, int32_t group) {
+    int64_t no = 0;
+    RelaySeat seat;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    Number *const n = number_meant_locked(me, group);
+    // (No group has that number, but a process does: then its session counts. session_of_pgrp())
+    const Group *const member = n == nullptr ? nullptr : n->group.first != nullptr ? n->group.first : n->task != nullptr ? n->task->group : nullptr;
+    if (!sits_at_locked(me, tty) || !sr_seat(tty, &seat)) no = -25; // -ENOTTY
+    else if (n == nullptr) no = -3; // -ESRCH
+    else if (member == nullptr || member->session != me->group->session) no = -1; // -EPERM
+    else {
+        seat.front = NumberRef(n);
+        (void)sr_seat(tty, nullptr, &seat);
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return no;
+}
+void linux_terminal_locked(const Esper *e, const NumberSpace &there, uint32_t *rdev, int32_t *group) {
+    const int tty = terminal_of_locked(e);
+    RelaySeat seat;
+    *rdev = tty == kNoTerminal ? 0 : terminal_rdev(tty);
+    *group = tty == kNoTerminal || !sr_seat(tty, &seat) ? -1 : static_cast<int32_t>(number_in(seat.front.get(), there));
+}
+
+// The devices of /dev that are no terminal of anybody's in particular (and the console).
+// The file system knows nothing of them; what the rootfs has there are empty files.
+struct DevNode {
+    const char *name;
+    FdKind kind;
+    uint32_t mode, rdev; // (major << 8 | minor)
+};
+constexpr DevNode kDevNodes[] = {
+    {"/dev/null", FdKind::devnull, 0666u, 0x103u},        {"/dev/zero", FdKind::devzero, 0666u, 0x105u},
+    {"/dev/full", FdKind::devfull, 0666u, 0x107u},        {"/dev/urandom", FdKind::devrandom, 0666u, 0x109u},
+    {"/dev/random", FdKind::devrandom, 0666u, 0x108u},    {"/dev/tty", FdKind::devtty, 0666u, 0x500u},
+    {"/dev/console", FdKind::pty_slave, 0600u, 0x501u},   {"/dev/ptmx", FdKind::pty_master, 0666u, 0x502u},
+    {"/dev/fb0", FdKind::devfb, 0600u, 0x1d00u},          {"/dev/input/event0", FdKind::evdev, 0600u, 0xd40u},
+    {"/dev/pts/ptmx", FdKind::pty_master, 0000u, 0x502u}, // (as a devpts has it that is mounted without ptmxmode=)
+};
+struct Device {
+    const DevNode *node = nullptr;
+    int tty = kNoTerminal; // the serial line (which has a node, too) or a pty
+    const char *leads = nullptr; // /dev/fd, /dev/stdin and so on, itself: what the link says
+    bool any() const { return node != nullptr || tty != kNoTerminal || leads != nullptr; }
+};
+// Which one is called that in /dev ("null", "pts/3").
+static bool device_named(const char *name, Device *out) {
+    *out = Device{};
+    if (str_prefix(name, "pts/") && name[4] >= '0' && name[4] <= '9') {
+        int pts = 0;
+        const char *p = name + 4;
+        for (; *p >= '0' && *p <= '9' && pts < 100000; ++p) pts = pts * 10 + (*p - '0');
+        if (*p != 0 || (name[4] == '0' && p != name + 5) || pts >= static_cast<int>(kMostRelays)) return false;
+        out->tty = pts;
         return true;
-    char buf[512];
-    for (int i = 1; i <= last; ++i) {
-        if (abs[i] != '/') continue;
-        if (i >= static_cast<int>(sizeof(buf))) return false; // too long -> don't block
-        for (int k = 0; k < i; ++k) buf[k] = abs[k];
-        buf[i] = '\0';
-        LateranEntry ps = {};
-        if (lateran_stat(buf, &ps) && ps.mode != 0 &&
-            (ps.mode & 0170000u) == 0040000u /*S_IFDIR*/ && !dir_search_ok(me, ps))
-            return true;
+    }
+    for (const DevNode &node : kDevNodes) {
+        if (!str_eq(name, node.name + 5)) continue;
+        if (node.kind == FdKind::devfb && !drivers::ramfb_info(nullptr, nullptr, nullptr, nullptr)) return false;
+        out->node = &node;
+        if (node.kind == FdKind::pty_slave) out->tty = kConsole;
+        return true;
     }
     return false;
 }
+// Which one the way has come to, if any. They are in everybody's /dev, also where that
+// directory is empty: dpkg in the chroot below /apt-debian wires the input of its
+// decompressor to /dev/null.
+static bool device_at(const Esper *me, const Found &at, Device *out) {
+    *out = Device{};
+    if (at.made != nullptr) {
+        out->leads = at.made;
+        return true;
+    }
+    const Place &p = at.place;
+    if (!p.layered && !p.numbered()) // /dev/pts and /dev/input, which are there without the disk
+        return str_prefix(p.text, "/dev/") && device_named(p.text + 5, out);
+    Place dir;
+    dir.mount = p.mount;
+    dir.layered = p.layered;
+    dir.at = p.up;
+    const char *name = p.text;
+    if (p.layered) {
+        for (const char *c = p.text; *c != 0; ++c) if (*c == '/') name = c + 1;
+        uint32_t n = 0;
+        for (const char *c = p.text; c + 1 < name; ++c) dir.text[n++] = *c;
+        dir.text[n] = 0;
+    } else if (p.up.fs == 0) {
+        return false; // a directory
+    }
+    if (device_named(name, out) && church_dev(esper_fs(me).root, dir)) return true;
+    *out = Device{};
+    return false;
+}
+static bool device_of(const Genten &f, Device *out) {
+    *out = Device{};
+    if (f.kind == FdKind::pty_slave) out->tty = f.sock_idx;
+    for (const DevNode &node : kDevNodes)
+        if (node.kind == f.kind && out->node == nullptr && (f.kind != FdKind::pty_slave || f.sock_idx == kConsole)) out->node = &node;
+    return out->node != nullptr || out->tty != kNoTerminal;
+}
+// As a file. False: there is no such pty.
+static bool device_entry(const Device &d, LateranEntry *st, uint32_t *rdev) {
+    if (d.leads != nullptr) {
+        *rdev = 0;
+        *st = LateranEntry{};
+        st->mode = 0120777u;
+        while (d.leads[st->size] != 0) ++st->size;
+        st->ino = 0x80010000u | static_cast<uint8_t>(d.leads[st->size - 1]);
+        return true;
+    }
+    *rdev = d.node != nullptr ? d.node->rdev : terminal_rdev(d.tty);
+    bool there = true;
+    if (d.tty != kNoTerminal) {
+        there = terminal_entry(d.tty, st);
+    } else {
+        *st = LateranEntry{};
+        st->mode = 0020000u | d.node->mode;
+    }
+    st->ino = 0x80000000u | *rdev;
+    return there;
+}
+// open(): a descriptor, or an errno.
+static int64_t device_open(Esper *me, const Device &d, uint32_t flags, uint32_t want) {
+    if ((flags & 0xC0u) == 0xC0u) return -17;                 // -EEXIST: O_CREAT | O_EXCL
+    if (d.leads != nullptr) return -40;                       // -ELOOP: O_NOFOLLOW
+    if ((flags & 0x4000u /*O_DIRECTORY*/) != 0) return -20;   // -ENOTDIR
+    LateranEntry st = {};
+    uint32_t rdev = 0;
+    if (!device_entry(d, &st, &rdev)) return -2;              // -ENOENT
+    if (!church_may(visitor(me), st, want)) return -13;       // -EACCES: what is typed there is somebody else's
+    if ((flags & kOpenNoAtime) != 0 && !church_owns(visitor(me), st)) return -1; // -EPERM
+    if ((flags & kOpenDirect) != 0) return -22;
+    Genten opened;
+    if (d.node == nullptr) {
+        if (sr_open_slave(d.tty) < 0) return -5;              // -EIO: not unlocked yet
+        opened.kind = FdKind::pty_slave;
+        opened.sock_idx = d.tty;
+    } else if (d.node->kind == FdKind::pty_master) {
+        opened.kind = FdKind::pty_master;
+        opened.sock_idx = sr_alloc();
+        if (opened.sock_idx < 0) return opened.sock_idx;      // -ENOSPC, -ENOMEM
+        const RelayOwner owner{me->fsuid_eff(), me->fsgid_eff(), 0600u};
+        (void)sr_owner(opened.sock_idx, nullptr, &owner);     // (locked until its owner unlocks it)
+    } else if (d.node->kind == FdKind::devtty) {
+        const uint64_t lf = anti_skill_lock_irqsave(g_esper_lock);
+        const int own = terminal_of_locked(me, /*open=*/true);
+        anti_skill_unlock_irqrestore(g_esper_lock, lf);
+        if (own == kNoTerminal) return -6;                    // -ENXIO: it sits at none
+        opened.kind = FdKind::pty_slave;
+        opened.sock_idx = own;
+    } else if (d.tty == kConsole) {
+        opened.kind = FdKind::pty_slave;
+        opened.sock_idx = kConsole;
+    } else {
+        opened.kind = d.node->kind;
+    }
+    if (opened.sock_idx == kConsole && opened.kind == FdKind::pty_slave) opened.era = sr_era(kConsole);
+    genten_opened(opened, flags);
+    const int fd = linux_install_fd(me, opened, (flags & kOpenCloexec) != 0);
+    if (fd < 0) return fd;
+    // The leader of a session without a terminal sits down at the first one it opens
+    // where nobody does, unless it says O_NOCTTY (never at the console).
+    if (d.node == nullptr && (flags & 0x100u) == 0 && (want & kMayRead) != 0) (void)terminal_take(me, d.tty, false, true);
+    return fd;
+}
+
+// struct termios2 is struct termios with two speeds after it. The serial line of a virtual
+// machine has none, but who asks is told what it was set to: by a code in c_cflag or, with
+// BOTHER there, as a number.
+static uint32_t terminal_speed(uint32_t code, uint32_t other) {
+    static constexpr uint32_t kBaud[] = {0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400,
+                                         57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000,
+                                         2000000, 2500000, 3000000, 3500000, 4000000};
+    code &= 0x100fu; // CBAUD
+    if (code == 0x1000u) return other; // BOTHER
+    if (code & 0x1000u) code = (code & 0xfu) + 15;
+    return code < sizeof kBaud / sizeof kBaud[0] ? kBaud[code] : 0;
+}
+static void terminal_speeds(uint8_t *settings) {
+    const uint32_t control = *reinterpret_cast<const uint32_t *>(settings + 8);
+    auto *speed = reinterpret_cast<uint32_t *>(settings + 36); // in, out
+    speed[1] = terminal_speed(control, speed[1]);
+    const uint32_t in = control >> 16; // CIBAUD: 0 says "as out"
+    speed[0] = (in & 0x100fu) != 0 ? terminal_speed(in, speed[0]) : speed[1];
+}
+
+// ioctl() on either end of a terminal, apart from what every descriptor takes. The master
+// stands for the slave: there is one line discipline.
+static int64_t terminal_ioctl(Esper *me, const Genten &f, uint32_t req, uint64_t arg) {
+    const bool master = f.kind == FdKind::pty_master;
+    const int tty = f.sock_idx;
+    const auto give = [&](const void *from, uint64_t n) -> int64_t { return pr2_copy_to_user(me, arg, from, n) ? 0 : -14; };
+    const auto take = [&](void *to, uint64_t n) { return pr2_copy_from_user(me, arg, to, n); };
+    constexpr uint32_t kTiocspgrp = 0x5410;
+    if (!master && terminal_gone(f)) return req == kTiocspgrp ? -25 : -5; // -ENOTTY, -EIO
+    int32_t number = 0;
+    uint8_t settings[kRelayTermiosBytes];
+    switch (req) {
+    // From the background nothing is changed.
+    case 0x5409: case 0x5425: case 0x5427: case 0x5428: // TCSBRK, TCSBRKP, TIOCSBRK, TIOCCBRK
+    case 0x540A: case 0x540B:                           // TCXONC, TCFLSH
+        if (master) break; // they are about this side of it; the others about both
+        [[fallthrough]];
+    case kTiocspgrp:
+    case 0x5402: case 0x5403: case 0x5404:              // TCSETS, TCSETSW, TCSETSF
+    case 0x402C542B: case 0x402C542C: case 0x402C542D:  // ... with a termios2
+        if (const int64_t turn = terminal_turn(me, tty, 22 /*SIGTTOU*/); turn != 0)
+            return turn == -5 && req == kTiocspgrp ? -25 : turn;
+        break;
+    default: break;
+    }
+    switch (req) {
+    case 0x5401: case 0x802C542A: // TCGETS, TCGETS2
+        if (!sr_get_termios(tty, settings, sizeof settings)) return -5;
+        terminal_speeds(settings);
+        // (struct termios is exactly 36 bytes here; eight more broke dpkg's stack.)
+        return give(settings, req == 0x5401 ? 36 : 44);
+    case 0x5402: case 0x5403: case 0x5404: case 0x402C542B: case 0x402C542C: case 0x402C542D: {
+        const bool two = req > 0x5404;
+        if (!sr_get_termios(tty, settings, sizeof settings)) return -5;
+        if (!take(settings, two ? 44 : 36)) return -14;
+        terminal_speeds(settings);
+        return sr_set_termios(tty, settings, sizeof settings, req == 0x5404 || req == 0x402C542D) ? 0 : -5;
+    }
+    case 0x5409: case 0x5425: case 0x5427: case 0x5428: return 0; // all is sent already; a break nobody hears
+    case 0x540A: return sr_flow(tty, master, arg);
+    case 0x540B: // Output already in the peer's input ring has been sent: only the input is left.
+        if (arg > 2) return -22;
+        return arg == 1 || sr_flush_input(tty, master) ? 0 : -9;
+    case 0x540E: { // TIOCSCTTY
+        const uint32_t how = f.flags & 3u;
+        return terminal_take(me, tty, arg == 1, how == 0 || how == 2);
+    }
+    case 0x5422: return master ? -25 : terminal_leave(me, tty); // TIOCNOTTY
+    case kTiocspgrp:
+        if (!take(&number, sizeof number)) return -14;
+        return number < 0 ? -22 : terminal_set_group(me, tty, number);
+    case 0x540F: case 0x5429: { // TIOCGPGRP, TIOCGSID
+        uint32_t answer = 0;
+        const int64_t no = terminal_ask(me, tty, master, req == 0x5429, &answer);
+        return no != 0 ? no : give(&answer, sizeof answer);
+    }
+    case 0x5413: case 0x5414: { // TIOCGWINSZ, TIOCSWINSZ
+        RelaySize size;
+        static_assert(sizeof size == 8);
+        if (req == 0x5413) return sr_size(tty, &size) ? give(&size, sizeof size) : -5;
+        if (!take(&size, sizeof size)) return -14;
+        return sr_size(tty, nullptr, &size) ? 0 : -5;
+    }
+    case 0x541B: // FIONREAD
+        number = sr_queued(tty, master);
+        return number < 0 ? number : give(&number, sizeof number);
+    case 0x5411: // TIOCOUTQ: a pty hands on at once what is written to it
+    case 0x5424: // TIOCGETD: N_TTY
+        return give(&number, sizeof number);
+    case 0x5412: { // TIOCSTI: as if it had been typed; the way out of a su or a sandbox
+        uint8_t c = 0;
+        if (((me->cap_eff >> kCapSysAdmin) & 1u) == 0) return -5;
+        return take(&c, 1) ? (sr_master_write(tty, &c, 1), 0) : -14;
+    }
+    default: break;
+    }
+    if (!master) return req == 0x5441 ? -5 : -25; // -EIO, -ENOTTY
+    switch (req) {
+    case 0x80045430: return give(&tty, sizeof tty); // TIOCGPTN: which /dev/pts/N
+    case 0x40045431: return take(&number, sizeof number) ? (sr_set_slave_locked(tty, number != 0), 0) : -14; // TIOCSPTLCK
+    case 0x80045439: // TIOCGPTLCK
+        number = sr_slave_locked(tty) ? 1 : 0;
+        return give(&number, sizeof number);
+    case 0x5441: { // TIOCGPTPEER: the other side without a name (glibc's openpty())
+        if (sr_open_slave(tty) < 0) return -5;
+        Genten peer;
+        peer.kind = FdKind::pty_slave;
+        peer.sock_idx = tty;
+        genten_opened(peer, static_cast<uint32_t>(arg));
+        const int fd = linux_install_fd(me, peer, (arg & kOpenCloexec) != 0);
+        if (fd >= 0 && (arg & 0x100u) == 0) (void)terminal_take(me, tty, false, true);
+        return fd;
+    }
+    default: return -25;
+    }
+}
+
+// chmod(), or without `mode` chown(). (Only terminals keep what they are given.)
+static bool new_owners(const Esper *me, uint32_t *uid, uint32_t *gid);
+static int64_t device_change(Esper *me, const Device &d, const uint32_t *mode, uint32_t uid, uint32_t gid) {
+    if (mode == nullptr && !new_owners(me, &uid, &gid)) return -22;
+    if (d.tty != kNoTerminal) return terminal_change(me, d.tty, mode, uid, gid);
+    if (d.leads != nullptr && mode != nullptr) return -95; // -EOPNOTSUPP: a link has none of its own
+    LateranEntry st = {};
+    uint32_t rdev = 0;
+    (void)device_entry(d, &st, &rdev);
+    const Visitor v = visitor(me);
+    return (mode != nullptr ? church_owns(v, st) : church_may_chown(v, st, uid, gid)) ? 0 : -1; // -EPERM
+}
+
+// walk_to(), and to a device: `d` says which. A device is not the file system's either:
+// `section` is left.
+static int64_t walk_to_device(Esper *me, LateranSection &section, Route &way, Last how, Found *found, Device *d,
+                              const Visitor *as = nullptr, Behind *behind = nullptr) {
+    Behind own;
+    Behind &what = behind != nullptr ? *behind : own;
+    *d = Device{};
+    const int64_t no = walk_to(me, section, way, how, found, as, &what);
+    if (no != 0) return no;
+    if (what.any()) {
+        if (!device_kind(what.f().kind)) return behind != nullptr ? 0 : -20;
+        (void)device_of(what.f(), d);
+        what.drop();
+        found->place = Place(); // (it was not found in /proc, where the link is)
+        return 0;
+    }
+    if (device_at(me, *found, d)) section.leave();
+    return 0;
+}
+
+// AT_EMPTY_PATH and no name: what the descriptor has open is meant, or, with AT_FDCWD,
+// the working directory.
+static bool names_itself(Esper *me, uint64_t path_va, uint64_t flags) {
+    char first = 1;
+    return (flags & 0x1000u) != 0 && pr2_copy_from_user(me, path_va, &first, 1) && first == 0;
+}
+
+// Mounted read-only, or the whole file system is? (So is the disk once it has not taken something: [JohannsPen]. What is
+// in an overlay is taken to be there.)
+static bool on_disk(const Place &p) { return p.layered || p.at.fs == kLateranHandleExt2 || p.up.fs == kLateranHandleExt2; }
+static bool read_only(const Place &p) {
+    return (mount_of(p.mount).flags & (kMountReadOnly | kMountSuper)) != 0 || (pen_failed() && on_disk(p));
+}
+// May anything be changed there now? 0, -EROFS, or kDiskLater.
+static int64_t can_change(const Place &p) { return read_only(p) ? -30 : on_disk(p) && pen_crowded() ? kDiskLater : 0; }
+
+// fchmod() and fchown(), and what fchmodat2() and fchownat() do to a descriptor itself:
+// one that is only a name (O_PATH) will do for them.
+static int64_t chmod_file(Esper *me, const Genten &f, uint32_t mode) {
+    LateranSection section;
+    LateranEntry st = {};
+    if (!linux_file_stat(f, &st, &section)) return -2;
+    if ((st.mode & 0170000u) == 0120000u) return -95; // -EOPNOTSUPP: nobody sets a link's
+    if (const int64_t no = can_change(f.place); no != 0) return no;
+    // Only the owner (or CAP_FOWNER) sets a file's mode.
+    if (!church_owns(visitor(me), st)) return -1; // -EPERM
+    return linux_file_chmod(f, church_mode(visitor(me), st, mode));
+}
+// Who is meant by the numbers of a chown(); -1: it stays as it is. False: that is nobody in
+// the caller's user namespace.
+static bool new_owners(const Esper *me, uint32_t *uid, uint32_t *gid) {
+    return (*uid == ~0u || linux_id_meant(me, *uid, false, uid)) && (*gid == ~0u || linux_id_meant(me, *gid, true, gid));
+}
+static int64_t chown_file(Esper *me, const Genten &f, uint32_t uid, uint32_t gid) {
+    LateranSection section;
+    LateranEntry st = {};
+    if (!linux_file_stat(f, &st, &section)) return -2;
+    if (const int64_t no = can_change(f.place); no != 0) return no;
+    if (!new_owners(me, &uid, &gid)) return -22;
+    if (!church_may_chown(visitor(me), st, uid, gid)) return -1; // -EPERM
+    const int64_t no = linux_file_chown(f, uid, gid);
+    const uint32_t left = church_mode_touched(st);
+    return no == 0 && left != (st.mode & 07777u) && (st.mode & 0170000u) == 0100000u ? linux_file_chmod(f, left) : no;
+}
+static int64_t chmod_open(Esper *me, uint64_t fd, uint32_t mode, bool path_only) {
+    ScopedFdLease lease;
+    if (!lease.acquire(me, static_cast<uint32_t>(fd))) return -9; // -EBADF
+    const Genten &f = *lease.file;
+    if (Device d; device_of(f, &d)) return device_change(me, d, &mode, 0, 0);
+    if (f.kind == FdKind::unix_sock) { // (and the file bind() makes for it gets this mode)
+        inc_set_mode(f.sock_idx, mode);
+        return 0;
+    }
+    if (f.kind != FdKind::file || (!path_only && f.name_only())) return -9;
+    const int64_t no = chmod_file(me, f, mode);
+    if (no == 0) kazakiri_through(f, IN_ATTRIB);
+    return no;
+}
+static int64_t chown_open(Esper *me, uint64_t fd, uint32_t uid, uint32_t gid, bool path_only) {
+    ScopedFdLease lease;
+    if (!lease.acquire(me, static_cast<uint32_t>(fd))) return -9; // -EBADF
+    const Genten &f = *lease.file;
+    if (Device d; device_of(f, &d)) return device_change(me, d, nullptr, uid, gid);
+    if (f.kind != FdKind::file || (!path_only && f.name_only())) return -9;
+    const int64_t no = chown_file(me, f, uid, gid);
+    if (no == 0 && (uid != ~0u || gid != ~0u)) kazakiri_through(f, IN_ATTRIB);
+    return no;
+}
+
+// [KillPoint] open() of what one of /proc's links leads to: a new open file of the same thing,
+// with a position and flags of its own (Linux do_open(), after the jump). A socket cannot be
+// opened again, nor what else has no file at all.
+static int64_t open_behind(Esper *me, uint64_t *frame, Behind &behind, uint32_t flags, uint32_t want) {
+    const Genten &f = behind.f();
+    const uint32_t acc = flags & 3u;
+    const bool shut = (flags & kOpenCloexec) != 0;
+    const Visitor v = visitor(me);
+    LateranEntry st = {};
+    if ((flags & 0x4000u /*O_DIRECTORY*/) != 0) return -20;
+    if (f.kind == FdKind::nsfd) { // what setns() takes; everybody may have it who has come this far
+        st.mode = 0100444u;
+        if (!church_may(v, st, want)) return -13;
+        Genten opened;
+        opened.kind = FdKind::nsfd;
+        opened.pipe_idx = f.pipe_idx;
+        opened.sock_idx = f.sock_idx;
+        genten_opened(opened, flags);
+        return linux_install_fd(me, opened, shut);
+    }
+    if ((f.kind != FdKind::pipe_read && f.kind != FdKind::pipe_write) || (flags & kOpenPath) != 0) return -6; // -ENXIO
+    if (acc == 3) return -22;
+    LateranHandle file;
+    if (windowless_file(f.pipe_idx, &file)) { // a FIFO: as by its name
+        if (!lateran_handle_stat(file, &st) || !church_may(v, st, want)) {
+            lateran_handle_close(file);
+            return -13;
+        }
+        // Until the other side comes this call may sleep, and then nobody comes back to let go
+        // of what is held here.
+        const Place at = f.place;
+        behind.drop();
+        return linux_fifo_begin(me, frame, file, at, flags);
+    }
+    // A pipe without a name belongs to whoever made it, and an end of it is there at once:
+    // `cmd <(other)` opens /dev/fd/63.
+    st.uid = aiwass_at(f.pipe_idx)->uid;
+    st.gid = aiwass_at(f.pipe_idx)->gid;
+    st.mode = 0010600u;
+    if (!church_may(v, st, want)) return -13;
+    Genten end;
+    end.kind = acc != 1 ? FdKind::pipe_read : FdKind::pipe_write;
+    end.pipe_both = acc == 2;
+    end.pipe_idx = f.pipe_idx;
+    end.writable = acc != 0;
+    genten_opened(end, flags);
+    aiwass_open(f.pipe_idx, acc != 1, acc != 0);
+    (void)item_ring(Thing::pipe, f.pipe_idx, kHearOpen | kHearIn | kHearOut);
+    return linux_install_fd(me, end, shut);
+}
+
+// The contents or the owner of `abs` have changed: a program loses its set-id bits, unless
+// `me` may keep them (CAP_FSETID; a change of owner takes them from everybody: nullptr).
+static void drop_set_ids(Esper *me, const char *abs, const LateranEntry &st) {
+    const uint32_t left = church_mode_touched(st);
+    if (left == (st.mode & 07777u) || (me != nullptr && visitor(me).can(kCapFsetid)) ||
+        (st.mode & 0170000u) != 0100000u) return;
+    (void)lateran_chmod(abs, left);
+}
+
+// Make `dir` the working directory of the caller, or the root. What it is called by then is
+// of no importance, and what is mounted over it or removed later does not lead anybody out of it.
+static int64_t go_to(Esper *me, Route &way, bool root) {
+    Found found;
+    LateranSection section;
+    int64_t no = walk_to(me, section, way, Last::follow, &found);
+    if (no != 0) return no;
+    if (!found.there) return -2;
+    if (!found.st.is_dir) return -20;
+    const Visitor v = visitor(me);
+    if (!church_may(v, found.st, kMayExec)) return -13; // -EACCES
+    if (root && !v.can(kCapSysChroot)) return -1;       // -EPERM
+    section.enter();
+    if (!place_hold(found.place)) return -12;
+    Place &mine = root ? esper_fs(me).root : esper_fs(me).cwd;
+    Place was = mine;
+    mine = found.place;
+    place_drop(&was);
+    return 0;
+}
+
+// getcwd(): what the working directory is called from the caller's root on.
+static int64_t linux_getcwd(Esper *me, uint64_t buf_va, uint64_t size) {
+    constexpr char kNotBelow[] = "(unreachable)";
+    constexpr uint32_t kBefore = sizeof(kNotBelow) - 1;
+    char text[kBefore + 4096];
+    bool below = false, gone = false;
+    int64_t n = 0;
+    {
+        LateranSection section;
+        const FsState &fs = esper_fs(me);
+        n = place_name(fs.cwd, fs.root, text + kBefore, 4096, &below, &gone);
+    }
+    if (gone) return -2; // -ENOENT: it was removed
+    if (n < 0) return n;
+    const char *from = text + kBefore;
+    ++n; // (with the NUL)
+    if (!below) { // (fchdir() out of the jail; umount -l)
+        for (uint32_t i = 0; i < kBefore; ++i) text[i] = kNotBelow[i];
+        from = text;
+        n += kBefore;
+    }
+    if (size < static_cast<uint64_t>(n)) return -34; // -ERANGE
+    return pr2_copy_to_user(me, buf_va, from, static_cast<uint64_t>(n)) ? n : -14;
+}
+
+// ---- new names -------------------------------------------------------------------
+// Nothing is there yet that `at` says. May the caller make it (Linux filename_create(),
+// may_create())? The upper layer of an overlay has its directory then. 0 or the errno.
+static int64_t may_be_made(Esper *me, Found &at) {
+    // (Root's mkdir in /proc used to make a directory on the disk that nobody saw again.)
+    if (procfs_path(at.abs)) return at.abs[1] == 's' ? -1 : -2;     // -EPERM, -ENOENT
+    int64_t no = can_change(at.place);
+    if (no != 0) return no;
+    if (at.place.numbered() && at.dir.nlink == 0) return -2;        // in a directory that was removed
+    no = church_names(visitor(me), at.dir, at.abs, /*removing=*/false);
+    return no != 0 ? no : overlay_raise(at.overlay, at.abs, /*itself=*/false);
+}
+static int64_t walk_to_new(Esper *me, LateranSection &section, Route &way, Found *to, bool dir = false) {
+    const int64_t no = walk_to(me, section, way, Last::name, to);
+    if (no != 0) return no;
+    if (to->leaf != Leaf::name || to->there) return -17; // -EEXIST
+    if (to->slash && !dir) return -2; // a directory was meant, and there is none
+    return may_be_made(me, *to);
+}
+
+// What is made from now on, up to lateran_reset_create(), is the caller's and gets `mode`, less
+// the bits of their umask. In a set-group-ID directory it is of the directory's group, and
+// a new directory in there is one, too (inode_init_owner()).
+static void begin_making(Esper *me, const LateranEntry &dir, uint32_t mode, bool makes_dir = false) {
+    const Visitor v = visitor(me);
+    const bool passes = (dir.mode & 02000u) != 0;
+    mode &= (makes_dir ? 01777u : 07777u) & ~esper_fs(me).umask;
+    if (passes && makes_dir) mode |= 02000u;
+    if (passes && !makes_dir && (mode & 02010u) == 02010u && !church_group(v, dir.gid) && !v.can(kCapFsetid)) mode &= ~02000u;
+    lateran_set_create(v.uid, passes ? dir.gid : v.gid, mode);
+}
+
+// An empty file, a FIFO, or the file that is the name of a socket, where may_be_made() has said yes.
+static int64_t make_file(Esper *me, Found *at, uint32_t mode) {
+    const uint32_t type = mode & kTypeMask;
+    const bool node = type == kTypeFifo || type == kTypeSock;
+    begin_making(me, at->dir, mode);
+    int64_t no = node ? lateran_mknod(at->abs, type).no : lateran_write_file(at->abs, "", 0);
+    lateran_reset_create();
+    if (no >= 0) no = lateran_stat_nofollow(at->abs, &at->st) ? 0 : -5;
+    if (no != 0) return no;
+    at->there = true;
+    if (at->place.up.fs != 0) at->place.at = at->st.handle;
+    return 0;
+}
+
+static int64_t linux_mknod(Esper *me, int64_t dirfd, uint64_t path_va, uint32_t mode) {
+    // A FIFO (mkfifo() is this), an empty regular file, or a socket's file that no socket has.
+    // Device nodes are not something this kernel has: EPERM, as for a caller without the privilege.
+    const uint32_t type = mode & kTypeMask;
+    if (type != 0 && type != kTypeFile && type != kTypeFifo && type != kTypeSock)
+        return type == 0020000u || type == 0040000u || type == 0060000u ? -1 : -22;
+    Route way(me, dirfd, path_va);
+    Found at;
+    LateranSection section;
+    int64_t no = walk_to_new(me, section, way, &at);
+    if (no == 0) no = make_file(me, &at, mode);
+    if (no == 0) kazakiri_notify(at, IN_CREATE);
+    return no;
+}
+
+static int64_t linux_mkdir(Esper *me, int64_t dirfd, uint64_t path_va, uint32_t mode) {
+    Route way(me, dirfd, path_va);
+    Found at;
+    LateranSection section;
+    int64_t no = walk_to_new(me, section, way, &at, /*dir=*/true);
+    if (no != 0) return no;
+    begin_making(me, at.dir, mode, /*makes_dir=*/true);
+    no = lateran_mkdir(at.abs).no;
+    lateran_reset_create();
+    if (no != 0) return no;
+    overlay_new_dir(at.overlay, at.abs);
+    kazakiri_notify(at, IN_CREATE | IN_ISDIR);
+    return 0;
+}
+
+static int64_t linux_symlink(Esper *me, uint64_t target_va, int64_t dirfd, uint64_t path_va) {
+    // (What it says is kept as it is: nobody looks now whether it leads anywhere.)
+    char target[4096];
+    const int64_t n = linux_copy_text(me, target_va, target, sizeof(target));
+    if (n <= 0) return n == 0 ? -2 : n; // -ENOENT: a link to nothing
+    Route way(me, dirfd, path_va);
+    Found at;
+    LateranSection section;
+    int64_t no = walk_to_new(me, section, way, &at);
+    if (no != 0) return no;
+    begin_making(me, at.dir, 0777u);
+    no = static_cast<uint64_t>(n) >= lateran_link_max(at.abs) ? -36 : lateran_symlink(target, at.abs).no;
+    lateran_reset_create();
+    if (no == 0) kazakiri_notify(at, IN_CREATE);
+    return no;
+}
+
+// ---- unlink(), rename(), link() ----------------------------------------------------
+static int64_t linux_unlink(Esper *me, int64_t dirfd, uint64_t path_va, uint64_t flags) {
+    if ((flags & ~0x200ull) != 0) return -22;
+    const bool want_dir = flags != 0; // AT_REMOVEDIR: rmdir()
+    Route way(me, dirfd, path_va);
+    Found at;
+    LateranSection section;
+    int64_t no = walk_to(me, section, way, Last::name, &at);
+    if (no != 0) return no;
+    if (at.leaf != Leaf::name) // "/", "x/." and "x/.." are no names
+        return !want_dir ? -21 : at.leaf == Leaf::dot ? -22 : at.leaf == Leaf::dotdot ? -39 : -16;
+    if (no = can_change(at.place); no != 0) return no;
+    if (!at.there) return -2;
+    const bool is_dir = at.st.is_dir;
+    if (!want_dir && at.slash) return is_dir ? -21 : -20;
+    // Removing a name changes its directory: write + search permission there, and in a
+    // sticky directory the entry must be the caller's own.
+    if (no = church_names(visitor(me), at.dir, at.abs, /*removing=*/true); no != 0) return no;
+    // rmdir() on something else MUST fail with ENOTDIR and unlink() on a directory with
+    // EISDIR: dpkg asks rmdir(tmp.ci/control) in order to learn that this is a file. Once it
+    // was simply removed.
+    if (want_dir != is_dir) return want_dir ? -20 : -21;
+    if (at.covered) return -16;            // -EBUSY: something is mounted there
+    if (procfs_path(at.abs)) return -1;    // -EPERM
+    KazakiriLast last(at);
+    if (at.overlay >= 0) no = overlay_remove(at.overlay, at.abs, is_dir);
+    // (dpkg goes on with what is in a directory only if that is what it is told: ENOTEMPTY.)
+    else no = lateran_unlink(at.abs).no;
+    if (no != 0) return no;
+    mounts_lift(at.place); // (in other mount namespaces)
+    // In the order of Linux: who watches the thing itself hears of it first.
+    if (!is_dir) kazakiri_itself(at, IN_ATTRIB);
+    last.let_go();
+    kazakiri_notify(at, IN_DELETE | (is_dir ? IN_ISDIR : 0u));
+    return 0;
+}
+
+// The two ends of a rename(), before the file system is asked (Linux do_renameat2()).
+static int64_t rename_refused(const Found &from, const Found &to, uint32_t flags) {
+    if (from.place.mount != to.place.mount) return -18;                               // -EXDEV
+    if (from.leaf != Leaf::name) return -16;                                          // -EBUSY
+    if (to.leaf != Leaf::name) return flags == kRenameNoReplace ? -17 : -16;
+    if (const int64_t no = can_change(from.place); no != 0) return no;
+    if (procfs_path(from.abs)) return from.there ? -1 : -2;
+    return 0;
+}
+
+// A rename within an overlay is one within its upper layer. The files of a lower one are
+// brought up first and leave a mark; a directory of a lower one is not moved (-EXDEV: mv
+// copies it).
+static int64_t overlay_move(Esper *me, LateranRename &move, Found &from, Found &to) {
+    if (move.flags == kRenameExchange) return -22;
+    if (!from.there) return -2;
+    const bool dir = from.st.is_dir;
+    uint32_t n = 0;
+    while (from.place.text[n] != 0 && from.place.text[n] == to.place.text[n]) ++n;
+    const char a = from.place.text[n], b = to.place.text[n];
+    // (In the order of LateranRename::check().)
+    if (to.there && move.flags == kRenameNoReplace) return -17;
+    if (!dir && (move.old_slash || move.new_slash)) return -20;
+    if (dir && a == 0 && b == '/') return -22; // a directory into itself
+    if (to.there && a == '/' && b == 0) return -39;
+    if (a == b) return 0;
+    const Visitor v = visitor(me);
+    int64_t no = church_names(v, from.dir, from.abs, /*removing=*/true);
+    if (no == 0) no = church_names(v, to.dir, to.abs, to.there);
+    if (no == 0 && to.there && to.st.is_dir != dir) no = dir ? -20 : -21;
+    if (no == 0 && move.busy) no = -16;
+    if (no == 0 && dir && overlay_lower(from.overlay, from.abs)) no = -18;
+    if (no == 0 && folios_missed()) no = -5;
+    if (no != 0) return no;
+    const FoliosOnTheSpot here; // (from now on: that is several operations, one after the other)
+    if (to.there && to.st.is_dir) no = overlay_remove(to.overlay, to.abs, /*dir=*/true);
+    if (no == 0) no = overlay_raise(from.overlay, from.abs, /*itself=*/true);
+    if (no == 0) no = overlay_raise(to.overlay, to.abs, /*itself=*/false);
+    if (no == 0) no = lateran_rename(move);
+    if (no != 0 || !move.moved) return no;
+    if (dir) overlay_new_dir(to.overlay, to.abs);
+    return overlay_moved(from.overlay, from.abs);
+}
+
+static int64_t linux_rename(Esper *me, int64_t from_dir, uint64_t from_va, int64_t to_dir, uint64_t to_va, uint32_t flags) {
+    if (flags != 0 && flags != kRenameNoReplace && flags != kRenameExchange) return -22;
+    Route old_way(me, from_dir, from_va), new_way(me, to_dir, to_va, 1);
+    Found from, to;
+    LateranRename move{from.abs, to.abs, flags, false, false, me, dir_change_denied};
+    {
+        // (If the second way comes by a link of /proc the file system is let go in between. As on
+        // Linux, where nobody holds it on the way: what counts is what lateran_rename() finds
+        // under those names in these directories.)
+        LateranSection section;
+        int64_t no = walk_to(me, section, old_way, Last::name, &from);
+        if (no != 0) return no;
+        section.enter();
+        if (no = walk_to(me, section, new_way, Last::name, &to); no != 0) return no;
+        section.enter();
+        if (no = rename_refused(from, to, flags); no != 0) return no;
+        move.old_slash = from.slash;
+        move.new_slash = to.slash;
+        move.busy = from.covered || to.covered; // a mount point stays, and nothing takes its place
+        KazakiriLast last(to);
+        no = from.overlay >= 0 ? overlay_move(me, move, from, to) : lateran_rename(move);
+        if (no != 0 || !move.moved) return no;
+        // What is mounted on them in other namespaces goes along, or is gone with what was replaced.
+        if (flags != kRenameExchange && to.there) mounts_lift(to.place);
+        mounts_renamed(from.place, to.dir.handle, to.place.text);
+        if (flags == kRenameExchange) mounts_renamed(to.place, from.dir.handle, from.place.text);
+        // (Linux fsnotify_move().)
+        const auto tell = [](const Found &old_name, const Found &new_name, bool is_dir, bool replaced) {
+            const uint32_t dir = is_dir ? IN_ISDIR : 0u, cookie = kazakiri_any() ? kazakiri_cookie() : 0;
+            kazakiri_notify(old_name, IN_MOVED_FROM | dir, cookie);
+            kazakiri_notify(new_name, IN_MOVED_TO | dir, cookie);
+            if (replaced) kazakiri_itself(new_name, IN_ATTRIB | (new_name.st.is_dir ? IN_ISDIR : 0u));
+            kazakiri_itself(old_name, IN_MOVE_SELF);
+        };
+        const bool replaced = flags != kRenameExchange && to.there;
+        tell(from, to, move.is_dir, replaced);
+        if (flags == kRenameExchange) tell(to, from, move.other_dir, false);
+        if (replaced) last.let_go();
+        // (What goes by its path goes by another one now.)
+        if (kazakiri_any() && !from.place.numbered()) kazakiri_moved(kazakiri_key(from.place), kazakiri_key(to.place));
+    }
+    return 0;
+}
+
+static int64_t linux_link(Esper *me, int64_t from_dir, uint64_t from_va, int64_t to_dir, uint64_t to_va, uint32_t flags) {
+    constexpr uint32_t kFollow = 0x400, kEmptyPath = 0x1000;
+    if ((flags & ~(kFollow | kEmptyPath)) != 0) return -22;
+    // (No name and AT_EMPTY_PATH: a file that has none yet cannot be given one here. -ENOENT.)
+    Route old_way(me, from_dir, from_va), new_way(me, to_dir, to_va, 1);
+    Found from, to;
+    LateranSection section;
+    int64_t no = walk_to(me, section, old_way, (flags & kFollow) != 0 ? Last::follow : Last::stay, &from);
+    if (no != 0) return no;
+    section.enter();
+    if (no = walk_to(me, section, new_way, Last::name, &to); no != 0) return no;
+    section.enter();
+    if (from.made != nullptr || procfs_path(from.abs)) return !from.there ? -2 : from.place.mount != to.place.mount ? -18 : -1;
+    LateranLink link{from.abs, to.abs, to.slash, me, dir_change_denied};
+    // (Two names for one file have to be in one layer. What is wrong with the names
+    // lateran_link() says.)
+    if (from.there && !to.there && !to.slash && to.leaf == Leaf::name) {
+        if (from.place.mount != to.place.mount) return -18; // -EXDEV
+        if (no = may_be_made(me, to); no != 0) return no;
+        if (from.st.nlink == 0) return -2;                  // it was removed
+        if (!from.st.is_dir && (no = overlay_raise(from.overlay, from.abs, /*itself=*/true)) != 0) return no;
+    }
+    if (no = lateran_link(link); no != 0) return no;
+    if (to.place.up.fs != 0) to.place.at = from.st.handle;
+    kazakiri_itself(from, IN_ATTRIB);
+    kazakiri_notify(to, IN_CREATE);
+    return 0;
+}
+
+// ---- [Pilgrimage] mount(), umount2() and namespaces ---------------------------------
+// Where a mount call is about. It stays that one for as long as this is there, whatever
+// somebody else does to the names in between.
+struct Spot : Found {
+    bool held = false;
+    Spot() = default;
+    Spot(const Spot &) = delete;
+    ~Spot() {
+        if (!held) return;
+        LateranSection section;
+        place_drop(&place);
+    }
+};
+// The end of the way, for a mount, a mount's source, a layer: 0, -ENOENT, -EACCES, ...
+static int64_t spot_of(Esper *me, Route &way, Spot *spot) {
+    LateranSection section;
+    if (const int64_t no = walk_to(me, section, way, Last::follow, spot); no != 0) return no;
+    if (!spot->there) return -2;
+    section.enter();
+    spot->held = place_hold(spot->place);
+    return spot->held ? 0 : -12;
+}
+
+// The next of the options "a,b=c,...", cut out of `*rest`. `value`: nullptr if it has none.
+static bool next_option(char **rest, const char **name, const char **value) {
+    char *p = *rest;
+    while (*p == ',') ++p;
+    *name = p;
+    *value = nullptr;
+    if (*p == 0) return false;
+    for (; *p != 0 && *p != ','; ++p)
+        if (*p == '=' && *value == nullptr) {
+            *p = 0;
+            *value = p + 1;
+        }
+    if (*p != 0) *p++ = 0;
+    *rest = p;
+    return true;
+}
+
+// All of `s` as a number.
+static bool whole_number(const char *s, uint32_t base, uint32_t *out) {
+    if (s == nullptr || *s == 0) return false;
+    uint32_t n = 0;
+    for (; *s != 0; ++s) {
+        const uint32_t digit = static_cast<uint32_t>(*s - '0');
+        if (digit >= base || n > (~0u - digit) / base) return false;
+        n = n * base + digit;
+    }
+    *out = n;
+    return true;
+}
+
+// So much of something, "512", "0x200", "10m" (Linux memparse()): what follows is `*rest`.
+static uint64_t some_amount(const char *s, const char **rest) {
+    uint32_t base = 10;
+    if (*s == '0') {
+        base = 8;
+        if ((s[1] | 0x20) == 'x') base = 16, s += 2;
+    }
+    uint64_t n = 0;
+    for (;; ++s) {
+        const char c = static_cast<char>(*s | 0x20);
+        const uint32_t digit = *s >= '0' && *s <= '9' ? static_cast<uint32_t>(*s - '0') : c >= 'a' && c <= 'f' ? static_cast<uint32_t>(c - 'a') + 10 : 99;
+        if (digit >= base) break;
+        n = n * base + digit;
+    }
+    constexpr char kUnits[] = "kmgtpe";
+    for (uint32_t i = 0; *s != 0 && kUnits[i] != 0; ++i)
+        if ((*s | 0x20) == kUnits[i]) {
+            n <<= 10 * (i + 1);
+            ++s;
+            break;
+        }
+    *rest = s;
+    return n;
+}
+
+// What a tmpfs is to be like (Linux shmem_parse_one()). False: something else was asked for.
+struct TmpfsAsked {
+    uint32_t mode, uid, gid;
+    TestamentMost most;
+};
+static bool tmpfs_options(char *options, TmpfsAsked *asked) {
+    // (These have to do with things that there are none of here.)
+    static const char *const kOther[] = {"huge", "mpol", "noswap", "inode32", "inode64"};
+    for (const char *name, *value; next_option(&options, &name, &value);) {
+        const char *rest = "";
+        bool good = false;
+        if (str_eq(name, "mode")) {
+            good = whole_number(value, 8, &asked->mode);
+        } else if (str_eq(name, "uid")) {
+            good = whole_number(value, 10, &asked->uid);
+        } else if (str_eq(name, "gid")) {
+            good = whole_number(value, 10, &asked->gid);
+        } else if (value != nullptr && str_eq(name, "size")) {
+            uint64_t n = some_amount(value, &rest);
+            if (*rest == '%') { // of the memory
+                ++rest;
+                n = n * tree_diagram_total_pages() * 4096 / 100;
+            }
+            asked->most.pages = n / 4096 + (n % 4096 != 0);
+            good = *rest == 0;
+        } else if (value != nullptr && str_eq(name, "nr_blocks")) {
+            asked->most.pages = some_amount(value, &rest);
+            good = *rest == 0 && asked->most.pages >> 51 == 0;
+        } else if (value != nullptr && str_eq(name, "nr_inodes")) {
+            asked->most.inodes = some_amount(value, &rest);
+            good = *rest == 0;
+        }
+        for (const char *other : kOther) good = good || str_eq(name, other);
+        if (!good) return false;
+    }
+    return true;
+}
+
+static int64_t mount_new_tmpfs(Esper *me, const Spot &at, char *options, uint32_t flags, const char *source) {
+    TmpfsAsked asked = {01777u, me->fsuid_eff(), me->fsgid_eff(), testament_usual()};
+    if (!tmpfs_options(options, &asked)) return -22;
+    if (!at.st.is_dir) return -20;
+    LateranSection section;
+    return mount_tmpfs(me->mount_ns, at.place, asked.mode & 07777u, asked.uid, asked.gid, asked.most, flags, source);
+}
+
+// mount -o remount,size=...: it may have more or less from now on. (The rest of what can be said
+// about a tmpfs is for a new one.)
+static int64_t remount_tmpfs(uint32_t root, char *options) {
+    TmpfsAsked asked = {};
+    TestamentUse now;
+    if (!testament_use(root, &now)) return -22;
+    asked.most = now.most;
+    return tmpfs_options(options, &asked) && testament_limit(root, asked.most) ? 0 : -22;
+}
+
+static int64_t mount_new_overlay(Esper *me, const Spot &at, char *options, uint32_t flags, const char *source) {
+    const char *lower = nullptr, *upper = nullptr, *work = "";
+    for (const char *name, *value; next_option(&options, &name, &value);) {
+        if (str_eq(name, "lowerdir")) lower = value;
+        if (str_eq(name, "upperdir")) upper = value;
+        if (str_eq(name, "workdir") && value != nullptr) work = value; // (none is needed here)
+    }
+    OverlayLayers dirs;
+    Spot spots[4]; // (they stay what they are until the overlay has them)
+    const auto keep = [](const char *text, char *to) {
+        uint32_t n = 0;
+        for (; text[n] != 0 && n + 1 < kMountPath; ++n) to[n] = text[n];
+        to[n] = 0;
+        return text[n] == 0;
+    };
+    // (A layer is where the file systems have it: a directory that is this one whatever it is
+    // called later.)
+    const auto layer = [&](const char *text, char *to, char *name, bool changes) -> int64_t {
+        Spot &p = spots[changes ? 3 : dirs.n_lower];
+        Route way(me, text, 1);
+        if (const int64_t no = spot_of(me, way, &p); no != 0) return no;
+        if (!p.st.is_dir || p.place.layered || procfs_path(p.abs) || (changes && read_only(p.place))) return -22;
+        (void)keep(text, name);
+        return keep(p.abs, to) ? 0 : -36;
+    };
+    if (lower == nullptr) return -22;
+    for (const char *p = lower;; ++p) {
+        char one[kLateranPath];
+        uint32_t n = 0;
+        for (; *p != 0 && *p != ':' && n + 1 < sizeof(one); ++p) one[n++] = *p;
+        one[n] = 0;
+        if (n == 0 || dirs.n_lower == 3 || (*p != 0 && *p != ':')) return -22;
+        if (const int64_t no = layer(one, dirs.lower[dirs.n_lower], dirs.lower_name[dirs.n_lower], false); no != 0) return no;
+        ++dirs.n_lower;
+        if (*p != ':') break;
+    }
+    if (upper != nullptr) {
+        if (const int64_t no = layer(upper, dirs.upper, dirs.upper_name, true); no != 0) return no;
+        (void)keep(work, dirs.work_name);
+        dirs.has_upper = true;
+    }
+    if (!at.st.is_dir) return -20;
+    LateranSection section;
+    return mount_overlay(me->mount_ns, at.place, dirs, flags, source);
+}
+
+// mount(source, target, type, flags, options), by Linux's rules (path_mount()).
+static int64_t linux_mount(Esper *me, const uint64_t *frame) {
+    constexpr uint32_t kRemount = 0x20, kBind = 0x1000, kMove = 0x2000, kRec = 0x4000, kSilent = 0x8000,
+                       kSharing = 0x1E0000,                      // MS_UNBINDABLE, MS_PRIVATE, MS_SLAVE, MS_SHARED
+                       kTimes = 1024 | 2048 | 0x200000 | 0x1000000; // MS_NOATIME, NODIRATIME, RELATIME, STRICTATIME
+    char type[32], source[kLateranPath], options[4096];
+    const auto text = [&](uint64_t va, char *to, uint32_t cap) -> int64_t { // (nullptr: none)
+        to[0] = 0;
+        const int64_t n = va == 0 ? 0 : linux_copy_text(me, va, to, cap);
+        return n == -36 ? -22 : n < 0 ? n : 0;
+    };
+    int64_t no = text(frame[2], type, sizeof(type));
+    if (no == -22) no = 0; // (a type with a longer name than any there is)
+    if (no == 0) no = text(frame[0], source, sizeof(source));
+    const bool tmpfs = str_eq(type, "tmpfs"), overlay = str_eq(type, "overlay");
+    if (no == 0) no = text(tmpfs || overlay || (frame[3] & kRemount) != 0 ? frame[4] : 0, options, sizeof(options));
+    if (no != 0) return no;
+    Spot at, from;
+    {
+        Route way(me, kAtFdCwd, frame[1]);
+        if (no = spot_of(me, way, &at); no != 0) return no;
+    }
+    const auto find_source = [&] {
+        Route way(me, source, 1);
+        return source[0] == 0 ? -22 : spot_of(me, way, &from);
+    };
+    if (!visitor(me).can(kCapSysAdmin)) return -1; // -EPERM
+    if (!lateran_pins_ready()) return -12;
+    uint32_t flags = static_cast<uint32_t>(frame[3]);
+    if ((flags & 0xFFFF0000u) == 0xC0ED0000u) flags &= 0xFFFFu; // MS_MGC_VAL, once needed
+    const int ns = me->mount_ns;
+    if ((flags & kRemount) != 0) {
+        LateranSection section;
+        const Mount &m = mount_of(at.place.mount);
+        if ((flags & kTimes) == 0) flags |= m.flags & (kMountNoAtime | kMountNoDirAtime);
+        if ((flags & kBind) == 0 && m.type == MountType::tmpfs && at.place == m.root)
+            if (no = remount_tmpfs(m.root.at.id, options); no != 0) return no;
+        return mount_change(at.place, flags, (flags & kBind) != 0);
+    }
+    if ((flags & (kBind | kSharing | kMove)) == 0 && type[0] == 0) return -22;
+    if ((flags & kSharing) != 0 && (flags & kBind) == 0) {
+        // (What is mounted in one namespace is never seen in another: they are all private.)
+        const uint32_t how = flags & ~(kRec | kSilent);
+        LateranSection section;
+        return (how & ~kSharing) != 0 || (how & (how - 1)) != 0 || !(at.place == mount_of(at.place.mount).root) ? -22 : 0;
+    }
+    if ((flags & (kBind | kMove)) != 0) {
+        if (no = find_source(); no != 0) return no;
+        LateranSection section;
+        return (flags & kBind) == 0 ? mount_move(at.place, from.place)
+             : from.st.is_dir != at.st.is_dir ? -20 : mount_bind(ns, at.place, from.place, (flags & kRec) != 0);
+    }
+    if (overlay) return mount_new_overlay(me, at, options, flags, source);
+    if (tmpfs) return mount_new_tmpfs(me, at, options, flags, source);
+    // What there is one of shows up in a second place (in the /proc of a chroot).
+    static constexpr struct {
+        const char *name;
+        MountType type;
+    } kOnlyOnes[] = {{"proc", MountType::proc}, {"sysfs", MountType::sys}, {"devpts", MountType::pts},
+                     {"cgroup2", MountType::groups}, {"cgroup", MountType::groups}, {"9p", MountType::host}};
+    for (const auto &one : kOnlyOnes) {
+        if (!str_eq(type, one.name)) continue;
+        if (!at.st.is_dir) return -20;
+        LateranSection section;
+        return mount_again(ns, at.place, one.type, flags, source[0] != 0 ? source : type);
+    }
+    if (str_eq(type, "devtmpfs")) { // the /dev that everything began with
+        if (!at.st.is_dir) return -20;
+        LateranSection section;
+        Place dev;
+        if (!place_dev(mounts_root(0), &dev) || dev.at.fs == 0) return -19;
+        return mount_again(ns, at.place, MountType::disk, flags, source[0] != 0 ? source : type, &dev);
+    }
+    // The disk is mounted, and there is no other.
+    if (!str_eq(type, "ext2") && !str_eq(type, "ext3") && !str_eq(type, "ext4")) return -19; // -ENODEV
+    no = find_source();
+    return no != 0 ? no : -15; // -ENOTBLK
+}
+
+// umount2(): what was mounted there last. With MNT_DETACH it goes even if it is in use, and
+// what is mounted in it goes, too; files that are open stay what they are.
+static int64_t linux_umount(Esper *me, uint64_t path_va, uint64_t flags) {
+    constexpr uint64_t kNoFollow = 8; // MNT_FORCE 1, MNT_DETACH 2, MNT_EXPIRE 4
+    if ((flags & ~15ull) != 0) return -22;
+    Route way(me, kAtFdCwd, path_va);
+    Found at;
+    LateranSection section;
+    const int64_t no = walk_to(me, section, way, (flags & kNoFollow) != 0 ? Last::stay : Last::follow, &at);
+    if (no != 0) return no;
+    if (!at.there) return -2;
+    if (!visitor(me).can(kCapSysAdmin)) return -1; // -EPERM
+    section.enter();
+    place_enter(&at.place); // "." may have something on top of it by now (Linux LOOKUP_MOUNTPOINT)
+    return mount_leave(me, at.place, static_cast<uint32_t>(flags & 7u));
+}
+
+// pivot_root(): the caller's root moves to `old_va`, and what is mounted at `new_va` takes its
+// place, for all who had it.
+static int64_t linux_pivot(Esper *me, uint64_t new_va, uint64_t old_va) {
+    if (!visitor(me).can(kCapSysAdmin)) return -1; // -EPERM
+    Route way(me, kAtFdCwd, new_va), old_way(me, kAtFdCwd, old_va, 1);
+    Found to, old;
+    LateranSection section;
+    int64_t no = walk_to(me, section, way, Last::follow, &to);
+    if (no == 0) no = !to.there ? -2 : !to.st.is_dir ? -20 : 0;
+    if (no != 0) return no;
+    section.enter();
+    no = walk_to(me, section, old_way, Last::follow, &old);
+    if (no == 0) no = !old.there ? -2 : !old.st.is_dir ? -20 : 0;
+    if (no != 0) return no;
+    section.enter();
+    return lateran_pins_ready() ? mount_pivot(me, to.place, old.place) : -12;
+}
+
+int64_t linux_new_namespaces(Esper *e, uint64_t flags) {
+    static int g_next_ipc_ns = 0, g_next_net_ns = 0, g_next_time_ns = 0;
+    const auto next = [](int *last) { return __atomic_add_fetch(last, 1, __ATOMIC_RELAXED); };
+    const int mount_ns = e->mount_ns, uts_ns = e->uts_ns, user_ns = e->user_ns, time_ns = e->time_ns;
+    int64_t no = 0;
+    if (no == 0 && (flags & 0x04000000u /*CLONE_NEWUTS*/) != 0 && !uts_unshare(e)) no = -12; // -ENOMEM
+    if (no == 0 && (flags & 0x10000000u /*CLONE_NEWUSER*/) != 0 && !metamorphose_apart(e)) no = -28; // -ENOSPC
+    if (no == 0 && (flags & 0x00000080u /*CLONE_NEWTIME*/) != 0) {
+        // CLOCK_MONOTONIC and _BOOTTIME there are what they were, until somebody writes to
+        // /proc/<pid>/timens_offsets.
+        e->time_ns = next(&g_next_time_ns);
+    }
+    // Process numbers: not the caller's own. Its children go there from now on, and the first one is
+    // number 1. (Not a second time before it has any: Linux create_pid_namespace().)
+    NumberSpace *births = nullptr;
+    if (no == 0 && (flags & kCloneNewPid) != 0) {
+        int why = -22;
+        if (e->births == &esper_space(*e)) births = number_space_new(*e->births, &why);
+        if (births == nullptr) no = why;
+    }
+    // Mounts: copies of those the caller has; from then on each has its own. (Last, because the
+    // working directory and the root go along.)
+    if (no == 0 && (flags & 0x00020000u /*CLONE_NEWNS*/) != 0) no = mounts_copy(e);
+    if (no != 0) {
+        e->mount_ns = mount_ns;
+        e->uts_ns = uts_ns;
+        e->user_ns = user_ns;
+        e->time_ns = time_ns;
+        number_space_drop(births);
+        return no;
+    }
+    if (births != nullptr) {
+        const uint64_t irq = anti_skill_lock_irqsave(g_esper_lock); // (/proc/<pid>/ns looks at it)
+        NumberSpace *const before = e->births;
+        e->births = births;
+        anti_skill_unlock_irqrestore(g_esper_lock, irq);
+        number_space_drop(before);
+    }
+    if (e->mount_ns != mount_ns) mounts_left(mount_ns);
+    // System V: there is nothing yet. What is in the old one is out of reach, also for what
+    // was to be undone there.
+    if ((flags & 0x08040000u /*CLONE_NEWIPC, CLONE_SYSVSEM*/) != 0) exterior_gone(*e);
+    if ((flags & 0x08000000u) != 0) {
+        const int before = e->ipc_ns;
+        e->ipc_ns = next(&g_next_ipc_ns);
+        exterior_left(before);
+    }
+    // Network: the sockets it opens from now on are isolated (external traffic is net_ns 0
+    // only) until a veth leads out.
+    if ((flags & 0x40000000u /*CLONE_NEWNET*/) != 0) e->net_ns = next(&g_next_net_ns);
+    return 0;
+}
+
+static bool socket_kind(FdKind k) {
+    return k == FdKind::socket || k == FdKind::unix_sock || k == FdKind::netlink;
+}
+
+// ---- open() ------------------------------------------------------------------------
+// openat(): a descriptor, an errno, or kFdParked (it waits at a FIFO).
+static int64_t linux_open(Esper *me, uint64_t *frame) {
+    constexpr uint32_t kCreate = 0x40, kExclusive = 0x80, kTruncate = kOpenTrunc, kDirectory = 0x4000, kNoFollow = 0x8000,
+                       kTmpfile = 0x400000;
+    uint32_t flags = static_cast<uint32_t>(frame[2]);
+    const uint32_t mode = static_cast<uint32_t>(frame[3]);
+    // O_PATH: a name for the file and nothing else. No other flag counts but these, and no
+    // permission on the file itself is asked for.
+    const bool path_only = (flags & kOpenPath) != 0;
+    if (path_only) flags &= kOpenPath | kDirectory | kNoFollow | kOpenCloexec;
+    // [Windowless] A replay of an open() that went to sleep waiting for the other side of a
+    // FIFO: it has its end already, whatever the name leads to by now.
+    if (Genten *const end = linux_file_kept(me); end != nullptr) return linux_fifo_wait(me, frame, *end, flags);
+    // The access mode is a number, not two bits: 3 is for neither reading nor writing (an
+    // ioctl) and asks for the right to do both. It used to pass for "write" with no question
+    // asked: open(path, 3) opened every file.
+    const uint32_t acc = flags & 3u;
+    const bool writable = acc == 1 || acc == 2, trunc = (flags & kTruncate) != 0, tmpfile = (flags & kTmpfile) != 0;
+    const bool create = (flags & kCreate) != 0 && !tmpfile, fresh = create && (flags & kExclusive) != 0;
+    const uint32_t want = path_only ? 0
+        : (acc == 0 ? kMayRead : acc == 1 ? kMayWrite : kMayRead | kMayWrite) | (trunc ? kMayWrite : 0);
+    if (tmpfile ? !writable || (flags & kDirectory) == 0 : create && (flags & kDirectory) != 0) return -22;
+    // From the first step on the way to the open file the file system is ours: what is found out
+    // about it is so when the file is opened (Linux path_openat, may_open).
+    Behind behind;
+    Route way(me, static_cast<int32_t>(frame[0]), frame[1]);
+    if (way.no != 0) return way.no;
+    // The number comes first: without one no file is made or emptied (Linux do_sys_openat2()).
+    if (const int no = linux_number(me); no < 0) return no; // -EMFILE
+    Found found;
+    Device device;
+    LateranSection section;
+    // (With a slash at the end only a directory can be meant, and none is made here.)
+    const char *end = way.rest;
+    while (*end != 0) ++end;
+    const bool slash = create && end > way.rest + 1 && end[-1] == '/';
+    const Last how = fresh || slash ? Last::name : (flags & kNoFollow) != 0 ? Last::stay : Last::follow;
+    int64_t no = walk_to_device(me, section, way, how, &found, &device, nullptr, &behind);
+    if (no != 0) return no;
+    if (slash) return -21; // -EISDIR
+    if (behind.any()) {
+        way.drop();
+        return open_behind(me, frame, behind, flags, want);
+    }
+    // A device comes ahead of what the disk has under its name.
+    if (device.any()) {
+        if (!path_only && device.leads == nullptr && (mount_of(found.place.mount).flags & kMountNoDev) != 0) return -13;
+        way.drop();
+        return device_open(me, device, flags, want);
+    }
+    const Visitor v = visitor(me);
+    LateranEntry &st = found.st;
+    bool made = false;
+    if (tmpfile) {
+        // A file without a name, in the file system of this directory. (Here it has one,
+        // ".idxtmp.<number>", for as long as it takes to open it; and without O_EXCL, which says
+        // that nobody will want to give it one, for good.)
+        if (!found.there) return -2;
+        if (!st.is_dir) return -20;              // -ENOTDIR
+        if (procfs_path(found.abs)) return -95;  // -EOPNOTSUPP
+        if (no = can_change(found.place); no != 0) return no;
+        if (!church_may(v, st, kMayWrite | kMayExec)) return -13;
+        if (no = overlay_raise(found.overlay, found.abs, /*itself=*/true); no != 0) return no;
+        static uint64_t g_last = 0;
+        char name[] = ".idxtmp.0123456789abcdef";
+        uint64_t number = __atomic_add_fetch(&g_last, 1, __ATOMIC_RELAXED);
+        for (uint32_t i = sizeof(name) - 1; i-- > 8; number >>= 4) name[i] = "0123456789abcdef"[number & 15u];
+        const Place dir = found.place;
+        found.dir = st;
+        no = place_child(dir, name, &found.place, &st, found.abs, &found.overlay);
+        if (no != -2) return no == 0 ? -17 : no;
+        found.there = false;
+    } else if (found.there) {
+        const uint32_t type = st.mode & 0170000u;
+        if (fresh) return -17; // -EEXIST (tar removes it then and begins anew)
+        // With O_NOFOLLOW a link is an error, but for O_PATH: that is a descriptor of the
+        // link itself.
+        if (type == 0120000u && (flags & kDirectory) != 0) return -20;
+        if (type == 0120000u && (!path_only || st.handle.fs == 0)) return -40; // -ELOOP
+        // A directory can only be opened for reading.
+        if (st.is_dir && (acc != 0 || create || trunc)) return -21; // -EISDIR
+        if (!st.is_dir && (flags & kDirectory) != 0) return -20;
+        const bool regular = type == 0100000u || type == 0, shut = read_only(found.place) && regular && (want & kMayWrite) != 0;
+        if (shut && (trunc || (mount_of(found.place.mount).flags & kMountSuper) != 0)) return -30; // -EROFS
+        // (What /proc/sys says of the kernel itself nobody can set, whatever they may do.)
+        if (!church_may(v, st, want) || ((want & kMayWrite) != 0 && procfs_path(found.abs) && procfs_fixed(found.abs)))
+            return -13; // -EACCES
+        if (shut) return -30;
+        if ((flags & kOpenNoAtime) != 0 && !church_owns(v, st)) return -1; // -EPERM
+        if ((flags & kOpenDirect) != 0 && (type == 0010000u || st.handle.fs == 0)) return -22; // (as goes_direct() has it)
+        if (trunc && (no = can_change(found.place)) != 0) return no;
+        // [Windowless] A FIFO: its descriptor is an end of its pipe, and the open may have to
+        // wait for the other side.
+        if (type == 0010000u && !path_only) return linux_fifo_open(me, frame, way, found, flags, section);
+        if (type == kTypeSock && !path_only) return -6; // -ENXIO: connect() is the way in
+        // What is written through an overlay is its upper layer's file.
+        if ((writable || trunc) && found.overlay >= 0) {
+            if (no = overlay_raise(found.overlay, found.abs, /*itself=*/true); no != 0) return no;
+            if (!lateran_stat_nofollow(found.abs, &st)) return -2;
+        }
+        if (trunc) drop_set_ids(me, found.abs, st);
+    }
+    if (!found.there) {
+        if (!create && !tmpfile) return -2;
+        if (procfs_path(found.abs)) return found.abs[1] == 's' ? -13 : -2; // -EACCES in /sys
+        if (no = may_be_made(me, found); no != 0) return no;
+        if (!lateran_pins_ready()) return -12;
+        if (no = make_file(me, &found, mode); no != 0) return no;
+        made = true;
+    }
+    no = linux_open_found(me, found, made ? flags & ~kTruncate : flags, &section);
+    section.leave(); // (if it did not come to a file)
+    if (tmpfile) {
+        if (no < 0 || (flags & kExclusive) != 0) (void)lateran_unlink(found.abs);
+    } else {
+        if (made) kazakiri_notify(found, IN_CREATE);
+        if (no >= 0 && !path_only) {
+            const uint32_t dir = st.is_dir ? IN_ISDIR : 0u;
+            kazakiri_notify(found, IN_OPEN | dir);
+            if (trunc && !made) kazakiri_notify(found, IN_MODIFY | dir);
+        }
+    }
+    return no;
+}
+
+// ---- what is said about a file ----------------------------------------------------------
+// struct stat on AArch64.
+struct LinuxStat {
+    uint64_t dev, ino;
+    uint32_t mode, nlink, uid, gid;
+    uint64_t rdev, pad1;
+    int64_t size;
+    int32_t blksize, pad2;
+    int64_t blocks, atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
+    uint32_t unused[2];
+};
+static_assert(sizeof(LinuxStat) == 128);
+
+static void stat_of(const LateranEntry &e, LinuxStat *st) {
+    st->mode = e.mode != 0 ? e.mode : e.is_dir ? 0040755u : 0100644u;
+    st->size = static_cast<int64_t>(e.size);
+    st->uid = e.uid;
+    st->gid = e.gid;
+    st->nlink = e.nlink;
+    st->atime = e.atime.seconds;
+    st->atime_ns = e.atime.nanos;
+    st->mtime = e.mtime.seconds;
+    st->mtime_ns = e.mtime.nanos;
+    st->ctime = e.ctime.seconds;
+    st->ctime_ns = e.ctime.nanos;
+    st->ino = e.ino;
+    if (e.dev != 0) st->dev = e.dev;
+    st->blocks = static_cast<int64_t>(e.blocks512);
+}
+// A device is the same by name and by descriptor: ttyname() goes from the one to the other
+// and compares.
+static int64_t stat_device(const Device &d, LinuxStat *st) {
+    LateranEntry entry = {};
+    uint32_t rdev = 0;
+    if (!device_entry(d, &entry, &rdev)) return -2; // -ENOENT: there is no such pty
+    st->mode = entry.mode;
+    st->uid = entry.uid;
+    st->gid = entry.gid;
+    st->ino = entry.ino;
+    st->size = static_cast<int64_t>(entry.size); // (a link's)
+    st->rdev = rdev;
+    return 0;
+}
+// What statx() can say beyond that: in which mount it is (0: in none), whether that begins with it, and when it was made.
+struct StatMore {
+    uint32_t mount = 0;
+    bool begins = false;
+    LateranTime made = {0, LateranTime::kAsItIs};
+    void in(const Place &p) {
+        if (p.mount == 0) return;
+        const Mount &m = mount_of(p.mount);
+        mount = m.id;
+        begins = p == m.root;
+    }
+};
+// What is open, by its kind and not by its number: `cmd < file` and `cmd | cmd` once saw a
+// terminal on descriptor 0. (`f`: somebody holds it.)
+static int64_t stat_open(const Esper *me, const Genten &f, LinuxStat *st, StatMore *more = nullptr) {
+    if (more != nullptr) more->in(f.place);
+    if (Device d; device_of(f, &d)) return stat_device(d, st);
+    LateranEntry entry = {};
+    if (f.kind == FdKind::file) { // the file itself, also if it has no name any more (st_nlink is 0)
+        if (!linux_file_stat(f, &entry)) return -2;
+        stat_of(entry, st);
+        if (more != nullptr) more->made = entry.btime;
+        return 0;
+    }
+    const bool pipe = f.kind == FdKind::pipe_read || f.kind == FdKind::pipe_write, space = f.kind == FdKind::nsfd;
+    if (LateranHandle fifo; pipe && windowless_file(f.pipe_idx, &fifo)) {
+        const bool known = lateran_handle_stat(fifo, &entry);
+        lateran_handle_close(fifo);
+        if (known) {
+            stat_of(entry, st);
+            return 0;
+        }
+    }
+    // No file at all: it has a number, the one its link in /proc shows, on a device of its own
+    // (Linux pipefs, sockfs, anon_inodefs).
+    st->mode = pipe ? 0010600u : f.kind == FdKind::unix_sock ? kTypeSock | inc_mode(f.sock_idx)
+             : socket_kind(f.kind) ? kTypeSock | 0777u : space ? 0100444u : 0600u;
+    st->dev = pipe ? 12 : socket_kind(f.kind) ? 8 : space ? kNsDev : 14;
+    st->ino = nameless_number(f);
+    if (space) return 0; // root's
+    st->uid = pipe ? aiwass_at(f.pipe_idx)->uid : me->uid;
+    st->gid = pipe ? aiwass_at(f.pipe_idx)->gid : me->gid;
+    return 0;
+}
+
+bool linux_mapped(const Esper *reader, const Genten &f, const Place &root, uint32_t *dev, uint64_t *ino, char *name, uint32_t cap) {
+    LinuxStat st = {};
+    st.dev = 1; // (as for fstat())
+    if (stat_open(reader, f, &st) != 0) st = {};
+    *dev = static_cast<uint32_t>(st.dev);
+    *ino = st.ino;
+    if (open_name(f, root, name, cap) <= 0) name[0] = 0;
+    return name[0] != 0;
+}
+
+// fstat(), fstatat() and statx(): `path_va` as seen from `dirfd`.
+static int64_t stat_what(Esper *me, int64_t dirfd, bool by_path, uint64_t path_va, uint64_t flags, LinuxStat &st, StatMore *more) {
+    st.dev = 1;
+    st.nlink = 1;
+    st.blksize = 4096; // read and write in such pieces
+    int64_t no = 0;
+    // AT_NO_AUTOMOUNT and the AT_STATX_* kinds of being up to date mean nothing here.
+    if ((flags & ~0x7900ull) != 0) return -22;
+    const bool itself = by_path && (path_va == 0 ? (flags & 0x1000u) != 0 : names_itself(me, path_va, flags));
+    if (!by_path || (itself && dirfd != kAtFdCwd)) {
+        ScopedFdLease lease;
+        if (!lease.acquire(me, static_cast<uint32_t>(dirfd))) return -9;
+        no = stat_open(me, *lease.file, &st, more);
+    } else {
+        // lstat(): the link itself, its own number and times, too. ldconfig keeps its cache by those
+        // and gives up when two are the same.
+        Behind behind;
+        Route way = itself ? Route(me, ".") : Route(me, dirfd, path_va);
+        Found found;
+        Device device;
+        LateranSection section;
+        no = walk_to_device(me, section, way, (flags & 0x100u) != 0 ? Last::stay : Last::follow, &found, &device, nullptr, &behind);
+        if (no == 0 && more != nullptr) more->in(found.place);
+        section.leave();
+        if (no == 0) no = behind.any() ? stat_open(me, behind.f(), &st, more) : device.any() ? stat_device(device, &st) : found.there ? 0 : -2;
+        if (no == 0 && !behind.any() && !device.any()) {
+            stat_of(found.st, &st);
+            if (more != nullptr) more->made = found.st.btime;
+        }
+    }
+    st.uid = linux_id_seen(me, st.uid, false); // (in a user namespace: by its numbers)
+    st.gid = linux_id_seen(me, st.gid, true);
+    return no;
+}
+static int64_t linux_stat(Esper *me, int64_t dirfd, bool by_path, uint64_t path_va, uint64_t to_va, uint64_t flags) {
+    LinuxStat st = {};
+    if (const int64_t no = stat_what(me, dirfd, by_path, path_va, flags, st, nullptr); no != 0) return no;
+    return pr2_copy_to_user(me, to_va, &st, sizeof st) ? 0 : -14;
+}
+
+// statx(). `mask` says what somebody wants to know; all of what stat() says he is told anyway, and the mask in the answer says
+// what there is. (It used to be -ENOSYS: libc asked stat() then, and nobody heard of mounts and of when a file was made.)
+struct LinuxStatx {
+    struct Time { int64_t seconds; uint32_t nanos, pad; };
+    uint32_t mask, blksize;
+    uint64_t attributes;
+    uint32_t nlink, uid, gid, mode;
+    uint64_t ino, size, blocks, attributes_mask;
+    Time atime, btime, ctime, mtime;
+    uint32_t rdev_major, rdev_minor, dev_major, dev_minor;
+    uint64_t mount, spare[13];
+};
+static_assert(sizeof(LinuxStatx) == 256 && __builtin_offsetof(LinuxStatx, atime) == 0x40 && __builtin_offsetof(LinuxStatx, mount) == 0x90);
+static int64_t linux_statx(Esper *me, int64_t dirfd, uint64_t path_va, uint32_t flags, uint32_t mask, uint64_t to_va) {
+    constexpr uint32_t kBasic = 0x7ff, kBorn = 0x800, kMountId = 0x1000, kMountIdForGood = 0x4000, kMountRoot = 0x2000;
+    if ((mask & 0x80000000u) != 0 || (flags & 0x6000u) == 0x6000u) return -22; // (AT_STATX_FORCE_SYNC and _DONT_SYNC at once)
+    LinuxStat st = {};
+    StatMore more;
+    if (const int64_t no = stat_what(me, dirfd, true, path_va, flags, st, &more); no != 0) return no;
+    LinuxStatx x = {};
+    x.mask = kBasic;
+    x.blksize = static_cast<uint32_t>(st.blksize);
+    x.nlink = st.nlink;
+    x.uid = st.uid;
+    x.gid = st.gid;
+    x.mode = st.mode;
+    x.ino = st.ino;
+    x.size = static_cast<uint64_t>(st.size);
+    x.blocks = static_cast<uint64_t>(st.blocks);
+    x.atime = {st.atime, static_cast<uint32_t>(st.atime_ns), 0};
+    x.ctime = {st.ctime, static_cast<uint32_t>(st.ctime_ns), 0};
+    x.mtime = {st.mtime, static_cast<uint32_t>(st.mtime_ns), 0};
+    x.rdev_major = dev_major(static_cast<uint32_t>(st.rdev));
+    x.rdev_minor = dev_minor(static_cast<uint32_t>(st.rdev));
+    x.dev_major = dev_major(static_cast<uint32_t>(st.dev));
+    x.dev_minor = dev_minor(static_cast<uint32_t>(st.dev));
+    if ((mask & kBorn) != 0 && !more.made.omitted()) {
+        x.mask |= kBorn;
+        x.btime = {more.made.seconds, more.made.nanos, 0};
+    }
+    x.attributes_mask = kMountRoot;
+    if (more.begins) x.attributes = kMountRoot;
+    if (more.mount != 0) { // (no other mount ever gets this number)
+        x.mask |= (mask & kMountIdForGood) != 0 ? kMountIdForGood : kMountId;
+        x.mount = more.mount;
+    }
+    return pr2_copy_to_user(me, to_va, &x, sizeof x) ? 0 : -14;
+}
+
+static int64_t linux_readlink(Esper *me, int64_t dirfd, uint64_t path_va, uint64_t to_va, int32_t room) {
+    // What the link says, cut to the buffer and without a NUL at the end.
+    if (room <= 0) return -22;
+    char says[4096 + sizeof(kDeleted)];
+    int64_t n = 0;
+    if (dirfd != kAtFdCwd && names_itself(me, path_va, 0x1000u)) {
+        // No name: the link that the descriptor is of (O_PATH | O_NOFOLLOW).
+        ScopedFdLease lease;
+        if (!lease.acquire(me, static_cast<uint32_t>(dirfd))) return -9;
+        const Genten &link = *lease.file;
+        if (link.kind != FdKind::file || link.file.fs == 0) return -2;
+        if (n = lateran_handle_readlink(link.file, says, sizeof(says)); n < 0) return -2;
+    } else {
+        Route way(me, dirfd, path_va);
+        Found found;
+        Device device;
+        LateranSection section;
+        if (const int64_t no = walk_to_device(me, section, way, Last::stay, &found, &device); no != 0) return no;
+        if (device.any()) {
+            if (device.leads == nullptr) return -22;
+            while ((says[n] = device.leads[n]) != 0) ++n;
+        } else if (!found.there) {
+            return -2;
+        } else if ((found.st.mode & 0170000u) != 0120000u) {
+            return -22; // -EINVAL: it is there, but it is no link
+        } else if (const ProcLink link = proc_link(found.abs); link.what != ProcLink::none && procfs_path(found.abs)) {
+            // /proc/self/exe: the dynamic loader finds $ORIGIN with it. /proc/self/fd/<N>: ttyname()
+            // turns a terminal's descriptor into "/dev/pts/N" with it.
+            Behind what;
+            if (const int64_t no = what.find(me, link); no != 0) return no;
+            n = open_name(what.f(), esper_fs(me).root, says, sizeof(says));
+            if (n <= 0) return n == 0 ? -2 : n;
+        } else if (n = lateran_readlink(found.abs, says, sizeof(says)); n < 0) {
+            return -2;
+        }
+    }
+    if (n > room) n = room;
+    return pr2_copy_to_user(me, to_va, says, static_cast<uint64_t>(n)) ? n : -14;
+}
+
+// faccessat(): could the user who STARTED this program do that (their real uid; with
+// AT_EACCESS the ids that count for files)? It is how a set-user-ID program asks on behalf of
+// its user, and `test -r`, `command -v`, configure ask it too.
+static int64_t linux_access(Esper *me, int64_t dirfd, uint64_t path_va, uint64_t mode, uint64_t flags) {
+    if ((mode & ~7ull) != 0 || (flags & ~0x1300ull) != 0) return -22;
+    const uint32_t want = static_cast<uint32_t>(mode);
+    const Visitor v = (flags & 0x200u) != 0 ? visitor(me) : visitor_real(me);
+    const auto on = [&](const LateranEntry &st, const Place &place) -> int64_t {
+        const uint32_t type = st.mode & 0170000u, mount = mount_of(place.mount).flags;
+        const bool shut = (want & kMayWrite) != 0 && read_only(place) && (type == 0100000u || st.is_dir || type == 0120000u);
+        if (shut && (mount & kMountSuper) != 0) return -30; // -EROFS
+        if ((want & kMayExec) != 0 && type == 0100000u && (mount & kMountNoExec) != 0) return -13;
+        return !church_may(v, st, want) ? -13 : shut ? -30 : 0;
+    };
+    const auto device_on = [&](const Device &d) -> int64_t {
+        LateranEntry st = {};
+        uint32_t rdev = 0;
+        return !device_entry(d, &st, &rdev) ? -2 : church_may(v, st, want) ? 0 : -13;
+    };
+    const auto of_open = [&](const Genten &f) -> int64_t {
+        if (Device d; device_of(f, &d)) return device_on(d);
+        if (f.kind != FdKind::file) return 0; // (a pipe or a socket is its owner's to read and write)
+        LateranEntry st = {};
+        return linux_file_stat(f, &st) ? on(st, f.place) : -2;
+    };
+    const bool itself = names_itself(me, path_va, flags);
+    if (itself && dirfd != kAtFdCwd) {
+        ScopedFdLease lease;
+        if (!lease.acquire(me, static_cast<uint32_t>(dirfd))) return -9;
+        return of_open(*lease.file);
+    }
+    Behind behind;
+    Route way = itself ? Route(me, ".") : Route(me, dirfd, path_va);
+    Found found;
+    Device device;
+    LateranSection section;
+    const int64_t no = walk_to_device(me, section, way, (flags & 0x100u) != 0 ? Last::stay : Last::follow, &found, &device, &v, &behind);
+    if (no != 0) return no;
+    if (behind.any()) return of_open(behind.f());
+    if (device.any()) return device_on(device);
+    return found.there ? on(found.st, found.place) : -2;
+}
+
+// ---- what is changed about it ---------------------------------------------------------------
+static int64_t linux_chmod(Esper *me, int64_t dirfd, uint64_t path_va, uint32_t mode, uint64_t flags) {
+    if ((flags & ~0x1100ull) != 0) return -22;
+    const bool itself = names_itself(me, path_va, flags);
+    if (itself && dirfd != kAtFdCwd) return chmod_open(me, static_cast<uint32_t>(dirfd), mode, true);
+    Behind behind;
+    Route way = itself ? Route(me, ".") : Route(me, dirfd, path_va);
+    Found found;
+    Device device;
+    LateranSection section;
+    int64_t no = walk_to_device(me, section, way, (flags & 0x100u) != 0 ? Last::stay : Last::follow, &found, &device, nullptr, &behind);
+    if (no != 0) return no;
+    if (behind.any()) return -22;
+    if (device.any()) return device_change(me, device, &mode, 0, 0); // (sshd's pty_setowner)
+    if (!found.there) return -2;
+    // Nobody sets a link's mode, and only the owner (or CAP_FOWNER) a file's.
+    if ((found.st.mode & 0170000u) == 0120000u) return -95; // -EOPNOTSUPP
+    if (no = can_change(found.place); no != 0) return no;
+    const Visitor v = visitor(me);
+    if (!church_owns(v, found.st)) return -1; // -EPERM
+    if (no = overlay_raise(found.overlay, found.abs, /*itself=*/true); no != 0) return no;
+    if (no = lateran_chmod(found.abs, church_mode(v, found.st, mode)).no; no != 0) return no;
+    kazakiri_notify(found, IN_ATTRIB | (found.st.is_dir ? IN_ISDIR : 0u));
+    return 0;
+}
+
+// (With AT_SYMLINK_NOFOLLOW the link itself. It used to change what the link leads to: root's
+// `chown -h` in a user's directory gave the user /etc/passwd.)
+static int64_t linux_chown(Esper *me, int64_t dirfd, uint64_t path_va, uint32_t uid, uint32_t gid, uint64_t flags) {
+    if ((flags & ~0x1100ull) != 0) return -22;
+    const bool itself = names_itself(me, path_va, flags);
+    if (itself && dirfd != kAtFdCwd) return chown_open(me, static_cast<uint32_t>(dirfd), uid, gid, true);
+    Behind behind;
+    Route way = itself ? Route(me, ".") : Route(me, dirfd, path_va);
+    Found found;
+    Device device;
+    LateranSection section;
+    int64_t no = walk_to_device(me, section, way, (flags & 0x100u) != 0 ? Last::stay : Last::follow, &found, &device, nullptr, &behind);
+    if (no != 0) return no;
+    if (behind.any()) return -22;
+    if (device.any()) return device_change(me, device, nullptr, uid, gid);
+    if (!found.there) return -2;
+    if (no = can_change(found.place); no != 0) return no;
+    if (!new_owners(me, &uid, &gid)) return -22;
+    if (!church_may_chown(visitor(me), found.st, uid, gid)) return -1; // -EPERM
+    if (no = overlay_raise(found.overlay, found.abs, /*itself=*/true); no != 0) return no;
+    if (no = lateran_chown(found.abs, uid, gid).no; no != 0) return no;
+    drop_set_ids(nullptr, found.abs, found.st);
+    if (uid != ~0u || gid != ~0u) kazakiri_notify(found, IN_ATTRIB | (found.st.is_dir ? IN_ISDIR : 0u));
+    return 0;
+}
+
+static int64_t linux_utimens(Esper *me, int64_t dirfd, uint64_t path_va, uint64_t times_va, uint64_t flags) {
+    if ((flags & ~0x1100ull) != 0) return -22;
+    // times[2] = { atime, mtime }, each timespec{tv_sec, tv_nsec}. NULL means UTIME_NOW for both.
+    constexpr int64_t kNow = 0x3fffffff, kOmit = 0x3ffffffe;
+    int64_t ts[4] = {0, kNow, 0, kNow};
+    if (times_va != 0 && !pr2_copy_from_user(me, times_va, ts, sizeof(ts))) return -14;
+    for (uint32_t k = 1; k < 4; k += 2)
+        if (ts[k] != kNow && ts[k] != kOmit && (ts[k] < 0 || ts[k] > 999999999)) return -22;
+    if (ts[1] == kOmit && ts[3] == kOmit) return 0; // nothing to set, nothing to look at
+    const LateranTime now = lateran_now();
+    const auto time = [&](uint32_t k) {
+        return ts[k + 1] == kNow ? now : ts[k + 1] == kOmit ? LateranTime{0, LateranTime::kAsItIs}
+                                                            : LateranTime{ts[k], static_cast<uint32_t>(ts[k + 1])};
+    };
+    const LateranTime atime = time(0), mtime = time(2);
+    // Its owner (or CAP_FOWNER) may set anything; who may write the file may set them to
+    // "now" (Linux setattr_prepare / utimes).
+    const bool to_now = ts[1] == kNow && ts[3] == kNow;
+    const auto denied = [&](const LateranEntry &st, const Place &place) -> int64_t {
+        const Visitor v = visitor(me);
+        if (const int64_t no = can_change(place); no != 0) return no;
+        if (church_owns(v, st)) return 0;
+        return !to_now ? -1 /*EPERM*/ : church_may(v, st, kMayWrite) ? 0 : -13 /*EACCES*/;
+    };
+    // (One time alone is what a read or a write would have changed: Linux fsnotify_change().)
+    const uint32_t says = ts[1] == kOmit ? IN_MODIFY : ts[3] == kOmit ? IN_ACCESS : IN_ATTRIB;
+    // No path at all is futimens(): the file the descriptor has open, whatever its name is now.
+    // No name and AT_EMPTY_PATH is the same, or the working directory.
+    if (path_va == 0 && (flags != 0 || dirfd == kAtFdCwd)) return flags != 0 ? -22 : -14;
+    const bool itself = path_va != 0 && names_itself(me, path_va, flags);
+    if (path_va == 0 || (itself && dirfd != kAtFdCwd)) {
+        ScopedFdLease lease;
+        if (!lease.acquire(me, static_cast<uint32_t>(dirfd))) return -9;
+        const Genten &f = *lease.file;
+        if (!itself && f.name_only()) return -9;
+        if (f.kind != FdKind::file) return 0; // a pipe, a terminal: keeps no times
+        LateranSection section;
+        LateranEntry st = {};
+        if (!linux_file_stat(f, &st, &section)) return -2;
+        int64_t no = denied(st, f.place);
+        if (no == 0) no = linux_file_utime(f, atime, mtime);
+        if (no == 0) kazakiri_through(f, says);
+        return no;
+    }
+    // AT_SYMLINK_NOFOLLOW: the times of the link itself (dpkg sets those of every link it
+    // unpacks, before what it leads to is there).
+    Behind behind;
+    Route way = itself ? Route(me, ".") : Route(me, dirfd, path_va);
+    Found found;
+    Device device;
+    LateranSection section;
+    int64_t no = walk_to_device(me, section, way, (flags & 0x100u) != 0 ? Last::stay : Last::follow, &found, &device, nullptr, &behind);
+    if (no != 0) return no;
+    if (behind.any() || device.any()) return 0;
+    if (!found.there) return -2;
+    if (no = denied(found.st, found.place); no != 0) return no;
+    if (no = overlay_raise(found.overlay, found.abs, /*itself=*/true); no != 0) return no;
+    if (no = lateran_utime(found.abs, atime, mtime).no; no != 0) return no;
+    kazakiri_notify(found, says | (found.st.is_dir ? IN_ISDIR : 0u));
+    return 0;
+}
+
+// truncate(). `*too_long`: the caller's limit forbids it, and SIGXFSZ says so.
+static int64_t linux_truncate(Esper *me, uint64_t path_va, uint64_t size, bool *too_long) {
+    if (static_cast<int64_t>(size) < 0) return -22;
+    Behind behind;
+    Route way(me, kAtFdCwd, path_va);
+    Found found;
+    LateranSection section;
+    int64_t no = walk_to(me, section, way, Last::follow, &found, nullptr, &behind);
+    if (no != 0) return no;
+    if (behind.any()) return -22;
+    if (!found.there) return -2;
+    const LateranEntry &st = found.st;
+    if (st.is_dir) return -21; // -EISDIR
+    if ((st.mode & 0170000u) != 0 && (st.mode & 0170000u) != 0100000u) return -22; // a FIFO
+    // Changing a file's size is writing it.
+    if (no = can_change(found.place); no != 0) return no;
+    if (!church_may(visitor(me), st, kMayWrite)) return -13; // -EACCES
+    if (st.handle.fs != 0 && shahon_running(st.handle)) return -26; // -ETXTBSY
+    if (linux_fsize_grow_denied(me, static_cast<int64_t>(st.size), size)) { // [SystemScan]
+        *too_long = true;
+        return -27; // -EFBIG
+    }
+    if (no = overlay_raise(found.overlay, found.abs, /*itself=*/true); no != 0) return no;
+    if (no = lateran_truncate(found.abs, size); no != 0) return no;
+    drop_set_ids(me, found.abs, st);
+    kazakiri_notify(found, IN_MODIFY);
+    return 0;
+}
+
+// fallocate(). With mode 0 there is room for all of the range from now on, and the file is at
+// least that long; FALLOC_FL_KEEP_SIZE leaves its length alone, and FALLOC_FL_PUNCH_HOLE, only
+// together with that, makes zeros of it and gives the room back. A tmpfs does all of this. On the
+// disk the file becomes longer, and no room is kept; the rest is refused there, as by Linux's ext2,
+// so that whoever wants zeros writes them. (All of it used to be answered with "done": where a hole
+// was asked for the old bytes stayed.) `*too_long`: see linux_truncate().
+static void linux_fallocate(Esper *me, uint64_t *frame, bool *too_long) {
+    constexpr uint32_t kKeepSize = 1, kPunchHole = 2;
+    const uint32_t mode = static_cast<uint32_t>(frame[1]);
+    const uint64_t off = frame[2], len = frame[3];
+    const auto answer = [frame](int64_t r) { frame[0] = static_cast<uint64_t>(r); };
+    const Genten *const file = file_of(me, frame);
+    if (file == nullptr) return answer(-9);
+    const Genten &f = *file;
+    const bool keep = (mode & kKeepSize) != 0, hole = (mode & kPunchHole) != 0;
+    if (static_cast<int64_t>(off) < 0 || static_cast<int64_t>(len) <= 0) return answer(-22);
+    if ((mode & ~(kKeepSize | kPunchHole)) != 0 || (hole && !keep)) return answer(-95); // -EOPNOTSUPP
+    if (f.kind == FdKind::pipe_read || f.kind == FdKind::pipe_write) return answer((f.kind == FdKind::pipe_write || f.pipe_both) ? -29 : -9);
+    if (f.kind != FdKind::file) return answer(-19); // -ENODEV
+    if (!f.writable) return answer(-9);
+    if (len > INT64_MAX - off) return answer(-27);
+    const LateranHandle on = f.file;
+    if (on.fs != kLateranHandleTmpfs && mode != 0) return answer(-95);
+    const uint64_t end = off + len;
+    uint64_t done = linux_xfer_resume(me), size = 0;
+    if (done == 0) { // the call itself, not a repetition
+        if (on.fs != 0 && !lateran_handle_size(on, &size)) return answer(-5);
+        if (on.fs == 0) size = static_cast<uint64_t>(linux_file_size(f));
+        if (linux_fsize_grow_denied(me, static_cast<int64_t>(size), end)) { // [SystemScan] (also with KEEP_SIZE)
+            *too_long = true;
+            return answer(-27);
+        }
+    }
+    if (on.fs != kLateranHandleTmpfs) {
+        if (const int64_t no = disk_has_room(on); no != 0) return answer(no);
+        const int64_t no = end > size ? linux_file_truncate(me, f, end) : 0;
+        if (no != 0) return answer(no == -27 ? -27 : -28);
+    } else if (hole) {
+        if (const int64_t no = lateran_handle_hole(on, off, len); no != 0) return answer(no);
+    } else {
+        const int64_t n = lateran_handle_reserve(on, off + done, len - done, keep);
+        done += n > 0 ? static_cast<uint64_t>(n) : 0;
+        if (n > 0 && done < len) { // enough at one time: the rest when the call is made again
+            linux_xfer_note(me, done);
+            call_goes_on(*me);
+            return;
+        }
+        linux_xfer_end(me);
+        if (n < 0) return answer(n);
+    }
+    kazakiri_through(f, IN_MODIFY);
+    answer(0);
+}
+
+// statfs() and fstatfs().
+static int64_t linux_statfs(Esper *me, uint64_t from, bool by_path, uint64_t to_va) {
+    struct {
+        uint64_t type, bsize, blocks, bfree, bavail, files, ffree;
+        int32_t fsid[2];
+        uint64_t namelen, frsize, flags, spare[4];
+    } out = {};
+    static_assert(sizeof(out) == 120);
+    out.bsize = out.frsize = 4096;
+    out.namelen = 255;
+    out.flags = 0x20u; // ST_VALID
+    Place place;
+    LateranHandle file;
+    bool nameless = false;
+    {
+        ScopedFdLease lease;
+        Behind behind;
+        Route way = by_path ? Route(me, kAtFdCwd, from) : Route(me, ".");
+        const Genten *open = nullptr;
+        if (by_path) {
+            Found found;
+            Device device;
+            LateranSection section;
+            const int64_t no = walk_to_device(me, section, way, Last::follow, &found, &device, nullptr, &behind);
+            if (no != 0) return no;
+            if (!behind.any() && !device.any() && !found.there) return -2; // (it answered for any path at all)
+            place = found.place;
+            file = found.st.handle;
+            if (behind.any()) open = &behind.f();
+        } else {
+            if (!lease.acquire(me, static_cast<uint32_t>(from))) return -9; // -EBADF
+            open = lease.file;
+        }
+        if (open != nullptr) {
+            const FdKind kind = open->kind;
+            place = open->place;
+            file = open->file;
+            nameless = kind != FdKind::file && place.mount == 0 && !device_kind(kind);
+            // PIPEFS_MAGIC, SOCKFS_MAGIC, NSFS_MAGIC, ANON_INODE_FS_MAGIC
+            if (nameless) out.type = kind == FdKind::pipe_read || kind == FdKind::pipe_write ? 0x50495045
+                                     : socket_kind(kind) ? 0x534F434B : kind == FdKind::nsfd ? 0x6e736673 : 0x09041934;
+        }
+    }
+    if (!nameless) {
+        LateranSection section;
+        const Mount &m = mount_of(place.mount);
+        constexpr uint64_t kMagic[] = {0xEF53, 0x9fa0, 0x62656572, 0x1cd1, 0x01021997, 0x01021994, 0x63677270, 0x794c7630};
+        MountType type = place.mount != 0 ? m.type : file.fs == kLateranHandleTmpfs ? MountType::tmpfs : MountType::disk;
+        out.type = kMagic[static_cast<int>(type)];
+        const uint32_t f = m.flags;
+        out.flags |= (f & 15u) | ((f & kMountSuper) != 0 ? 1u : 0u) | (f & (kMountNoAtime | kMountNoDirAtime)) |
+                     ((f & kMountNoLinks) != 0 ? 8192u : 0u) | ((f & kMountNoAtime) == 0 ? 4096u : 0u);
+        // An overlay has as much room as the layer on top of it. (/proc and the like keep nothing.)
+        if (type == MountType::overlay) {
+            file = overlay_top(m.layers - 1);
+            type = file.fs == kLateranHandleTmpfs ? MountType::tmpfs : MountType::disk;
+        }
+        if (type == MountType::disk) {
+            Ext2FsStats disk = {};
+            if (lateran_disk_stats(&disk)) {
+                out.bsize = out.frsize = disk.block_size;
+                out.blocks = disk.total_blocks;
+                out.bfree = out.bavail = disk.free_blocks;
+                out.files = disk.total_inodes;
+                out.ffree = disk.free_inodes;
+                out.namelen = disk.namelen_max;
+            }
+            out.fsid[0] = static_cast<int32_t>(kDiskDev);
+        } else if (type == MountType::tmpfs) {
+            // (Of one without a limit all of this stays 0.)
+            TestamentUse now;
+            if (testament_use((place.mount != 0 && !place.layered ? m.root.at : file).id, &now)) {
+                const auto left = [](uint64_t most, uint64_t used) { return most > used ? most - used : 0; };
+                out.blocks = now.most.pages;
+                out.bfree = out.bavail = left(now.most.pages, now.pages);
+                out.files = now.most.inodes;
+                out.ffree = left(now.most.inodes, now.inodes);
+            }
+        }
+    }
+    return pr2_copy_to_user(me, to_va, &out, sizeof(out)) ? 0 : -14;
+}
+
+// memfd_create(): a file of the kernel's own tmpfs, which is mounted nowhere, whose name is
+// taken away as soon as it is open. It lives for as long as somebody has it open or mapped.
+// (Without MFD_ALLOW_SEALING it is sealed against seals from the beginning: fcntl(F_ADD_SEALS).)
+static int64_t linux_memfd(Esper *me, uint64_t name_va, uint64_t flags) {
+    constexpr char kPrefix[] = "/memfd:";
+    constexpr uint64_t kCloexec = 1, kMaySeal = 2, kNoExec = 8, kExec = 0x10; // (MFD_HUGETLB 4: there are none)
+    Found at;
+    char name[250]; // MFD_NAME_MAX_LEN, and the NUL
+    if ((flags & ~(kCloexec | kMaySeal | kNoExec | kExec)) != 0 || (flags & (kNoExec | kExec)) == (kNoExec | kExec)) return -22;
+    const int64_t n = linux_copy_text(me, name_va, name, sizeof(name));
+    if (n < 0) return n == -36 ? -22 : n;
+    if (const int no = linux_number(me); no < 0) return no;
+    uint32_t t = 0;
+    for (; kPrefix[t] != 0; ++t) at.place.text[t] = kPrefix[t];
+    for (uint32_t i = 0; name[i] != 0 && t + 1 < sizeof(at.place.text); ++i) at.place.text[t++] = name[i];
+    at.place.text[t] = 0;
+    LateranSection section;
+    static uint64_t g_last = 0;
+    uint32_t end = lateran_anchor(at.abs, mounts_nameless());
+    at.abs[end++] = '/';
+    char digits[20];
+    uint32_t k = 0;
+    for (uint64_t number = ++g_last; number != 0; number /= 10) digits[k++] = static_cast<char>('0' + number % 10);
+    while (k != 0) at.abs[end++] = digits[--k];
+    at.abs[end] = 0;
+    lateran_set_create(me->fsuid_eff(), me->fsgid_eff(), (flags & kNoExec) != 0 ? 0666u : 0777u);
+    int64_t made = lateran_write_file(at.abs, "", 0);
+    lateran_reset_create();
+    if (made >= 0 && !lateran_stat_nofollow(at.abs, &at.st)) made = -5;
+    // One that may be sealed, and one that nobody can make a program of (MFD_NOEXEC_SEAL implies that it may be).
+    if (made >= 0 && (flags & (kMaySeal | kNoExec)) != 0 &&
+        (made = lateran_handle_sealed(at.st.handle, (flags & kNoExec) != 0 ? kSealExec : 0)) != 0) (void)lateran_unlink(at.abs);
+    if (made < 0) return made;
+    at.there = true;
+    const int fd = linux_open_found(me, at, 2u /*O_RDWR*/ | ((flags & kCloexec) != 0 ? kOpenCloexec : 0), &section);
+    section.leave();
+    (void)lateran_unlink(at.abs);
+    return fd;
+}
+
+// inotify_add_watch(): what the way leads to is watched, whatever it is called later.
+static int64_t linux_watch(Esper *me, uint64_t fd, uint64_t path_va, uint32_t mask) {
+    constexpr uint32_t kKnown = IN_ALL | IN_UNMOUNT | IN_Q_OVERFLOW | IN_IGNORED | IN_ONLYDIR | IN_DONT_FOLLOW | IN_EXCL_UNLINK |
+                                IN_MASK_CREATE | IN_MASK_ADD | IN_ISDIR | IN_ONESHOT;
+    if (mask == 0 || (mask & ~kKnown) != 0) return -22;
+    ScopedFdLease lease;
+    if (!lease.acquire(me, static_cast<uint32_t>(fd))) return -9;
+    if (lease.file->kind != FdKind::inotify || (mask & (IN_MASK_ADD | IN_MASK_CREATE)) == (IN_MASK_ADD | IN_MASK_CREATE)) return -22;
+    Behind behind;
+    Route way(me, kAtFdCwd, path_va);
+    Found found;
+    LateranSection section;
+    const int64_t no = walk_to(me, section, way, (mask & IN_DONT_FOLLOW) != 0 ? Last::stay : Last::follow, &found, nullptr, &behind);
+    if (no != 0) return no;
+    if (behind.any()) return -2; // (nothing ever happens to it that is told)
+    if (!found.there) return -2;
+    if ((mask & IN_ONLYDIR) != 0 && !found.st.is_dir) return -20;
+    // Who opens what in there is not for everybody.
+    if (!church_may(visitor(me), found.st, kMayRead)) return -13; // -EACCES
+    return kazakiri_watch(lease.file->sock_idx, kazakiri_key(found.place), mask);
+}
+
+// (Linux do_coredump().) It is the user's own and nobody else reads it. What is there
+// already is written over only if it is just such a file: no link, no other name for it,
+// nobody else's.
+bool linux_core_file(Esper *e, const char *data, uint32_t len) {
+    Route way(e, "core");
+    Found at;
+    LateranSection section;
+    pen_room(); // (nobody makes this call again later)
+    int64_t no = walk_to_new(e, section, way, &at);
+    if (no == -17 && at.leaf == Leaf::name && !procfs_path(at.abs) && (at.st.mode & 0170677u) == 0100600u &&
+        at.st.nlink == 1 && at.st.uid == e->fsuid_eff())
+        no = read_only(at.place) ? -30 : overlay_raise(at.overlay, at.abs, /*itself=*/true);
+    if (no != 0) return false;
+    lateran_set_create(e->fsuid_eff(), e->fsgid_eff(), 0600u);
+    const bool there = lateran_write_file(at.abs, data, len) == static_cast<int64_t>(len); // (of half a one nothing is said)
+    lateran_reset_create();
+    if (there && kazakiri_any() && lateran_stat_nofollow(at.abs, &at.st)) {
+        if (at.place.up.fs != 0) at.place.at = at.st.handle;
+        if (!at.there) kazakiri_notify(at, IN_CREATE);
+        for (uint32_t what = IN_OPEN | IN_MODIFY | IN_CLOSE_WRITE; what != 0; what &= what - 1)
+            kazakiri_notify(at, (what & IN_OPEN) != 0 ? IN_OPEN : (what & IN_CLOSE_WRITE) != 0 ? IN_CLOSE_WRITE : IN_MODIFY);
+    }
+    return there;
+}
+
+// Both SO_*TIMEO variants carry two signed 64-bit fields on AArch64.
+static bool socket_time_option(uint32_t opt) {
+    return opt == 20 || opt == 21 || opt == 66 || opt == 67;
+}
+
+// Questions about who the peer is. They must not fall into the "accepted, all
+// zero" default of getsockopt: a caller would take the zeros for an identity.
+// SO_PEERSEC (no security module here) and SO_PEERPIDFD have no answer and are
+// refused.
+static bool socket_identity_option(uint32_t opt) {
+    return opt == 17 /*SO_PEERCRED*/ || opt == 59 /*SO_PEERGROUPS*/ ||
+           opt == 31 /*SO_PEERSEC*/ || opt == 77 /*SO_PEERPIDFD*/;
+}
+
+static bool socket_option_supported(const uint64_t *frame) {
+    if (static_cast<uint32_t>(frame[1]) != 1 /*SOL_SOCKET*/) return false;
+    const uint32_t opt = static_cast<uint32_t>(frame[2]);
+    return socket_time_option(opt) || opt == 3 /*SO_TYPE*/ || opt == 4 /*SO_ERROR*/ ||
+           opt == 30 /*SO_ACCEPTCONN*/ || opt == 38 /*SO_PROTOCOL*/ || opt == 39 /*SO_DOMAIN*/ ||
+           socket_identity_option(opt);
+}
+
+// The caller holds the same open file through validation and copyout. Only
+// SO_ERROR may consume a pending connect error. Read listen state directly:
+// a listener may be empty and a connected stream may be readable.
+static int32_t socket_option_int(const Genten &f, uint32_t opt) {
+    const int s = f.sock_idx;
+    const bool local = f.kind == FdKind::unix_sock, keeper = f.kind == FdKind::netlink;
+    AntennaKind kind = AntennaKind::tcp;
+    uint8_t protocol = 0, type = 0;
+    int32_t spoken = 0;
+    if (keeper) keeper_facts(s, &type, &spoken);
+    else if (!local) (void)antenna_facts(s, &kind, nullptr, &protocol);
+    switch (opt) {
+    case 3: // SO_TYPE, without creation flags
+        return keeper ? type : local ? inc_type(s) : kind == AntennaKind::tcp ? 1 : kind == AntennaKind::raw ? 3 : 2;
+    case 4: // SO_ERROR
+        return static_cast<int32_t>(keeper ? keeper_error(s) : local ? inc_take_error(s) : antenna_sock_error(s));
+    case 30: return local ? inc_listening(s) : !keeper && antenna_listening(s); // SO_ACCEPTCONN
+    case 38: return keeper ? spoken : protocol;                                 // SO_PROTOCOL
+    case 39: return keeper ? 16 : local ? 1 : f.is_v6 ? 10 : 2;                 // SO_DOMAIN
+    default: return -92; // ENOPROTOOPT
+    }
+}
+
+// The calling process, as SO_PEERCRED will report it to the other end.
+static PeerCred process_cred(const Esper *me) {
+    PeerCred c;
+    static_assert(sizeof(c.groups) == sizeof(me->groups));
+    c.process = NumberRef(me->group->number);
+    c.euid = me->euid;
+    c.egid = me->egid;
+    c.group_count = me->group_count;
+    for (uint32_t i = 0; i < me->group_count; ++i) c.groups[i] = me->groups[i];
+    return c;
+}
+
+// struct ucred
+struct SocketCred { int32_t pid; uint32_t uid, gid; };
+
+// Linux cred_to_ucred: the peer in the reader's namespaces. A process the
+// reader's pid namespace cannot see is 0, an id its user namespace does not map
+// is the overflow id, and a socket nobody was recorded for answers 0 / -1 / -1.
+static SocketCred socket_peer_cred(Esper *me, const PeerCred &p) {
+    if (!p.process) return {0, UINT32_MAX, UINT32_MAX};
+    return {static_cast<int32_t>(p.process.seen(me)), linux_id_seen(me, p.euid, false), linux_id_seen(me, p.egid, true)};
+}
+
+static int64_t socket_option_io(Esper *me, const uint64_t *frame, bool set) {
+    Genten *const file = file_of(me, frame);
+    if (file == nullptr) return -9; // EBADF
+    Genten &f = *file;
+    if (!socket_kind(f.kind)) return -88; // ENOTSOCK
+    const uint32_t opt = static_cast<uint32_t>(frame[2]);
+    const bool time = socket_time_option(opt);
+    const bool send = opt == 21 || opt == 67;
+    struct { int64_t sec, usec; } tv = {};
+    SocketCred cred = {};
+    uint32_t groups[Esper::kMaxGroups];
+    int32_t value = 0;
+    int32_t size = sizeof value;
+    void *data = &value;
+    if (time) { size = sizeof tv; data = &tv; }
+    else if (opt == 17 && !set) { size = sizeof cred; data = &cred; }
+    else if (opt == 59 && !set) { size = sizeof groups; data = groups; }
+    if (set) {
+        if (static_cast<int32_t>(frame[4]) < size) return -22;
+        if (!pr2_copy_from_user(me, frame[3], data, size)) return -14;
+        if (!time) return -92; // read-only options
+        if (tv.usec < 0 || tv.usec >= 1000000) return -33; // EDOM
+        // Linux sock_set_timeout: negative seconds mean no wait. Extremely
+        // large positive intervals saturate to unlimited, never wrap short.
+        int64_t us = 0;
+        if (tv.sec < 0) us = -1;
+        else if (tv.sec <= (INT64_MAX - tv.usec) / 1000000)
+            us = tv.sec * 1000000 + tv.usec;
+        __atomic_store_n(send ? &f.sndtimeo_us : &f.rcvtimeo_us, us, __ATOMIC_RELAXED);
+        return 0;
+    }
+    int32_t cap;
+    if (!pr2_copy_from_user(me, frame[4], &cap, sizeof cap)) return -14;
+    if (cap < 0) return -22;
+    if (cap > size) cap = size;
+    if (time) {
+        const int64_t us = __atomic_load_n(send ? &f.sndtimeo_us : &f.rcvtimeo_us, __ATOMIC_RELAXED);
+        if (us > 0) { tv.sec = us / 1000000; tv.usec = us % 1000000; }
+    } else if (opt == 17 || opt == 59) {
+        const PeerCred peer = f.kind == FdKind::unix_sock ? inc_peer_cred(f.sock_idx) : PeerCred{};
+        if (opt == 59) {
+            // All of the list or nothing: with too little room, how much it takes.
+            if (!peer.process) return -61; // ENODATA
+            size = static_cast<int32_t>(peer.group_count * sizeof(uint32_t));
+            const bool fits = cap >= size;
+            cap = size;
+            if (!fits) return pr2_copy_to_user(me, frame[4], &cap, sizeof cap) ? -34 : -14; // ERANGE
+            for (uint32_t i = 0; i < peer.group_count; ++i) groups[i] = linux_id_seen(me, peer.groups[i], true);
+        }
+        cred = socket_peer_cred(me, peer);
+    } else {
+        value = socket_option_int(f, opt);
+        if (value < 0) return value;
+    }
+    if (cap && !pr2_copy_to_user(me, frame[3], data, cap)) return -14;
+    return pr2_copy_to_user(me, frame[4], &cap, sizeof cap) ? 0 : -14;
+}
+
+// CAP_NET_ADMIN 1, CAP_NET_RAW 2: as the network asks for them.
+static uint32_t net_rights(const Esper *me) { return static_cast<uint32_t>((me->cap_eff >> 12 & 1) | (me->cap_eff >> 13 & 1) << 1); }
+
+// setsockopt(), getsockopt(): what is not about the call's own time or about who somebody is
+// (socket_option_io). What an option means is told by the socket's kind (antenna_orders.cpp,
+// Goalkeeper, inc_set()); one that nobody here knows is refused, and no longer taken without a word.
+static int64_t linux_socket_option(Esper *me, const uint64_t *frame, bool set) {
+    const Genten *const file = file_of(me, frame);
+    if (file == nullptr) return -9; // -EBADF
+    const Genten &f = *file;
+    if (!socket_kind(f.kind)) return -88; // -ENOTSOCK
+    const int level = static_cast<int>(frame[1]), name = static_cast<int>(frame[2]), s = f.sock_idx;
+    int32_t len = static_cast<int32_t>(frame[4]);
+    if (!set && !pr2_copy_from_user(me, frame[4], &len, sizeof len)) return -14;
+    if (len < 0) return -22;
+    const uint32_t n = static_cast<uint32_t>(len) < kOptionMost ? static_cast<uint32_t>(len) : kOptionMost;
+    uint8_t value[kOptionMost] = {};
+    if (set) {
+        if (level == 1 && name != 25 /*SO_BINDTODEVICE*/ && n < 4) return -22;
+        if (n != 0 && !pr2_copy_from_user(me, frame[3], value, n)) return -14;
+        return f.kind == FdKind::unix_sock ? inc_set(s, level, name, value, n, net_rights(me))
+             : f.kind == FdKind::netlink   ? keeper_set(s, level, name, value, n, net_rights(me))
+                                           : antenna_set(s, level, name, value, n, net_rights(me));
+    }
+    int64_t has = f.kind == FdKind::unix_sock ? inc_get(s, level, name, value, n)
+                : f.kind == FdKind::netlink   ? keeper_get(s, level, name, value, n)
+                                              : antenna_get(s, level, name, value, n);
+    if (has < 0) return has;
+    if (has > static_cast<int64_t>(n)) has = n;
+    len = static_cast<int32_t>(has);
+    if (len != 0 && !pr2_copy_to_user(me, frame[3], value, static_cast<uint64_t>(len))) return -14;
+    return pr2_copy_to_user(me, frame[4], &len, sizeof len) ? 0 : -14;
+}
+
+// ---- [Telepath] 念話: messages through sockets ------------------------------
+// sendto, recvfrom, sendmsg and recvmsg on every kind of socket, and read,
+// write, readv and writev: one datagram per call, whatever it is scattered over;
+// sendmmsg and recvmmsg do what sendmsg and recvmsg do several times over. Each
+// call is first turned into an OutMessage or an InMessage; from there on they
+// are all the same. They used to be four separate programs that knew different
+// subsets of the sockets, flags and errors.
+//  - What a unix socket carries goes straight from the sender's memory into the
+//    message, and from there into the receiver's (UserHand). The bytes of the others
+//    go through PR2 copies and g_message_stage. A receive writes data first, then the
+//    control messages, the address, msg_flags and msg_controllen (Linux ____sys_recvmsg).
+//  - A datagram is sent whole or refused (EMSGSIZE). What a receiver has no
+//    room for is gone, and MSG_TRUNC says so; a stream keeps it.
+//  - A call that sleeps is replayed from its svc. Nothing staged here, and no
+//    reference but what is in Esper::call (the socket, and a message that waits for
+//    a place in front of its receiver) may be held at that point: it may never
+//    come back to this kernel stack.
+//  - [Accelerator] A blocking stream send goes on until everything is sent,
+//    recv(MSG_WAITALL) until everything has arrived; the count so far is noted
+//    before each sleep and the replay goes on from it.
+constexpr uint32_t kMsgOob = 0x1, kMsgPeek = 0x2, kMsgCtrunc = 0x8, kMsgTrunc = 0x20, kMsgDontwait = 0x40,
+                   kMsgWaitall = 0x100, kMsgErrqueue = 0x2000, kMsgMore = 0x8000, kMsgWaitforone = 0x10000,
+                   kMsgFastopen = 0x20000000,
+                   kMsgCmsgCloexec = 0x40000000, kMsgCmsgCompat = 0x80000000;
+constexpr uint64_t kMaxTransfer = 0x7ffff000; // Linux MAX_RW_COUNT
+constexpr uint64_t kMaxSegments = 1024;       // UIO_MAXIOV
+
+struct UserMsgHdr {
+    uint64_t name;
+    uint32_t namelen, pad0;
+    uint64_t iov, iovlen, control, controllen;
+    uint32_t flags, pad1;
+};
+static_assert(sizeof(UserMsgHdr) == 56);
+constexpr uint64_t kHdrNamelen = 8, kHdrControllen = 40, kHdrFlags = 48;
+struct UserMmsgHdr { // of sendmmsg and recvmmsg: a header, and what came of it
+    UserMsgHdr header;
+    uint32_t length, pad;
+};
+static_assert(sizeof(UserMmsgHdr) == 64);
+struct ControlHdr {
+    uint64_t len;
+    int32_t level, type;
+};
+static_assert(sizeof(ControlHdr) == 16);
+
+// Good for one attempt on this CPU: nothing in here lives across a park.
+constexpr uint32_t kStage = 8192;
+static uint8_t g_message_stage[kMaxCpus][kStage];
+static IoVec g_message_iov[kMaxCpus][kMaxSegments];
+
+// Where a call's bytes are: one buffer, or a vector copied to g_message_iov;
+struct Buffers {
+    const IoVec *iov = nullptr;
+    uint64_t count = 1, total = 0;
+    IoVec one = {};
+    const Genten *file = nullptr; // ... or it is a file's, from byte `from` on (sendfile())
+    uint64_t from = 0;
+    const IoVec &at(uint64_t i) const { return iov != nullptr ? iov[i] : one; }
+};
+
+static Buffers one_buffer(uint64_t base, uint64_t len) {
+    Buffers b;
+    b.total = len < kMaxTransfer ? len : kMaxTransfer;
+    b.one = {base, b.total};
+    return b;
+}
+
+// `too_many`: -EMSGSIZE in a msghdr, -EINVAL for readv / writev.
+static int64_t load_vector(Esper *me, uint64_t va, uint64_t count, int64_t too_many, Buffers *out) {
+    constexpr uint64_t kCeiling = 1ull << 39; // of EL0 addresses
+    if (count > kMaxSegments) return too_many;
+    IoVec *iov = g_message_iov[arch::this_cpu_id()];
+    if (count != 0 && !pr2_copy_from_user(me, va, iov, count * sizeof(IoVec))) return -14;
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        if (static_cast<int64_t>(iov[i].len) < 0) return -22;
+        if (iov[i].len != 0 && (iov[i].base >= kCeiling || iov[i].len > kCeiling - iov[i].base)) return -14;
+        if (iov[i].len > kMaxTransfer - total) iov[i].len = kMaxTransfer - total;
+        total += iov[i].len;
+    }
+    out->iov = iov;
+    out->count = count;
+    out->total = total;
+    return 0;
+}
+
+// ---- process_vm_readv(2), process_vm_writev(2) --------------------------------------------------
+// From the memory of another process to the caller's, or the other way: what that one could read or write itself (ptrace() and
+// /proc/<pid>/mem do not ask that). It goes as far as it can, and that far is the answer.
+static int64_t linux_process_vm(Esper *me, const uint64_t *frame, bool write) {
+    const uint64_t n = frame[4];
+    Buffers mine;
+    if (frame[5] != 0) return -22; // no flag means anything yet
+    if (const int64_t no = load_vector(me, frame[1], frame[2], -22, &mine); no != 0) return no;
+    if (mine.total == 0) return 0;
+    if (n > kMaxSegments) return -22;
+    struct Vector {
+        IoVec *const at;
+        explicit Vector(uint64_t n) : at(n != 0 ? static_cast<IoVec *>(dark_matter_alloc(n * sizeof(IoVec))) : nullptr) {}
+        ~Vector() { if (at != nullptr) dark_matter_free(at); }
+        Vector(const Vector &) = delete;
+        Vector &operator=(const Vector &) = delete;
+    };
+    const Vector its(n);
+    if (its.at == nullptr) return n == 0 ? 0 : -12;
+    if (!pr2_copy_from_user(me, frame[3], its.at, n * sizeof(IoVec))) return -14;
+    uint64_t any = 0;
+    for (uint64_t i = 0; i < n; any |= its.at[i++].len)
+        if (static_cast<int64_t>(its.at[i].len) < 0) return -22;
+    if (any == 0) return 0;
+
+    struct Look { // that one, and its memory, stay there
+        Esper *t = nullptr;
+        ~Look() { if (t != nullptr) esper_look_away(); }
+    } look;
+    {
+        const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+        Esper *const t = esper_meant_locked(me, static_cast<int32_t>(frame[0]));
+        const int64_t no = t == nullptr || t->mm == nullptr || !esper_task_alive(*t) ? -3 : church_may_look(me, t, /*attach=*/true) ? 0 : -1;
+        if (no == 0) esper_look_locked(*(look.t = t));
+        anti_skill_unlock_irqrestore(g_esper_lock, flags);
+        if (no != 0) return no;
+    }
+    char piece[1024];
+    uint64_t done = 0, k = 0, in = 0; // (it is at byte `in` of the k-th of the caller's)
+    for (uint64_t i = 0; i < n; ++i) {
+        for (uint64_t at = 0; at < its.at[i].len && done < mine.total;) {
+            const IoVec &here = mine.at(k);
+            if (in == here.len) {
+                ++k;
+                in = 0;
+                continue;
+            }
+            const uint64_t there = its.at[i].base + at, own = here.base + in;
+            uint64_t some = sizeof piece;
+            const uint64_t most[] = {its.at[i].len - at, here.len - in, 4096 - (there & 4095), 4096 - (own & 4095)};
+            for (const uint64_t m : most) some = some < m ? some : m;
+            if (!(write ? pr2_copy_from_user(me, own, piece, some) && pr2_copy_to_user(look.t, there, piece, some)
+                        : pr2_copy_from_user(look.t, there, piece, some) && pr2_copy_to_user(me, own, piece, some)))
+                return done != 0 ? static_cast<int64_t>(done) : -14;
+            done += some;
+            at += some;
+            in += some;
+        }
+    }
+    return static_cast<int64_t>(done);
+}
+
+// Walk `n` bytes of the buffers from byte `off` on: f(user address, length,
+// bytes before it) returns how many it dealt with; fewer than asked ends the
+// walk. Returns the sum.
+template <typename F>
+static uint64_t each_piece(const Buffers &b, uint64_t off, uint64_t n, F f) {
+    uint64_t done = 0;
+    for (uint64_t i = 0; i < b.count && done < n; ++i) {
+        const IoVec v = b.at(i);
+        if (off >= v.len) { off -= v.len; continue; }
+        const uint64_t part = v.len - off < n - done ? v.len - off : n - done;
+        const uint64_t got = f(v.base + off, part, done);
+        done += got;
+        if (got < part) break;
+        off = 0;
+    }
+    return done;
+}
+static bool gather(Esper *me, const Buffers &b, uint64_t off, uint8_t *to, uint64_t n) {
+    if (b.file != nullptr) return linux_file_pread(*b.file, reinterpret_cast<char *>(to), n, b.from + off) == static_cast<int64_t>(n);
+    return each_piece(b, off, n, [&](uint64_t va, uint64_t len, uint64_t at) -> uint64_t {
+               return pr2_copy_from_user(me, va, to + at, len) ? len : 0;
+           }) == n;
+}
+static uint64_t scatter(Esper *me, const Buffers &b, uint64_t off, const uint8_t *from, uint64_t n) {
+    return each_piece(b, off, n, [&](uint64_t va, uint64_t len, uint64_t at) -> uint64_t {
+        return pr2_copy_to_user(me, va, from + at, len) ? len : 0;
+    });
+}
+// How far the caller can be given bytes. A stream keeps what lies beyond.
+static uint32_t writable_prefix(Esper *me, const Buffers &b, uint64_t off, uint64_t n) {
+    return static_cast<uint32_t>(each_piece(b, off, n, [&](uint64_t va, uint64_t len, uint64_t) -> uint64_t {
+        return usable(me, va, len, true);
+    }));
+}
+
+// The caller's memory as a unix socket asks for it (ChannelHand): the bytes go straight from there
+// into a message, and out of one. If another thread takes some of it away between the question and
+// the deed, the access is skipped (el1_sync_fixup), and the message is not sent, or is lost.
+struct UserHand {
+    Esper *const me;
+    const Buffers &data;
+    uint64_t off;    // so much of it has been dealt with
+    const bool into;
+
+    static bool reach(void *with, uint32_t n) {
+        const UserHand &u = *static_cast<const UserHand *>(with);
+        return u.data.file != nullptr || each_piece(u.data, u.off, n, [&](uint64_t va, uint64_t len, uint64_t) -> uint64_t { return usable(u.me, va, len, u.into); }) == n;
+    }
+    static bool move(void *with, uint8_t *here, uint32_t n) {
+        UserHand &u = *static_cast<UserHand *>(with);
+        if (u.data.file != nullptr) {
+            const bool there = gather(u.me, u.data, u.off, here, n);
+            u.off += n;
+            return there;
+        }
+        each_piece(u.data, u.off, n, [&](uint64_t va, uint64_t len, uint64_t at) -> uint64_t {
+            if (u.into) __builtin_memcpy(reinterpret_cast<void *>(va), here + at, len);
+            else __builtin_memcpy(here + at, reinterpret_cast<const void *>(va), len);
+            return len;
+        });
+        u.off += n;
+        return !u.me->uaccess_fault;
+    }
+    ChannelHand hand() { return {this, reach, move}; }
+};
+
+// ---- [MagicName] 魔法名 ------------------------------------------------------
+// The names sockets go by: what bind, connect and a send with an address take,
+// and what accept, getsockname, getpeername and a receive give back. A name
+// comes in through take_name and leaves through give_name only (Linux
+// move_addr_to_kernel, move_addr_to_user).
+// Below here an internet address is always an Addr (Railgun): on an AF_INET6 socket it is what
+// the program sees, on an AF_INET one the last four bytes of ::ffff:a.b.c.d are.
+struct SockName {
+    uint32_t len = 0;
+    uint8_t b[128] = {};
+    uint32_t family() const { return b[0] | b[1] << 8; }
+    void start(uint32_t family, uint32_t size) {
+        __builtin_memset(b, 0, sizeof b);
+        b[0] = static_cast<uint8_t>(family);
+        len = size;
+    }
+    void port(uint16_t p) { b[2] = static_cast<uint8_t>(p >> 8); b[3] = static_cast<uint8_t>(p); }
+};
+static int64_t take_name(Esper *me, uint64_t va, uint64_t length, SockName *n) {
+    const uint32_t len = static_cast<uint32_t>(length); // (an int: a negative one is too long)
+    if (len > sizeof n->b) return -22;
+    n->len = len;
+    return len == 0 || pr2_copy_from_user(me, va, n->b, len) ? 0 : -14;
+}
+// Cut to the room there is; the length reported is the whole name's.
+static int64_t give_name(Esper *me, const SockName &n, uint64_t va, uint64_t len_va) {
+    int32_t room;
+    if (!pr2_copy_from_user(me, len_va, &room, sizeof room)) return -14;
+    if (room < 0) return -22;
+    const uint32_t part = static_cast<uint32_t>(room) < n.len ? static_cast<uint32_t>(room) : n.len;
+    if (part != 0 && !pr2_copy_to_user(me, va, n.b, part)) return -14;
+    return pr2_copy_to_user(me, len_va, &n.len, sizeof n.len) ? 0 : -14;
+}
+
+static uint32_t name_word(const uint8_t *b) { uint32_t v; __builtin_memcpy(&v, b, 4); return v; } // (as it lies there)
+// Whether an address means anything only together with a link: fe80::/10, ff01::/16, ff02::/16.
+static bool on_one_link(const uint8_t *a) {
+    return (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) || (a[0] == 0xff && ((a[1] & 15) == 1 || (a[1] & 15) == 2));
+}
+// `v6`: an AF_INET6 address is wanted, else an AF_INET one.
+static int64_t inet_place(const SockName &n, bool v6, End *at, uint32_t *link) {
+    if (n.len < (v6 ? 24u : 16u)) return -22;
+    if (n.family() != (v6 ? 10u : 2u)) return -97; // -EAFNOSUPPORT
+    at->port = be16(n.b + 2);
+    if (!v6) {
+        at->ip = addr4(n.b + 4);
+        return 0;
+    }
+    __builtin_memcpy(at->ip.b, n.b + 8, 16);
+    if (n.len >= 28 && on_one_link(n.b + 8)) *link = name_word(n.b + 24); // sin6_scope_id
+    return 0;
+}
+static void inet_name(SockName *n, bool v6, const End &at, uint32_t link) {
+    n->start(v6 ? 10 : 2, v6 ? 28 : 16);
+    n->port(at.port);
+    __builtin_memcpy(n->b + (v6 ? 8 : 4), v6 ? at.ip.b : at.ip.ip4(), v6 ? 16 : 4);
+    if (v6 && on_one_link(at.ip.b)) __builtin_memcpy(n->b + 24, &link, 4);
+}
+static void netlink_name(SockName *n, uint32_t portid, uint32_t groups) {
+    n->start(16 /*AF_NETLINK*/, 12);
+    __builtin_memcpy(n->b + 4, &portid, 4);
+    __builtin_memcpy(n->b + 8, &groups, 4);
+}
+// Where a datagram goes (Linux udp_sendmsg, raw_sendmsg, ping_v4_sendmsg and their IPv6 likes: no
+// two of them ask alike). 1: the name does not say, it goes where the socket is connected to.
+static int64_t destination(const Genten &f, AntennaKind kind, const SockName &n, End *to, uint32_t *link) {
+    const uint32_t family = n.family();
+    const bool udp = kind == AntennaKind::udp, ping = kind == AntennaKind::ping;
+    if (kind == AntennaKind::raw && n.len == 0) return 1;
+    bool v6 = f.is_v6;
+    if (v6 && udp) {
+        if (n.len < 2) return -22;
+        if (family == 0) return 1;
+        if (family != 2 && family != 10) return -22;
+        v6 = family == 10; // (it sends to IPv4 addresses, too)
+    }
+    if (n.len < (!v6 ? 16u : ping ? 28u : 24u)) return -22;
+    if (family != (v6 ? 10u : 2u) && (family != 0 || ping)) return -97;
+    SockName name = n;
+    name.b[0] = v6 ? 10 : 2;
+    if (const int64_t bad = inet_place(name, v6, to, link)) return bad;
+    if (!udp) to->port = 0;
+    return udp && to->port == 0 ? -22 : 0;
+}
+// (A path is reported with its NUL. No name at all: the family alone.)
+static void unix_name(SockName *n, const char *path, uint32_t len) {
+    n->start(1, 2 + len + (len != 0 && path[0] != 0 ? 1 : 0));
+    __builtin_memcpy(n->b + 2, path, len);
+}
+// unix_validate_addr. A path ends at its first NUL: many callers pass
+// sizeof(sockaddr_un), and what follows the path in it need not be zero. An
+// abstract name is all the bytes there are, zeroes too.
+static int64_t unix_path(const SockName &n, const char **path, uint32_t *len) {
+    if (n.len <= 2 || n.len > 2 + kChannelPathCap || n.family() != 1) return -22;
+    const char *p = reinterpret_cast<const char *>(n.b + 2);
+    uint32_t l = n.len - 2;
+    if (p[0] != 0)
+        for (l = 1; l < n.len - 2 && p[l] != 0;) ++l;
+    *path = p;
+    *len = l;
+    return 0;
+}
+
+// Whose name is `n`, for a socket (`asker`) that connects or sends to it? Linux unix_find_other():
+// a path is walked like every other, and the file it leads to asks for write permission.
+static int64_t socket_called(Esper *me, int asker, const SockName &n, ChannelHold *who) {
+    const char *path;
+    uint32_t len;
+    if (const int64_t bad = unix_path(n, &path, &len)) return bad;
+    if (path[0] == 0) return inc_find_name(asker, path, len, who);
+    char text[kChannelPathCap + 1] = {};
+    __builtin_memcpy(text, path, len);
+    Route way(me, text);
+    Found found;
+    LateranSection section;
+    if (const int64_t no = walk_to(me, section, way, Last::follow, &found)) return no;
+    if (!found.there) return -2;
+    if (!church_may(visitor(me), found.st, kMayWrite)) return -13; // -EACCES
+    return inc_find_file(asker, (found.st.mode & kTypeMask) == kTypeSock ? found.st.handle : LateranHandle(), who);
+}
+
+// The name of a socket, or of the one it is connected to (-107: none).
+static int64_t socket_name(const Genten &f, bool peer, SockName *n) {
+    const int s = f.sock_idx;
+    switch (wire_of(f)) {
+    case Wire::UnixStream:
+    case Wire::UnixPacket:
+    case Wire::UnixDgram: {
+        char path[kChannelPathCap];
+        uint32_t len = 0;
+        const int64_t r = inc_name(s, peer, path, &len);
+        if (r == 0) unix_name(n, path, len);
+        return r;
+    }
+    case Wire::Tcp:
+    case Wire::Dgram: {
+        End at;
+        uint32_t link = 0;
+        if (const int64_t no = antenna_name(s, peer, &at, &link)) return no;
+        inet_name(n, f.is_v6, at, link);
+        return 0;
+    }
+    case Wire::Netlink: {
+        uint32_t portid = 0, groups = 0;
+        keeper_name(s, peer, &portid, &groups);
+        netlink_name(n, portid, groups);
+        return 0;
+    }
+    default:
+        return -88; // -ENOTSOCK
+    }
+}
+
+// Where in a sendmmsg or recvmmsg a message is.
+struct Batch {
+    uint32_t before = 0; // messages complete
+    uint64_t until = 0;  // the end of recvmmsg's timeout (CNTVCT), 0: none
+    uint64_t length = 0; // its msg_len, 0: this is a call of one message
+    bool cut = false;    // (out) not all of it was sent
+};
+struct OutMessage {
+    Batch batch;
+    Buffers data;
+    uint32_t flags = 0;
+    bool named = false; // an address was given, if only one of length 0
+    SockName name;
+    uint64_t control = 0, control_len = 0;
+};
+struct InMessage {
+    Batch batch;
+    Buffers data;
+    uint32_t flags = 0;
+    uint64_t header = 0;             // the msghdr, 0: none to fill in
+    uint64_t name = 0, name_len = 0; // the address buffer, and where its length is
+    uint64_t control = 0, control_len = 0;
+    SockName from; // the sender's address
+    uint32_t out_flags = 0;
+    uint64_t out_control = 0;
+};
+
+// What a probe on this CPU needs to know besides the socket; set just before it runs (system
+// calls do not migrate, and the probe runs inside the same call).
+// Probes for ipc_park_unless_ready consume nothing and run under g_esper_lock.
+// A probe may take its backend's leaf lock (Antenna, channel, v6 and pty do),
+// but whoever changes something there must have released that lock before
+// item_ring() takes g_esper_lock.
+struct MessageWait {
+    uint32_t len = 0; // a receive from a TCP stream waits for so many bytes, or its end
+    ChannelWho at;    // and a unix socket for a place in the queue in front of this one
+};
+static MessageWait g_message_wait[kMaxCpus];
+static bool stream_has_come(int s) { return antenna_recv_ready(s, g_message_wait[arch::this_cpu_id()].len); }
+static bool datagram_has_come(int s) { return antenna_recv_ready(s); }
+static bool there_is_a_place(int) { return inc_room_ready(g_message_wait[arch::this_cpu_id()].at); }
+
+// Interrupts are off as long as a call runs. One that moves much more than this through a unix
+// socket goes back to user mode in between, where all that has been waiting gets in, is made
+// again, and goes on from the count noted.
+constexpr uint64_t kInOneGo = 1u << 20;
+
+// The control messages of a send, one by one: f(header, where its data is). Every header is
+// checked. (Linux for_each_cmsghdr, CMSG_OK)
+template <typename F>
+static int64_t each_control(Esper *me, const OutMessage &m, F f) {
+    if (m.control_len == 0) return 0;
+    if (!ensure_user(me, m.control, m.control_len)) return -14;
+    for (uint64_t at = 0; m.control_len - at >= sizeof(ControlHdr);) {
+        const uint64_t left = m.control_len - at;
+        ControlHdr h;
+        if (!pr2_copy_from_user(me, m.control + at, &h, sizeof h)) return -14;
+        if (h.len < sizeof h || h.len > left) return -22;
+        if (const int64_t no = f(h, m.control + at + sizeof h)) return no;
+        const uint64_t step = (h.len + 7) & ~uint64_t(7);
+        if (step >= left) break;
+        at += step;
+    }
+    return 0;
+}
+// May the caller say that it is `said`? All may tell who they are, by any of their ids, and those with
+// the right to become somebody else that they are that one. (Linux scm_check_creds())
+static int64_t credentials(Esper *me, const SocketCred &said, ChannelCred *cred) {
+    uint32_t uid, gid;
+    if (!linux_id_meant(me, said.uid, false, &uid) || !linux_id_meant(me, said.gid, true, &gid)) return -22;
+    const auto has = [&](uint32_t cap) { return (me->cap_eff >> cap & 1) != 0; };
+    const bool itself = static_cast<uint32_t>(said.pid) == number_seen(me->group->number, me);
+    if (!(itself || has(21 /*CAP_SYS_ADMIN*/)) ||
+        !(uid == me->uid || uid == me->euid || uid == me->suid || has(7 /*CAP_SETUID*/)) ||
+        !(gid == me->gid || gid == me->egid || gid == me->sgid || has(6 /*CAP_SETGID*/))) return -1; // -EPERM
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    *cred = {NumberRef(itself ? me->group->number : number_meant_locked(me, said.pid)), uid, gid};
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return cred->process ? 0 : -3; // -ESRCH
+}
+// What goes along with a message to a unix socket. What is not on its way in the end is given back,
+// at the latest when this goes: before any sleep.
+struct Load : ChannelLoad {
+    ~Load() { inc_unload(*this); }
+};
+// (Linux __scm_send) The descriptors of all SCM_RIGHTS go together, or the call fails and passes none.
+// With the later pieces of a stream (`fds` is false) they do not go again, but who writes them does.
+static int64_t load_control(Esper *me, const OutMessage &m, bool fds, ChannelLoad *load) {
+    constexpr uint64_t kUnbound = 1ull << 21 /*CAP_SYS_ADMIN*/ | 1ull << 24 /*CAP_SYS_RESOURCE*/;
+    load->self = {NumberRef(me->group->number), me->uid, me->gid};
+    load->payer = me->uid;
+    load->may = (me->cap_eff & kUnbound) != 0 ? UINT64_MAX : me->group->rlimits[7 /*RLIMIT_NOFILE*/].cur;
+    return each_control(me, m, [&](const ControlHdr &h, uint64_t data) -> int64_t {
+        const uint64_t bytes = h.len - sizeof h, count = bytes / sizeof(int32_t);
+        if (h.level != 1 /*SOL_SOCKET*/) return 0;
+        if (h.type == 2 /*SCM_CREDENTIALS*/) {
+            SocketCred said;
+            if (bytes != sizeof said) return -22;
+            if (!pr2_copy_from_user(me, data, &said, sizeof said)) return -14;
+            load->told = true;
+            return credentials(me, said, &load->cred);
+        }
+        if (h.type != 1 /*SCM_RIGHTS*/) return -22;
+        if (count == 0 || !fds) return 0;
+        if (count > kChannelMostFds - load->nfds) return -22;
+        int32_t number[kChannelMostFds];
+        if (!pr2_copy_from_user(me, data, number, count * sizeof number[0])) return -14;
+        auto **const all = static_cast<Genten **>(dark_matter_alloc((load->nfds + count) * sizeof(Genten *)));
+        if (all == nullptr) return -12;
+        for (uint32_t i = 0; i < load->nfds; ++i) all[i] = load->fds[i];
+        dark_matter_free(load->fds);
+        load->fds = all;
+        for (uint64_t i = 0; i < count; ++i) {
+            // (One that is only a name, O_PATH, goes like any other: Linux fget_raw().)
+            Genten *const f = mokuroku_get(*me->files, static_cast<uint32_t>(number[i]));
+            if (f == nullptr) return -9;
+            load->fds[load->nfds++] = f;
+        }
+        return 0;
+    });
+}
+// (Linux __sock_cmsg_send(), and __scm_send() again) To TCP and netlink there is nothing to say.
+static int64_t check_control(Esper *me, const OutMessage &m, Wire w) {
+    return each_control(me, m, [&](const ControlHdr &h, uint64_t data) -> int64_t {
+        if (h.level != 1 /*SOL_SOCKET*/ || (w == Wire::Tcp && (h.type == 1 || h.type == 2))) return 0;
+        SocketCred said;
+        ChannelCred cred;
+        if (h.type != 2 /*SCM_CREDENTIALS*/ || h.len != sizeof h + sizeof said) return -22;
+        return pr2_copy_from_user(me, data, &said, sizeof said) ? credentials(me, said, &cred) : -14;
+    });
+}
+// How this one datagram is to go. (Linux ip_cmsg_send, ip6_datagram_send_ctl)
+static int64_t load_manner(Esper *me, const OutMessage &m, Manner *how) {
+    return each_control(me, m, [&](const ControlHdr &h, uint64_t data) -> int64_t {
+        const uint64_t n = h.len - sizeof h;
+        uint8_t v[20] = {};
+        if (h.level == 1 /*SOL_SOCKET*/) return h.type == 1 || h.type == 2 ? 0 : -22; // (those are for unix sockets)
+        if (h.level != 0 /*IPPROTO_IP*/ && h.level != 41 /*IPPROTO_IPV6*/) return 0;
+        if (n != 0 && !pr2_copy_from_user(me, data, v, n < sizeof v ? n : sizeof v)) return -14;
+        int32_t word = static_cast<int32_t>(name_word(v));
+        const auto small = [&](int32_t least, int16_t *to) -> int64_t {
+            if (word < least || word > 255) return -22;
+            *to = static_cast<int16_t>(word);
+            return 0;
+        };
+        if (h.level == 0) {
+            if (h.type == 1 /*IP_TOS*/ && n == 1) word = v[0];
+            else if (n != (h.type == 8 ? 12u : 4u)) return -22;
+            if (h.type == 1) return small(0, &how->tos);
+            if (h.type == 2 /*IP_TTL*/) return small(1, &how->ttl);
+            if (h.type != 8 /*IP_PKTINFO*/) return -22;
+            if (word != 0) how->link = static_cast<uint32_t>(word);
+            how->from = addr4(v + 4);
+            return 0;
+        }
+        if (h.type == 50 || h.type == 2 /*IPV6_PKTINFO, IPV6_2292PKTINFO*/) {
+            if (n < 20) return -22;
+            __builtin_memcpy(how->from.b, v, 16);
+            if (const uint32_t link = name_word(v + 16); link != 0) how->link = link;
+            return 0;
+        }
+        if (n != 4) return -22;
+        if (h.type == 52 || h.type == 8 /*IPV6_HOPLIMIT, IPV6_2292HOPLIMIT*/) return small(-1, &how->ttl);
+        return h.type == 67 /*IPV6_TCLASS*/ ? small(-1, &how->tos) : -22;
+    });
+}
+
+// Send as much as fits right now into a TCP stream, from byte *done on: 0 once all of it is
+// sent, or an error (-11: no room).
+[[gnu::noinline]] static int64_t send_tcp(Esper *me, const Genten &f, const OutMessage &m, uint64_t *done) {
+    const int s = f.sock_idx;
+    if ((m.flags & kMsgFastopen) != 0) return -95; // -EOPNOTSUPP
+    // (An address is not looked at. MSG_OOB goes as ordinary data: nobody here has a use for urgent ones.)
+    uint8_t *stage = g_message_stage[arch::this_cpu_id()];
+    for (;;) {
+        const uint64_t left = m.data.total - *done;
+        const uint32_t n = left < kStage ? static_cast<uint32_t>(left) : kStage;
+        if (!gather(me, m.data, *done, stage, n)) return -14;
+        const int64_t r = antenna_write(s, stage, n, left > n || (m.flags & kMsgMore) != 0);
+        if (r > 0) *done += static_cast<uint64_t>(r);
+        if (r < static_cast<int64_t>(n) && hound_hunts()) continue; // (there was no memory for the rest)
+        if (r < 0) return r;
+        if (r == 0 || *done >= m.data.total) return 0;
+    }
+}
+
+// One datagram into the network. (The bytes go straight to where the packet is made around them.)
+[[gnu::noinline]] static int64_t send_network(Esper *me, const Genten &f, const OutMessage &m) {
+    const AntennaKind kind = antenna_kind(f.sock_idx);
+    if (m.data.total > 65535) return -90; // -EMSGSIZE
+    if (m.flags & kMsgOob) return -95;
+    const uint32_t total = static_cast<uint32_t>(m.data.total);
+    Manner how;
+    End to;
+    if (m.named) {
+        const int64_t r = destination(f, kind, m.name, &to, &how.link);
+        if (r < 0) return r;
+        if (r == 0) how.to = &to;
+    }
+    if (const int64_t bad = load_manner(me, m, &how)) return bad;
+    Letter *l = letter_new(kHeadRoom + total + kLetterTail);
+    if (l == nullptr) return -105; // -ENOBUFS
+    l->at = kHeadRoom;
+    l->len = total;
+    if (!gather(me, m.data, 0, l->begin(), total)) {
+        letter_free(l);
+        return -14;
+    }
+    return antenna_send(f.sock_idx, how, l, (m.flags & kMsgMore) != 0);
+}
+
+// Netlink: what the kernel says to it is there when this returns.
+[[gnu::noinline]] static int64_t send_netlink(Esper *me, const Genten &f, const OutMessage &m) {
+    if (m.flags & kMsgOob) return -95;
+    if (m.data.total == 0) return -61; // -ENODATA
+    KeeperMail to;
+    if (m.name.len != 0) {
+        if (m.name.len < 12 || m.name.family() != 16 /*AF_NETLINK*/) return -22;
+        to = {true, name_word(m.name.b + 4), name_word(m.name.b + 8)};
+    }
+    if (m.data.total > kStage) return -90;
+    const uint32_t total = static_cast<uint32_t>(m.data.total);
+    uint8_t *stage = g_message_stage[arch::this_cpu_id()];
+    return gather(me, m.data, 0, stage, total) ? keeper_send(f.sock_idx, to, stage, total, number_seen(me->group->number, me), net_rights(me)) : -14;
+}
+
+static bool give_length(Esper *me, const Batch &b, int64_t r) {
+    const uint32_t n = static_cast<uint32_t>(r);
+    return b.length == 0 || pr2_copy_to_user(me, b.length, &n, sizeof n);
+}
+
+// Into a unix stream. (Linux unix_stream_sendmsg())
+[[gnu::noinline]] static int64_t send_channel(Esper *me, uint64_t *frame, const Genten &f, const OutMessage &m, bool nowait) {
+    const int idx = esper_running_index(), s = f.sock_idx;
+    const uint64_t total = m.data.total;
+    uint64_t done = linux_xfer_resume(me);
+    const uint64_t stop = done + kInOneGo;
+    Stretch so_far = done != 0 ? Stretch::behind : me->io_wait.identity == f.identity ? Stretch::again : Stretch::first;
+    UserHand from{me, m.data, done, false};
+    for (;;) {
+        int64_t r;
+        {
+            Load load;
+            r = load_control(me, m, /*fds=*/done == 0, &load);
+            if (r == 0 && (m.flags & kMsgOob) != 0) r = -95;                  // -EOPNOTSUPP
+            if (r == 0 && m.name.len != 0) r = inc_connected(s) ? -106 : -95; // -EISCONN
+            while (r == 0) {
+                r = hound_tried([&] { return inc_stream_send(s, total - done, from.hand(), load, so_far); });
+                if (r <= 0) break;
+                done += static_cast<uint64_t>(r);
+                so_far = Stretch::behind;
+                r = 0;
+                if (done == total || done >= stop) break;
+            }
+        }
+        if (r == 0 && done < total) {
+            linux_xfer_note(me, done, m.batch.before, m.batch.until);
+            call_goes_on(*me);
+            return kFdParked;
+        }
+        if (r != -11 || nowait) return done != 0 ? static_cast<int64_t>(done) : r;
+        // (A handler may end the call here: with this count.)
+        if (done != 0) (void)give_length(me, m.batch, static_cast<int64_t>(done));
+        linux_xfer_note(me, done, m.batch.before, m.batch.until);
+        if (ipc_park_unless_ready(idx, rest_for(Thing::channel, s, kHearOut | kHearEnd), frame, inc_send_ready))
+            return kFdParked;
+        if (done == 0) so_far = Stretch::again;
+    }
+}
+
+// A message to another unix socket. (Linux unix_dgram_sendmsg()) It is made first, and counts at this
+// one; then it goes to whoever has the name by that time. While it waits for a place there the call
+// keeps it, and begins with that when it is made again.
+[[gnu::noinline]] static int64_t send_parcel(Esper *me, uint64_t *frame, const Genten &f, Wire w, const OutMessage &m, bool nowait) {
+    const int idx = esper_running_index(), s = f.sock_idx;
+    const bool named = m.name.len != 0 && w == Wire::UnixDgram; // (SOCK_SEQPACKET does not look at an address)
+    for (;;) {
+        Parcel *p = me->call.parcel;
+        me->call.parcel = nullptr;
+        int64_t r = 0;
+        if (p == nullptr) {
+            {
+                Load load;
+                UserHand from{me, m.data, 0, false};
+                const char *path;
+                uint32_t len;
+                r = inc_message_begin(s);
+                if (r == 0) r = load_control(me, m, /*fds=*/true, &load);
+                if (r == 0 && (m.flags & kMsgOob) != 0) r = -95;
+                if (r == 0 && named) r = unix_path(m.name, &path, &len);
+                if (r == 0) r = inc_autobind(s, /*asked=*/true);
+                if (r == 0) p = inc_message_make(s, named, m.data.total, from.hand(), load, &r);
+            }
+            if (p == nullptr) {
+                if (r != -11 || nowait) return r;
+                linux_xfer_note(me, 0, m.batch.before, m.batch.until);
+                if (ipc_park_unless_ready(idx, rest_for(Thing::channel, s, kHearOut | kHearEnd), frame, inc_send_ready))
+                    return kFdParked;
+                continue;
+            }
+        }
+        MessageWait &wait = g_message_wait[arch::this_cpu_id()];
+        do { // (again, if it was closed since: another may have the name by now)
+            ChannelHold to;
+            r = named ? socket_called(me, s, m.name, &to) : 0;
+            if (r == 0) r = inc_message_send(s, named ? &to : nullptr, p, !nowait, &wait.at);
+        } while (r == kChannelGone);
+        if (r >= 0) return r;
+        if (r != -11 || nowait) {
+            inc_message_drop(p);
+            return r;
+        }
+        me->call.parcel = p;
+        linux_xfer_note(me, 0, m.batch.before, m.batch.until);
+        if (ipc_park_unless_ready(idx, rest_for(Thing::channel_room, wait.at.idx, kHearOut | kHearEnd), frame, there_is_a_place))
+            return kFdParked;
+    }
+}
+
+[[gnu::noinline]] static int64_t linux_send_message(Esper *me, uint64_t *frame, const Genten &f,
+                                                    const OutMessage &m) {
+    const Wire w = wire_of(f);
+    const int idx = esper_running_index(), s = f.sock_idx;
+    me->epipe_quiet = !is_stream(w);
+    const bool nowait = f.nonblock() || (m.flags & kMsgDontwait) != 0 || idx < 0;
+    uint64_t done = 0;
+    int64_t r;
+    if (is_unix(w)) {
+        r = w == Wire::UnixStream ? send_channel(me, frame, f, m, nowait) : send_parcel(me, frame, f, w, m, nowait);
+        if (r != kFdParked) linux_xfer_end(me);
+        return r;
+    }
+    if (w == Wire::Tcp) done = linux_xfer_resume(me);
+    while (done == 0 || done < m.data.total) {
+        r = done != 0 || w == Wire::Dgram ? 0 : check_control(me, m, w); // (send_network() has its own)
+        if (r == 0) r = w == Wire::Tcp ? send_tcp(me, f, m, &done) : w == Wire::Dgram ? send_network(me, f, m) : send_netlink(me, f, m);
+        if (r != -11 || nowait || w == Wire::Netlink) break;
+        // (A handler may end the call here: with this count, or this message.)
+        if (done != 0) (void)give_length(me, m.batch, static_cast<int64_t>(done));
+        linux_xfer_note(me, done, m.batch.before, m.batch.until);
+        if (ipc_park_unless_ready(idx, rest_for(Thing::antenna, s, kHearOut | kHearEnd), frame, antenna_send_ready))
+            return kFdParked;
+    }
+    linux_xfer_end(me);
+    if (done != 0) return static_cast<int64_t>(done); // once part is sent the count is the answer; the error is the next call's
+    return r == kNoPortLeft ? -11 : r;
+}
+
+// The control messages of a receive, one behind the other. (Linux put_cmsg())
+struct Notes {
+    Esper *const me;
+    uint64_t at, left; // where the next one goes (0: nowhere), and how much room there is
+    bool cut = false;
+
+    // The head of one whose `n` bytes are there already.
+    void head(int32_t type, uint32_t n) {
+        const uint64_t whole = sizeof(ControlHdr) + n, space = (whole + 7) & ~uint64_t(7);
+        const ControlHdr h = {whole < left ? whole : left, 1 /*SOL_SOCKET*/, type};
+        if (!pr2_copy_to_user(me, at, &h, sizeof h)) return;
+        const uint64_t step = space < left ? space : left; // (CMSG_SPACE, not CMSG_LEN: OpenSSH's mm_receive_fd() compares it)
+        at += step;
+        left -= step;
+    }
+    void put(int32_t type, const void *what, uint32_t n) {
+        const uint64_t room = at != 0 && left >= sizeof(ControlHdr) ? left - sizeof(ControlHdr) : 0;
+        cut = cut || room < n;
+        if (at == 0 || left < sizeof(ControlHdr)) return;
+        if (room == 0 || pr2_copy_to_user(me, at + sizeof(ControlHdr), what, room < n ? room : n)) head(type, n);
+    }
+};
+// Descriptors that have come along get numbers, as many as there is room for. The rest is closed, and
+// MSG_CTRUNC says so: kept for a later call they would turn up with bytes that they do not belong
+// to. (Linux scm_detach_fds(), receive_fd())
+static void give_descriptors(Esper *me, Notes &notes, ChannelTake &take, bool shut) {
+    const uint64_t places = notes.at != 0 && notes.left > sizeof(ControlHdr) ? (notes.left - sizeof(ControlHdr)) / sizeof(int32_t) : 0;
+    uint32_t n = 0;
+    for (; n < take.nfds && n < places; ++n) {
+        const int fd = hound_tried([&] { return mokuroku_reserve(*me->files, 0, linux_fd_limit(me)); });
+        if (fd < 0) break;
+        if (!pr2_copy_to_user(me, notes.at + sizeof(ControlHdr) + n * sizeof fd, &fd, sizeof fd)) {
+            mokuroku_give_back(*me->files, static_cast<uint32_t>(fd));
+            break;
+        }
+        // (Close-on-exec if the receiver asks for it, never because the sender's was.)
+        mokuroku_lead(*me->files, static_cast<uint32_t>(fd), take.fds[n], shut);
+    }
+    if (n != 0) notes.head(1 /*SCM_RIGHTS*/, n * sizeof(int32_t));
+    if (n < take.nfds) notes.cut = true;
+    for (; n < take.nfds; ++n) genten_drop(take.fds[n]);
+    dark_matter_free(take.fds);
+    take.fds = nullptr;
+    take.nfds = 0;
+}
+// When it has come, who has written it, and which descriptors have come along: as far as the caller
+// has asked for that, and has room for it. (Linux __sock_recv_timestamp(), scm_recv_unix())
+static void tell(Esper *me, int s, InMessage &m, ChannelTake &take) {
+    Notes notes{me, m.header != 0 ? m.control : 0, m.control_len};
+    if (const uint8_t as = take.when != 0 ? inc_wants_when(s) : 0; as != 0) {
+        const bool fine = as == 35 || as == 64; // SO_TIMESTAMPNS
+        const uint64_t when[2] = {take.when / 1000000000, take.when % 1000000000 / (fine ? 1 : 1000)};
+        notes.put(as, when, sizeof when);
+    }
+    if (inc_wants_cred(s)) {
+        const auto seen = [&](uint32_t id, bool group) { return !take.knows ? 0 : id == UINT32_MAX ? 65534 : linux_id_seen(me, id, group); };
+        const ChannelCred &c = take.cred;
+        const SocketCred who = {static_cast<int32_t>(c.process.seen(me)), seen(c.uid, false), seen(c.gid, true)};
+        notes.put(2 /*SCM_CREDENTIALS*/, &who, sizeof who);
+    }
+    if (take.nfds != 0) give_descriptors(me, notes, take, (m.flags & kMsgCmsgCloexec) != 0);
+    m.out_control = m.control_len - notes.left;
+    if (notes.cut) m.out_flags |= kMsgCtrunc;
+}
+
+static int64_t finish_receive(Esper *me, const InMessage &m, int64_t r) {
+    if (r < 0) return r;
+    if (m.name != 0)
+        if (const int64_t bad = give_name(me, m.from, m.name, m.name_len)) return bad;
+    if (m.header != 0) {
+        const uint32_t flags = m.out_flags | (m.flags & kMsgCmsgCloexec);
+        if (!pr2_copy_to_user(me, m.header + kHdrFlags, &flags, sizeof flags) ||
+            !pr2_copy_to_user(me, m.header + kHdrControllen, &m.out_control, sizeof m.out_control)) return -14;
+    }
+    return give_length(me, m.batch, r) ? r : -14;
+}
+
+// A unix stream. (Linux unix_stream_read_generic()) It waits until there is what SO_RCVLOWAT asks for,
+// one byte if nobody has said anything else, and with MSG_WAITALL for all of it; who only looks gets
+// what there is. Descriptors come with the first byte of their message, and end the read.
+[[gnu::noinline]] static int64_t receive_channel(Esper *me, uint64_t *frame, const Genten &f, InMessage &m) {
+    const int idx = esper_running_index(), s = f.sock_idx;
+    const uint64_t total = m.data.total, low = inc_low_water(s);
+    const bool peek = (m.flags & kMsgPeek) != 0;
+    const bool nowait = f.nonblock() || (m.flags & kMsgDontwait) != 0 || idx < 0;
+    const uint64_t target = (m.flags & kMsgWaitall) != 0 || total < low ? total : low;
+    uint64_t done = linux_xfer_resume(me);
+    const uint64_t stop = done + kInOneGo;
+    ChannelTake take;
+    take.peek = peek;
+    if (done != 0) {
+        m.name = 0; // (it has been told whom this is from, and where the length was lies what it came to)
+        take.knows = me->xfer_knows;
+        take.cred = me->xfer_writer;
+    }
+    UserHand to{me, m.data, done, true};
+    for (;;) {
+        take.behind = done != 0;
+        const uint64_t left = total - done, most = stop - done;
+        const int64_t r = inc_stream_recv(s, left < most ? left : most, to.hand(), &take);
+        if (r > 0) done += static_cast<uint64_t>(r);
+        const bool over = r >= 0 ? peek || take.last || take.ended || done >= total || (nowait && done < stop) : r != -11 || nowait;
+        const bool more = !over && done >= stop; // (not more in one go)
+        if (!more && (over || (done != 0 && done >= target))) {
+            if (done == 0 && r < 0) return r;
+            if (take.from_len != 0) unix_name(&m.from, take.from, take.from_len); // (no name: no address)
+            tell(me, s, m, take);
+            return static_cast<int64_t>(done);
+        }
+        // A handler may end the call here with this count (linux_xfer_cut_short),
+        // and nobody fills in the header then: it has to say so already.
+        if (done != 0) {
+            if (take.from_len != 0) unix_name(&m.from, take.from, take.from_len);
+            tell(me, s, m, take);
+            (void)finish_receive(me, m, static_cast<int64_t>(done));
+            m.name = 0;
+        }
+        linux_xfer_note(me, done, m.batch.before, m.batch.until);
+        if (done != 0) { // (the header no longer says)
+            me->xfer_control = m.control_len;
+            me->xfer_knows = take.knows;
+            me->xfer_writer = take.cred;
+        }
+        take.cred = {}; // (nobody lets go of it here if this goes to sleep)
+        if (more) call_goes_on(*me);
+        if (more || ipc_park_unless_ready(idx, rest_for(Thing::channel, s, kHearIn | kHearEnd), frame, peek ? inc_peek_ready : inc_recv_ready))
+            return kFdParked;
+        if (done != 0) take.cred = me->xfer_writer;
+    }
+}
+
+// TCP. (Linux tcp_recvmsg) It waits until there is what SO_RCVLOWAT asks for, one byte if nobody
+// has said anything else, and with MSG_WAITALL for all of it, also when it only looks. An error or
+// the end met behind bytes that have been read is for the next call.
+[[gnu::noinline]] static int64_t receive_tcp(Esper *me, uint64_t *frame, const Genten &f, InMessage &m) {
+    const int idx = esper_running_index(), s = f.sock_idx;
+    const uint64_t total = m.data.total;
+    const bool peek = (m.flags & kMsgPeek) != 0;
+    const bool nowait = f.nonblock() || (m.flags & kMsgDontwait) != 0 || idx < 0;
+    const bool discard = (m.flags & kMsgTrunc) != 0; // take bytes, store none
+    const uint64_t low = antenna_low_water(s),
+                   target = nowait || total == 0 ? 1 : (m.flags & kMsgWaitall) != 0 || total < low ? total : low;
+    uint8_t *stage = g_message_stage[arch::this_cpu_id()];
+    uint64_t done = peek ? 0 : linux_xfer_resume(me); // (who looks begins again)
+    for (;;) {
+        if (done != 0 && done >= total) return static_cast<int64_t>(done);
+        const uint64_t left = total - done;
+        const uint32_t want = left < kStage ? static_cast<uint32_t>(left) : kStage;
+        const uint32_t room = discard ? want : writable_prefix(me, m.data, done, want);
+        const bool look = room == 0; // nowhere to put a byte: only see whether there is one
+        const int64_t r = antenna_read(s, stage, look ? 1 : room, peek ? static_cast<uint32_t>(done) : 0, peek || look, done != 0);
+        if (r > 0) {
+            if (look) return done != 0 ? static_cast<int64_t>(done) : total == 0 ? 0 : -14;
+            const uint64_t kept = discard ? static_cast<uint64_t>(r) : scatter(me, m.data, done, stage, static_cast<uint64_t>(r));
+            done += kept;
+            if (kept != static_cast<uint64_t>(r)) return done != 0 ? static_cast<int64_t>(done) : -14;
+            continue;
+        }
+        if (r != -11) return done != 0 ? static_cast<int64_t>(done) : r; // (0: the end)
+        if (done >= target) return static_cast<int64_t>(done);
+        if (nowait) return -11;
+        if (done != 0) (void)finish_receive(me, m, static_cast<int64_t>(done)); // (see receive_channel)
+        linux_xfer_note(me, done, m.batch.before, m.batch.until);
+        if (done != 0) me->xfer_control = m.control_len;
+        g_message_wait[arch::this_cpu_id()].len = static_cast<uint32_t>(peek ? target : target - done);
+        if (ipc_park_unless_ready(idx, rest_for(Thing::antenna, s, kHearIn | kHearEnd), frame, stream_has_come))
+            return kFdParked;
+        if (peek) done = 0;
+    }
+}
+
+// A message to a unix socket. (Linux __unix_dgram_recvmsg())
+[[gnu::noinline]] static int64_t receive_parcel(Esper *me, uint64_t *frame, const Genten &f, Wire w, InMessage &m) {
+    const int idx = esper_running_index(), s = f.sock_idx;
+    const bool peek = (m.flags & kMsgPeek) != 0;
+    const bool nowait = f.nonblock() || (m.flags & kMsgDontwait) != 0 || idx < 0;
+    for (;;) {
+        ChannelTake take;
+        take.peek = peek;
+        UserHand to{me, m.data, 0, true};
+        const int64_t r = inc_message_recv(s, m.data.total, to.hand(), &take);
+        if (r >= 0) {
+            if (take.from_len != 0) unix_name(&m.from, take.from, take.from_len); // (no name: no address)
+            if (take.length > m.data.total) m.out_flags |= kMsgTrunc;
+            tell(me, s, m, take);
+            return (m.flags & kMsgTrunc) != 0 ? static_cast<int64_t>(take.length) : r;
+        }
+        if (r != -11) return r;
+        if (take.ended && (w == Wire::UnixPacket || !nowait)) return 0; // (a datagram socket that is shut says so only to who would wait)
+        if (nowait) return r;
+        linux_xfer_note(me, 0, m.batch.before, m.batch.until);
+        if (ipc_park_unless_ready(idx, rest_for(Thing::channel, s, kHearIn | kHearEnd), frame, peek ? inc_peek_ready : inc_recv_ready))
+            return kFdParked;
+    }
+}
+
+// A datagram from the network, one that has come back (MSG_ERRQUEUE), or a message of netlink's.
+[[gnu::noinline]] static int64_t receive_letter(Esper *me, uint64_t *frame, const Genten &f, Wire w, InMessage &m) {
+    const int idx = esper_running_index(), s = f.sock_idx;
+    const bool keeper = w == Wire::Netlink, peek = (m.flags & kMsgPeek) != 0, back = !keeper && (m.flags & kMsgErrqueue) != 0;
+    const bool nowait = back || f.nonblock() || (m.flags & kMsgDontwait) != 0 || idx < 0;
+    for (;;) {
+        m.from.len = 0;
+        Letter *l = nullptr;
+        KeeperMail sender;
+        const int64_t r = keeper ? keeper_receive(s, peek, &l, &sender) : antenna_receive(s, peek, back, !nowait, &l);
+        if (l != nullptr) {
+            const uint64_t length = l->len, n = length < m.data.total ? length : m.data.total;
+            if (keeper) netlink_name(&m.from, sender.portid, sender.groups);
+            else inet_name(&m.from, f.is_v6, {slip_of(l).from, slip_of(l).port}, slip_of(l).link);
+            const bool whole = scatter(me, m.data, 0, l->begin(), n) == n;
+            if (whole && m.header != 0) {
+                uint8_t notes[256];
+                bool cut = false;
+                const uint32_t room = m.control == 0 ? 0 : m.control_len < sizeof notes ? static_cast<uint32_t>(m.control_len) : sizeof notes;
+                uint32_t size = keeper ? keeper_notes(s, l, notes, room, &cut) : antenna_notes(s, l, back, notes, room, &cut);
+                if (size != 0 && !pr2_copy_to_user(me, m.control, notes, size)) {
+                    size = 0;
+                    cut = true;
+                }
+                m.out_control = size;
+                if (cut) m.out_flags |= kMsgCtrunc;
+            }
+            if (length > m.data.total) m.out_flags |= kMsgTrunc;
+            if (back) m.out_flags |= kMsgErrqueue;
+            letter_free(l);
+            if (!whole) return -14; // (the datagram is gone, as on Linux)
+            return (m.flags & kMsgTrunc) != 0 ? static_cast<int64_t>(length) : static_cast<int64_t>(n);
+        }
+        if (r != -11 || nowait) return r; // (0: shut down for reading)
+        linux_xfer_note(me, 0, m.batch.before, m.batch.until);
+        if (ipc_park_unless_ready(idx, rest_for(keeper ? Thing::keeper : Thing::antenna, s, kHearIn | kHearEnd), frame,
+                                  keeper ? keeper_ready : datagram_has_come))
+            return kFdParked;
+    }
+}
+
+static int64_t linux_receive_message(Esper *me, uint64_t *frame, const Genten &f, InMessage &m) {
+    const Wire w = wire_of(f);
+    if (m.flags & kMsgOob) { // there is never urgent data
+        if (is_stream(w)) return -22;
+        if (w != Wire::Dgram || antenna_kind(f.sock_idx) != AntennaKind::udp) return -95;
+    }
+    if ((m.flags & kMsgErrqueue) != 0 && w == Wire::Tcp) return -11; // (nothing comes back from there)
+    const int64_t r = w == Wire::UnixStream ? receive_channel(me, frame, f, m)
+                    : w == Wire::Tcp        ? receive_tcp(me, frame, f, m)
+                    : is_unix(w)            ? receive_parcel(me, frame, f, w, m)
+                                            : receive_letter(me, frame, f, w, m);
+    if (r == kFdParked) return r;
+    linux_xfer_end(me);
+    return finish_receive(me, m, r);
+}
+
+static int64_t linux_sendto(Esper *me, uint64_t *frame, const Genten &f) {
+    OutMessage m;
+    m.data = one_buffer(frame[1], frame[2]);
+    m.flags = static_cast<uint32_t>(frame[3]);
+    if (frame[4] != 0) {
+        if (const int64_t bad = take_name(me, frame[4], frame[5], &m.name)) return bad;
+        m.named = true;
+    }
+    return linux_send_message(me, frame, f, m);
+}
+
+static int64_t linux_sendmsg(Esper *me, uint64_t *frame, const Genten &f, uint64_t header, uint32_t flags, Batch &batch) {
+    UserMsgHdr h;
+    if (!pr2_copy_from_user(me, header, &h, sizeof h)) return -14;
+    OutMessage m;
+    m.batch = batch;
+    m.flags = flags;
+    if (h.name != 0 && h.namelen != 0) {
+        if (static_cast<int32_t>(h.namelen) < 0) return -22;
+        m.named = true;
+        const uint32_t len = h.namelen < sizeof m.name.b ? h.namelen : sizeof m.name.b;
+        if (const int64_t bad = take_name(me, h.name, len, &m.name)) return bad;
+    }
+    if (const int64_t bad = load_vector(me, h.iov, h.iovlen, -90, &m.data)) return bad;
+    if (h.controllen > 131072) return -105; // -ENOBUFS (optmem_max)
+    m.control = h.control;
+    m.control_len = h.controllen;
+    const int64_t r = linux_send_message(me, frame, f, m);
+    batch.cut = r >= 0 && static_cast<uint64_t>(r) < m.data.total;
+    return r;
+}
+
+static int64_t linux_recvfrom(Esper *me, uint64_t *frame, const Genten &f) {
+    InMessage m;
+    m.data = one_buffer(frame[1], frame[2]);
+    m.flags = static_cast<uint32_t>(frame[3]);
+    m.name = frame[4];
+    m.name_len = frame[5];
+    return linux_receive_message(me, frame, f, m);
+}
+
+static int64_t linux_recvmsg(Esper *me, uint64_t *frame, const Genten &f, uint64_t header, uint32_t flags, const Batch &batch) {
+    UserMsgHdr h;
+    if (!pr2_copy_from_user(me, header, &h, sizeof h)) return -14;
+    if (h.name != 0 && static_cast<int32_t>(h.namelen) < 0) return -22;
+    InMessage m;
+    m.batch = batch;
+    if (const int64_t bad = load_vector(me, h.iov, h.iovlen, -90, &m.data)) return bad;
+    m.flags = flags;
+    m.header = header;
+    m.name = h.name;
+    m.name_len = header + kHdrNamelen;
+    m.control = h.control;
+    // (An earlier pass of a MSG_WAITALL call has overwritten the header's.)
+    m.control_len = linux_xfer_resume(me) != 0 ? me->xfer_control : h.controllen;
+    return linux_receive_message(me, frame, f, m);
+}
+
+// read, write, readv, writev: without flags, address or control messages.
+static int64_t linux_message_rw(Esper *me, uint64_t *frame, const Genten &f) {
+    const uint64_t nr = linux_call_meant(frame);
+    Buffers data = one_buffer(frame[1], frame[2]);
+    if (nr == 65 || nr == 66) {
+        data = {};
+        if (const int64_t bad = load_vector(me, frame[1], frame[2], -22, &data)) return bad;
+    }
+    if (data.total == 0 && nr != 64) return 0; // (write() of nothing is an empty datagram)
+    if (nr == 64 || nr == 66) {
+        OutMessage m;
+        m.data = data;
+        return linux_send_message(me, frame, f, m);
+    }
+    InMessage m;
+    m.data = data;
+    return linux_receive_message(me, frame, f, m);
+}
+
+// sendmmsg, recvmmsg: an array of messages, each the business of sendmsg or
+// recvmsg. The answer is how many went, or an error when the first did not
+// (Linux __sys_sendmmsg, do_recvmmsg). recvmmsg's timeout is only looked at
+// after a message has come; it does not end the wait for one.
+// A call that sleeps over a message is replayed and goes on with that one: the
+// [Accelerator] record has the number of those before it.
+static int64_t linux_message_batch(Esper *me, uint64_t *frame, const Genten &f, Batch at) {
+    const bool sends = frame[8] == 269;
+    const int s = f.sock_idx;
+    const Wire w = wire_of(f);
+    uint32_t flags = static_cast<uint32_t>(frame[3]);
+    // (Linux limits a send only. Interrupts are off in here, and at the end of
+    // a stream there is an empty message for every header.)
+    const uint32_t asked = static_cast<uint32_t>(frame[2]), count = asked < kMaxSegments ? asked : kMaxSegments;
+    if (!sends && at.before == 0 && !(flags & kMsgErrqueue))
+        if (const int64_t e = w == Wire::Netlink ? keeper_error(s) : is_unix(w) ? inc_take_error(s) : antenna_sock_error(s, /*soft=*/false)) return -e;
+    while (at.before < count) {
+        const uint64_t header = frame[1] + at.before * sizeof(UserMmsgHdr);
+        at.length = header + sizeof(UserMsgHdr);
+        int64_t r = sends ? linux_sendmsg(me, frame, f, header, flags, at)
+                          : linux_recvmsg(me, frame, f, header, flags & ~kMsgWaitforone, at);
+        if (r == kFdParked) return r;
+        if (sends && r >= 0 && !give_length(me, at, r)) r = -14;
+        if (r < 0) {
+            if (at.before == 0) return r;
+            if (sends && r == -32) me->xfer_sigpipe = !me->epipe_quiet;
+            if (!sends && r != -11) { // the next call's
+                if (f.kind == FdKind::socket) antenna_fail(s, static_cast<int32_t>(-r));
+                else if (is_unix(w)) inc_fail(s, static_cast<uint8_t>(-r));
+            }
+            break;
+        }
+        ++at.before;
+        me->io_wait = {}; // SO_RCVTIMEO and SO_SNDTIMEO are for one message each
+        if (at.cut) break;
+        if ((flags & kMsgWaitforone) != 0) flags |= kMsgDontwait;
+        if (at.until != 0) {
+            if (!give_time_left(me, frame[4], at.until)) return -14;
+            if (read_cntpct() >= at.until) break;
+        }
+    }
+    return at.before;
+}
+
+// writev() on everything that takes bytes: one write of all of them, whatever they are
+// scattered over. Where they come out as a stream, small pieces are put together first: what
+// one writev() of up to PIPE_BUF bytes puts into a pipe stays in one piece among what others
+// write (or nothing of it goes), and the line that stdio hands over in two parts, what was in
+// its buffer and what is new, comes out as one on a terminal. (They used to be written one by
+// one, and on several CPUs somebody else's text came to stand between them.) Anything else
+// takes them one after the other.
+// [Accelerator] The count so far is noted before every try: one that sleeps is replayed, and
+// goes on from there. A piece that only went in partly ends the call, unless the descriptor
+// waits for all of it: what has been transferred is the beginning of the data.
+// preadv2()'s and pwritev2()'s flags. The first asks to be quick, and is taken note of.
+enum : uint32_t { kRwQuick = 1, kRwDurable = 2 | 4, kRwAppend = 0x10, kRwNoAppend = 0x20 };
+// May it be done so? 0, or what Linux says (kiocb_set_rw_flags(); do_loop_readv_writev()). RWF_NOWAIT is for files that can say
+// beforehand whether they would have to wait, and there are none.
+static int64_t refused_so(const Genten &f, uint32_t how, bool write) {
+    if ((how & ~(kRwQuick | kRwDurable | kRwAppend | kRwNoAppend)) != 0) return -95; // -EOPNOTSUPP
+    if ((how & (kRwAppend | kRwNoAppend)) == (kRwAppend | kRwNoAppend)) return -22;
+    return write && f.kind == FdKind::eventfd && how > kRwQuick ? -95 : 0;
+}
+
+// A vector that goes into a file is one write there, and moves its place on once: a line that stdio writes in two pieces is one
+// line in a log that others append to as well. (Each piece used to be a write of its own.) `at` nullptr: at the file's own
+// place. `how`: pwritev2()'s flags. The vector is this CPU's copy (load_vector()).
+static int64_t write_file_vector(Esper *me, Genten &f, const Buffers &data, const uint64_t *at, uint32_t how, bool *hit_limit) {
+    if (const int64_t no = disk_has_room(f.file); no != 0) return no;
+    // All of it has to be there before the file system is locked. If it ends too early, what is in front of that is written.
+    IoVec *const them = g_message_iov[arch::this_cpu_id()];
+    uint64_t total = 0, count = 0;
+    for (bool all = true; all && count < data.count; ++count) {
+        IoVec &piece = them[count];
+        const uint64_t good = piece.len != 0 ? usable(me, piece.base, piece.len, false) : 0;
+        all = good == piece.len;
+        piece.len = good;
+        total += good;
+    }
+    if (total == 0) return data.total != 0 ? -14 : 0;
+    const bool append = (how & kRwAppend) != 0 || (f.append() && (how & kRwNoAppend) == 0);
+    const int64_t n = linux_file_write_vector(me, f, them, count, at, append, hit_limit);
+    if (n <= 0) return n;
+    keep_written(me, f, (how & kRwDurable) != 0);
+    kazakiri_through(f, IN_MODIFY);
+    for (uint64_t i = 0, left = static_cast<uint64_t>(n); i < count && left != 0; ++i) { // cgroup v2 control files
+        const uint64_t some = them[i].len < left ? them[i].len : left;
+        if (some != 0) cgroup_intercept_write(f, reinterpret_cast<const char *>(them[i].base), some);
+        left -= some;
+    }
+    return n;
+}
+
+[[gnu::noinline]] static int64_t linux_write_vector(Esper *me, int idx, Genten &f, const Buffers &data,
+                                                    uint64_t *frame, uint32_t how, bool *hit_limit) {
+    constexpr uint64_t kTogether = 4096; // PIPE_BUF
+    const FdKind kind = f.kind;
+    const bool pipe = kind == FdKind::pipe_write || kind == FdKind::pipe_read;
+    const bool stream = pipe || kind == FdKind::pty_master || kind == FdKind::pty_slave;
+    const bool all = linux_fd_writes_all(f);
+    if (!open_for(f, true)) return -9;
+    FilePosGuard position(f); // [Genten] one write for the whole vector (a file; what can sleep never holds this)
+    if (kind == FdKind::file && !linux_file_in_proc(f)) return write_file_vector(me, f, data, nullptr, how, hit_limit);
+    uint64_t done = linux_xfer_resume(me), before = 0, i = 0; // (segment i begins with byte `before`)
+    int64_t no = 0;
+    while (done < data.total) {
+        for (; done - before >= data.at(i).len; ++i) before += data.at(i).len;
+        // Where the whole vector is not waited for, nothing sleeps once anything has been
+        // transferred: the call ends with the short count, as on Linux when a non-blocking
+        // pipe fills up. (Files and devices can always be written.)
+        if (!all && done != 0 && (linux_file_revents(me, f) & 0x4u) == 0) break;
+        uint64_t from = data.at(i).base + (done - before), n = data.at(i).len - (done - before);
+        const uint64_t left = data.total - done;
+        const bool together = stream && n < kTogether && n < left;
+        if (together) {
+            uint8_t *stage = g_message_stage[arch::this_cpu_id()];
+            n = left < kTogether ? left : kTogether;
+            if (!gather(me, data, done, stage, n)) {
+                no = -14;
+                break;
+            }
+            from = reinterpret_cast<uint64_t>(stage);
+        }
+        if (all) linux_xfer_note(me, done);
+        const int64_t r = fd_write_dispatch(me, idx, f, reinterpret_cast<const char *>(from), n, frame, hit_limit, together, /*first=*/done == 0);
+        if (r == kFdParked) return r; // replayed from the count noted
+        if (r < 0) {
+            no = r;
+            break;
+        }
+        done += static_cast<uint64_t>(r);
+        if (static_cast<uint64_t>(r) < n && (!all || r == 0)) break;
+    }
+    if (done != 0 && no == -32 && pipe) me->xfer_sigpipe = true; // the count, and SIGPIPE (linux_syscall_dispatch)
+    linux_xfer_end(me);
+    return done != 0 ? static_cast<int64_t>(done) : no;
+}
+
+[[gnu::noinline]] static int64_t message_call(Esper *me, uint64_t *frame) {
+    const uint64_t nr = frame[8];
+    const bool batch = nr == 243 || nr == 269;
+    const uint32_t flags = static_cast<uint32_t>(frame[batch ? 3 : 2]); // of the calls with headers
+    if ((batch || nr == 211 || nr == 212) && (flags & kMsgCmsgCompat) != 0) return -22;
+    Batch at;
+    if (batch && me->xfer_active) { // (it goes on)
+        at.before = me->xfer_messages;
+        at.until = me->xfer_until;
+    } else if (nr == 243 && frame[4] != 0) {
+        uint64_t limit[2];
+        if (!pr2_copy_from_user(me, frame[4], limit, sizeof limit)) return -14;
+        if (static_cast<int64_t>(limit[0]) < 0 || limit[1] >= 1000000000) return -22;
+        at.until = (limit[0] | limit[1]) == 0 ? 1 : linux_relative_counter_deadline(read_cntpct(), limit[0], limit[1]);
+    }
+    const Genten *const file = file_of(me, frame);
+    if (file == nullptr) return -9;
+    const Genten &f = *file;
+    if (wire_of(f) == Wire::None) return -88; // -ENOTSOCK
+    switch (nr) {
+    case 206: return linux_sendto(me, frame, f);
+    case 207: return linux_recvfrom(me, frame, f);
+    case 211: return linux_sendmsg(me, frame, f, frame[1], flags, at);
+    case 212: return linux_recvmsg(me, frame, f, frame[1], flags, at);
+    case 243:
+    case 269: return linux_message_batch(me, frame, f, at);
+    default:  return linux_message_rw(me, frame, f);
+    }
+}
+// An error that a call meets when it begins again after a sleep (its header is no longer there,
+// say) does not undo what it has done before: the count is the answer, as ever.
+static int64_t linux_message_call(Esper *me, uint64_t *frame) {
+    const uint64_t done = linux_xfer_progress(me);
+    const int64_t r = message_call(me, frame);
+    return r < 0 && r != kFdParked && done != 0 ? static_cast<int64_t>(done) : r;
+}
+
+// bind() to a path: a file is made for it (Linux unix_bind_bsd()), and by that file the socket is
+// found from now on. Whatever has the name already, also the file of a socket that is long
+// closed, has to be removed first.
+static int64_t bind_to_file(Esper *me, int s, const char *path, uint32_t len) {
+    char text[kChannelPathCap + 1] = {};
+    __builtin_memcpy(text, path, len);
+    Route way(me, text);
+    Found at;
+    LateranSection section;
+    int64_t no = walk_to_new(me, section, way, &at);
+    if (no == -17) return -98; // -EADDRINUSE
+    if (no != 0) return no;
+    if (inc_named(s)) return -22;
+    if (!lateran_pins_ready()) return -12;
+    if (no = make_file(me, &at, kTypeSock | inc_mode(s)); no != 0) return no;
+    if (no = inc_bind(s, path, len, &at.st.handle, at.place.mount); no != 0) { // (another thread's bind() was first)
+        (void)lateran_unlink(at.abs);
+        return no;
+    }
+    kazakiri_notify(at, IN_CREATE);
+    return 0;
+}
+
+static int64_t linux_bind(Esper *me, const uint64_t *frame) {
+    const Genten *const file = file_of(me, frame);
+    if (file == nullptr) return -9;
+    const Genten &f = *file;
+    const Wire w = wire_of(f);
+    if (w == Wire::None) return -88; // -ENOTSOCK
+    SockName n;
+    if (const int64_t bad = take_name(me, frame[1], frame[2], &n)) return bad;
+    const int s = f.sock_idx;
+    if (is_unix(w)) {
+        if (n.len == 2 && n.family() == 1) return inc_autobind(s, /*asked=*/false);
+        const char *path;
+        uint32_t len;
+        if (const int64_t bad = unix_path(n, &path, &len)) return bad;
+        return path[0] == 0 ? inc_bind(s, path, len, nullptr, 0) : bind_to_file(me, s, path, len);
+    }
+    if (w == Wire::Netlink) {
+        if (n.len < 12 || n.family() != 16) return -22;
+        return keeper_bind(s, name_word(n.b + 4), name_word(n.b + 8), number_seen(me->group->number, me), net_rights(me));
+    }
+    // (An IPv4 socket takes "no family" for its own, with INADDR_ANY.)
+    if (!f.is_v6 && n.len >= 16 && n.family() == 0 && name_word(n.b + 4) == 0) n.b[0] = 2;
+    End at;
+    uint32_t link = 0;
+    if (const int64_t bad = inet_place(n, f.is_v6, &at, &link)) return bad;
+    return antenna_bind(s, at, link, (me->cap_eff & (1ull << 10 /*CAP_NET_BIND_SERVICE*/)) != 0);
+}
+
+// connect() on a network socket. A TCP handshake is not over at once: a non-blocking socket is told
+// so (-EINPROGRESS, and -EALREADY as long as it is), the others wait for it asleep, and the call
+// that is replayed then collects how it ended. A handler interrupts the wait, and the attempt goes on.
+static int64_t connect_inet(uint64_t *frame, const Genten &f, const End &to, uint32_t link, int64_t bad) {
+    const int s = f.sock_idx, idx = esper_running_index();
+    for (;;) {
+        const int64_t r = antenna_connect(s, to, link, bad);
+        if ((r != -115 && r != -114) || f.nonblock() || idx < 0) return r;
+        if (ipc_park_unless_ready(idx, rest_for(Thing::antenna, s, kHearOut | kHearEnd), frame, antenna_connect_ready))
+            return kFdParked;
+    }
+}
+
+// connect() on a unix socket. (Linux unix_stream_connect(), unix_dgram_connect()) One that makes a
+// connection waits for a place in the listener's queue.
+static int64_t connect_channel(Esper *me, uint64_t *frame, const Genten &f, const SockName &n) {
+    const int idx = esper_running_index(), s = f.sock_idx;
+    const char *path;
+    uint32_t len;
+    if (const int64_t bad = unix_path(n, &path, &len)) return bad;
+    if (const int64_t no = inc_autobind(s, /*asked=*/true)) return no;
+    MessageWait &wait = g_message_wait[arch::this_cpu_id()];
+    for (;;) {
+        {
+            ChannelHold to;
+            if (const int64_t no = socket_called(me, s, n, &to)) return no;
+            const int64_t r = inc_connect(s, to, process_cred(me));
+            if (r == kChannelGone) continue; // closed since: another may have the name by now
+            if (r != -11 || f.nonblock() || idx < 0) return r;
+            wait.at = to.who();
+        }
+        if (ipc_park_unless_ready(idx, rest_for(Thing::channel_room, wait.at.idx, kHearOut | kHearEnd), frame, there_is_a_place))
+            return kFdParked;
+    }
+}
+
+static int64_t linux_connect(Esper *me, uint64_t *frame) {
+    const Genten *const file = file_of(me, frame);
+    if (file == nullptr) return -9;
+    const Genten &f = *file;
+    SockName n;
+    if (const int64_t bad = take_name(me, frame[1], frame[2], &n)) return bad;
+    const Wire w = wire_of(f);
+    if (w == Wire::None) return -88;
+    if (n.len < 2) return -22;
+    const int s = f.sock_idx;
+    const bool v6 = f.is_v6, undo = n.family() == 0; // AF_UNSPEC ends the association
+    switch (w) {
+    case Wire::UnixDgram:
+        if (!undo) return connect_channel(me, frame, f, n);
+        inc_disconnect(s);
+        return 0;
+    case Wire::UnixPacket:
+    case Wire::UnixStream:
+        return connect_channel(me, frame, f, n);
+    case Wire::Netlink:
+        if (!undo && (n.len < 12 || n.family() != 16)) return -22;
+        if (!undo) return keeper_connect(s, name_word(n.b + 4), name_word(n.b + 8), number_seen(me->group->number, me), net_rights(me));
+        keeper_disconnect(s);
+        return 0;
+    default:
+        if (undo) return antenna_disconnect(s);
+    }
+    End to;
+    uint32_t link = 0;
+    const bool as4 = v6 && w == Wire::Dgram && n.family() == 2; // (it sends to IPv4 addresses, too)
+    int64_t bad = as4 && antenna_only6(s) ? -97 : inet_place(n, v6 && !as4, &to, &link);
+    return connect_inet(frame, f, to, link, bad);
+}
+
+static int64_t linux_accept(Esper *me, uint64_t *frame) {
+    const uint32_t flags = frame[8] == 242 /*accept4*/ ? static_cast<uint32_t>(frame[3]) : 0;
+    const Genten *const file = file_of(me, frame);
+    if (file == nullptr) return -9;
+    const Genten &f = *file;
+    if ((flags & ~(kOpenNonblock | kOpenCloexec)) != 0) return -22; // (SOCK_NONBLOCK, SOCK_CLOEXEC)
+    if (const int no = linux_number(me); no < 0) return no;  // -EMFILE: nothing is taken from the queue
+    const Wire w = wire_of(f);
+    if (w == Wire::None) return -88;
+    if (!is_stream(w) && w != Wire::UnixPacket) return -95;
+    const int s = f.sock_idx, idx = esper_running_index();
+    const bool nowait = f.nonblock() || idx < 0;
+    Genten got;
+    got.kind = f.kind;
+    got.is_v6 = f.is_v6;
+    got.flags = flags & kOpenNonblock;
+    End from; // (it is told although they have gone since)
+    for (;;) {
+        const int child = w == Wire::Tcp ? antenna_accept(s, &from) : inc_try_accept(s, !nowait);
+        if (child >= 0) {
+            got.sock_idx = child;
+            break;
+        }
+        if (child != -11 || nowait) return child; // (-22: none will ever come)
+        if (ipc_park_unless_ready(idx, rest_for(w == Wire::Tcp ? Thing::antenna : Thing::channel, s, kHearIn | kHearEnd), frame,
+                                  w == Wire::Tcp ? antenna_accept_ready : inc_accept_ready))
+            return kFdParked;
+    }
+    if (w == Wire::Tcp) { // (how long it waits is the listener's: Linux sk_clone_lock())
+        got.rcvtimeo_us = __atomic_load_n(&f.rcvtimeo_us, __ATOMIC_RELAXED);
+        got.sndtimeo_us = __atomic_load_n(&f.sndtimeo_us, __ATOMIC_RELAXED);
+    }
+    // First who it is: a connection that cannot be told about is dropped
+    // (Linux do_accept).
+    if (frame[1] != 0) {
+        SockName n;
+        int64_t no = 0;
+        if (w == Wire::Tcp) inet_name(&n, got.is_v6, from, 0);
+        else if (socket_name(got, true, &n) != 0) no = -103; // -ECONNABORTED
+        if (no == 0) no = give_name(me, n, frame[1], frame[2]);
+        if (no != 0) {
+            genten_let_go(got);
+            return no;
+        }
+    }
+    return linux_install_fd(me, got, (flags & kOpenCloexec) != 0);
+}
+
+// getsockname, getpeername
+static int64_t linux_socket_name(Esper *me, const uint64_t *frame, bool peer) {
+    const Genten *const file = file_of(me, frame);
+    if (file == nullptr) return -9;
+    SockName n;
+    const int64_t r = socket_name(*file, peer, &n);
+    return r != 0 ? r : give_name(me, n, frame[1], frame[2]);
+}
+
+// What FIONREAD, SIOCOUTQ, SIOCOUTQNSD and SIOCATMARK answer; -25 (-ENOTTY): nothing.
+static int64_t linux_queued(const Genten &f, uint32_t req) {
+    const int s = f.sock_idx;
+    if (f.kind == FdKind::socket) {
+        const bool tcp = wire_of(f) == Wire::Tcp;
+        if (req == 0x8905 /*SIOCATMARK*/) return tcp ? 0 : -25; // no urgent data
+        if (req == 0x894b /*SIOCOUTQNSD*/) return tcp ? antenna_queued(s, 2) : -25;
+        return antenna_queued(s, req == 0x5411 /*SIOCOUTQ*/ ? 1 : 0);
+    }
+    if (f.kind == FdKind::unix_sock && req == 0x5411 /*SIOCOUTQ*/) return inc_outstanding(s);
+    if (req != 0x541b /*FIONREAD*/) return -25;
+    switch (f.kind) {
+    case FdKind::unix_sock: return inc_queued(s);
+    case FdKind::pipe_read:
+    case FdKind::pipe_write: return aiwass_waiting(f.pipe_idx);
+    case FdKind::inotify: return kazakiri_queued(s);
+    case FdKind::file: {
+        LateranEntry entry;
+        if (!linux_file_stat(f, &entry) || entry.is_dir) return -25;
+        const int64_t left = static_cast<int64_t>(entry.size) - static_cast<int64_t>(f.tell());
+        return left > INT32_MAX ? INT32_MAX : left;
+    }
+    default: return -25;
+    }
+}
+
+// getdents64(fd, buffer, size). The place of an open directory is the position behind the
+// last name that was given (lateran_names()): a listing goes on where it was, whatever has
+// been removed and made since. Names are taken a few at a time, so the file system is not
+// kept from everybody else while somebody lists a large directory.
+//
+// Per CPU: a system call is not moved to another one, and nothing lives here while one sleeps.
+constexpr uint32_t kNamesAtOnce = 32;
+alignas(LateranEntry) uint8_t g_listed[kMaxCpus][kNamesAtOnce * sizeof(LateranEntry)];
+alignas(8) uint8_t g_told[kMaxCpus][kNamesAtOnce * 280]; // the longest there is: 19 + 255 + 1, and a multiple of 8
+
+// /dev/pts and /dev/input, where no directory of the disk is: what has been opened, and the keyboard.
+static uint32_t device_names(const Place &dir, uint64_t *at, LateranEntry *out, uint32_t max) {
+    const bool terminals = str_eq(dir.text, "/dev/pts");
+    uint32_t n = 0;
+    for (; n < max; ++n) {
+        LateranEntry &e = out[n];
+        uint32_t rdev = 0;
+        Device d;
+        if (*at < 2) { // (themselves have no number: getdents64 makes one up)
+            e = LateranEntry{};
+            e.is_dir = true;
+            e.mode = 0040755u;
+            e.name[0] = '.';
+            if (*at == 1) e.name[1] = '.';
+        } else if (*at == 2) {
+            (void)device_named(terminals ? "pts/ptmx" : "input/event0", &d);
+            (void)device_entry(d, &e, &rdev);
+            const char *const name = terminals ? "ptmx" : "event0";
+            for (uint32_t i = 0; name[i] != 0; ++i) e.name[i] = name[i];
+        } else {
+            const int tty = terminals && *at - 3 < kMostRelays ? sr_next(static_cast<int>(*at - 3)) : -1;
+            if (tty < 0) break;
+            *at = static_cast<uint64_t>(tty) + 3;
+            d.tty = tty;
+            if (!device_entry(d, &e, &rdev)) e.mode = 0020000u; // (gone in this moment)
+            char digits[8];
+            uint32_t k = 0;
+            for (uint32_t v = static_cast<uint32_t>(tty); k == 0 || v != 0; v /= 10) digits[k++] = static_cast<char>('0' + v % 10);
+            for (uint32_t i = 0; i < k; ++i) e.name[i] = digits[k - 1 - i];
+        }
+        e.after = ++*at;
+    }
+    return n;
+}
+
+static int64_t list_names(Esper *me, Genten &dir, uint64_t to, uint32_t size) {
+    if (dir.kind != FdKind::file || !dir.is_dir) return -20; // -ENOTDIR
+    FilePosGuard position(dir); // one step for every name of this open directory
+    auto *const names = reinterpret_cast<LateranEntry *>(g_listed[arch::this_cpu_id()]);
+    uint8_t *const told = g_told[arch::this_cpu_id()];
+    uint64_t used = 0;
+    for (uint64_t at = dir.tell();;) {
+        char path[kLateranPath];
+        int overlay = -1;
+        uint32_t n = 0;
+        {
+            LateranSection section;
+            LateranEntry itself;
+            if (!place_look(dir.place, &itself, path, &overlay) || itself.nlink == 0)
+                return used != 0 ? static_cast<int64_t>(used) : -2; // it is gone: -ENOENT
+            if (procfs_path(path)) section.leave();
+            if (!dir.place.numbered() && !dir.place.layered && str_prefix(dir.place.text, "/dev/")) {
+                section.leave(); // (the scheduler's lock comes before the file systems')
+                n = device_names(dir.place, &at, names, kNamesAtOnce);
+            } else {
+                n = overlay >= 0 ? overlay_names(overlay, path, &at, names, kNamesAtOnce) : lateran_names(path, &at, names, kNamesAtOnce);
+            }
+        }
+        if (n == 0 && folios_missed()) return used != 0 ? static_cast<int64_t>(used) : -5; // (not the end: more is to come)
+        // struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type; char d_name[]; }
+        uint32_t k = 0, length = 0;
+        uint16_t begin[kNamesAtOnce];
+        for (; k < n; ++k) {
+            const LateranEntry &e = names[k];
+            uint32_t letters = 0;
+            while (e.name[letters] != 0) ++letters;
+            const uint32_t record = (19 + letters + 1 + 7) & ~7u;
+            if (used + length + record > size) break;
+            begin[k] = static_cast<uint16_t>(length);
+            uint8_t *d = told + length;
+            __builtin_memset(d, 0, record);
+            // The number that stat() has. (Not 0: glibc takes that for a name that is gone.)
+            *reinterpret_cast<uint64_t *>(d + 0) = e.ino != 0 ? e.ino : e.first_cluster + 2u;
+            *reinterpret_cast<uint64_t *>(d + 8) = e.after;
+            *reinterpret_cast<uint16_t *>(d + 16) = static_cast<uint16_t>(record);
+            // The type as st_mode has it. ldconfig believes that a link is one (DT_LNK): with
+            // DT_REG it took libX.so.1 and libX.so.1.0 for two libraries and gave up.
+            d[18] = static_cast<uint8_t>(e.mode >> 12 & 0xF);
+            __builtin_memcpy(d + 19, e.name, letters);
+            length += record;
+        }
+        int64_t no = k < n ? -22 : 0; // -EINVAL: there is no room for one name
+        for (; k != 0 && !pr2_copy_to_user(me, to + used, told, length); length = begin[k]) { // (as many as can be put there)
+            no = -14; // -EFAULT
+            --k;
+        }
+        used += length;
+        if (k != 0 && k < n) at = names[k - 1].after;
+        if (k != 0 || n == 0) dir.seek(at);
+        if (n == 0 || no != 0) return used != 0 ? static_cast<int64_t>(used) : no;
+    }
+}
+
+// ioctl() of a socket, about links, addresses, routes and neighbours (netdevice(7), arp(7)): in the
+// namespace that the socket was made in. -25: it is not about that.
+static int64_t socket_ioctl(Esper *me, Genten &f, uint32_t req, uint64_t arg) {
+    if (req >= 0x8901 && req <= 0x8904) { // FIOSETOWN, SIOCSPGRP, FIOGETOWN, SIOCGPGRP
+        int32_t pid = 0;
+        if (req <= 0x8902) return pr2_copy_from_user(me, arg, &pid, sizeof pid) ? voice_call(me, f, 8, static_cast<uint32_t>(pid)) : -14;
+        pid = static_cast<int32_t>(voice_call(me, f, 9, 0));
+        return pr2_copy_to_user(me, arg, &pid, sizeof pid) ? 0 : -14;
+    }
+    const int ns = f.kind == FdKind::socket ? antenna_ns(f.sock_idx) : f.kind == FdKind::netlink ? keeper_ns(f.sock_idx) : me->net_ns;
+    const uint32_t rights = net_rights(me);
+    if (req == 0x8912 /*SIOCGIFCONF*/) {
+        struct { int32_t len, pad; uint64_t to; } c;
+        if (!pr2_copy_from_user(me, arg, &c, sizeof c)) return -14;
+        uint8_t *stage = g_message_stage[arch::this_cpu_id()];
+        const uint32_t room = c.len < 0 ? 0 : static_cast<uint32_t>(c.len) < kStage ? static_cast<uint32_t>(c.len) : kStage;
+        c.len = static_cast<int32_t>(goalkeeper_list(ns, c.to != 0 ? stage : nullptr, room)); // (without a buffer: how large)
+        if (c.to != 0 && c.len != 0 && !pr2_copy_to_user(me, c.to, stage, static_cast<uint64_t>(c.len))) return -14;
+        return pr2_copy_to_user(me, arg, &c.len, sizeof c.len) ? 0 : -14;
+    }
+    if (req == 0x890b || req == 0x890c) { // SIOCADDRT, SIOCDELRT
+        uint8_t entry[kRouteEntry];
+        char device[16] = {};
+        uint64_t name;
+        if (!pr2_copy_from_user(me, arg, entry, sizeof entry)) return -14;
+        __builtin_memcpy(&name, entry + kRouteDevice, sizeof name);
+        for (uint32_t i = 0; name != 0 && i + 1 < sizeof device; ++i) {
+            if (!pr2_copy_from_user(me, name + i, &device[i], 1)) return -14;
+            if (device[i] == 0) break;
+        }
+        return goalkeeper_route(ns, req == 0x890b, entry, device, rights);
+    }
+    const uint32_t size = goalkeeper_size(req);
+    uint8_t asked[68];
+    if (size == 0) return -25;
+    if (!pr2_copy_from_user(me, arg, asked, size)) return -14;
+    const int64_t r = goalkeeper_ioctl(ns, req, asked, rights);
+    return r != 0 ? r : pr2_copy_to_user(me, arg, asked, size) ? 0 : -14;
+}
+
+// close(). The number is free at once. Whoever closes the last descriptor of a TCP socket with
+// SO_LINGER waits until everything has arrived there, or the time is over (Linux inet_release,
+// tcp_close; O_NONBLOCK does not matter): the call has the socket until then, also while it sleeps.
+// A signal ends only the waiting: it is closed all the same, and the call says so.
+static int64_t linux_close(Esper *me, uint64_t *frame) {
+    Genten *f = linux_file_kept(me);
+    if (f == nullptr) {
+        if (!linux_fd_close(me, static_cast<uint32_t>(frame[0]), &f)) return -9; // -EBADF
+        linux_file_keep(me, f); // (until the call is over)
+    }
+    const int idx = esper_running_index();
+    if (f->kind != FdKind::socket || idx < 0) return 0;
+    while (__atomic_load_n(&f->refs, __ATOMIC_ACQUIRE) == 1 && antenna_linger(f->sock_idx)) {
+        if (ipc_park_unless_ready(idx, rest_for(Thing::antenna, f->sock_idx, kHearIn | kHearOut | kHearEnd), frame, antenna_lingered))
+            return kFdParked;
+    }
+    return 0;
+}
+
+// socket() in the network: the number of a new one, or -errno. (Linux inet_create, inet6_create)
+static int64_t network_socket(Esper *me, bool v6, uint64_t type, uint64_t protocol) {
+    if (protocol > 262) return -22;
+    if (protocol > 255) return -93; // (262 is MPTCP: whoever asks for it goes on with TCP)
+    AntennaKind kind;
+    switch (type) {
+    case 1: // SOCK_STREAM
+        if (protocol != 0 && protocol != 6) return -93; // -EPROTONOSUPPORT
+        kind = AntennaKind::tcp;
+        protocol = 6;
+        break;
+    case 2: // SOCK_DGRAM
+        if (protocol != 0 && protocol != 17 && protocol != (v6 ? 58u : 1u)) return -93;
+        kind = protocol == 0 || protocol == 17 ? AntennaKind::udp : AntennaKind::ping;
+        if (protocol == 0) protocol = 17;
+        break;
+    case 3: // SOCK_RAW
+        if (protocol == 0) return -93;
+        if (((me->cap_eff >> kCapNetRaw) & 1u) == 0) return -1; // -EPERM
+        kind = AntennaKind::raw;
+        break;
+    default: return -94; // -ESOCKTNOSUPPORT
+    }
+    return antenna_socket(kind, static_cast<uint8_t>(protocol), me->net_ns, me->fsuid_eff(), v6);
+}
+
+static void linux_syscall_dispatch_inner(uint64_t *frame);
+
+// ---- [JohannsPen] calls that wait for the disk ---------------------------------------------------------
+// fsync() and the like, and a write() with O_SYNC, have done what they do when they come to this, and it is on its way;
+// they come back when the disk has it (Esper::keeps). And what is to change something on the disk while that has more to
+// write than it can keep up with waits before it begins. Both sleep like any other call, but nothing ends that sleep
+// except SIGKILL.
+static bool disk_has_it(int) {
+    const Esper *const me = cur_esper();
+    const PenTicket t = me->keeps.ticket;
+    return pen_failed() || (me->keeps.in_place ? pen_settled(t) : pen_counts(t));
+}
+static bool disk_takes_more(int) { return !pen_crowded(); }
+// (False: it sleeps, and is made again.)
+static bool room_on_disk(Esper &me, uint64_t *frame) {
+    frame[0] = me.svc.made_with;
+    while (!disk_takes_more(0))
+        if (ipc_park_unless_ready(esper_index(&me), rest_for(Thing::disk, 0, kHearOut), frame, disk_takes_more)) return false;
+    return true;
+}
+static bool is_on_disk(Esper &me, uint64_t *frame) {
+    Esper::Keeps &k = me.keeps;
+    if (!k.known) {
+        if (static_cast<int64_t>(frame[0]) < 0) { // (it has failed: there is nothing to wait for)
+            k = {};
+            return true;
+        }
+        k.known = true;
+        k.answer = frame[0];
+        const LateranSection section;
+        pen_wants(k.ticket, k.in_place);
+    }
+    frame[0] = me.svc.made_with;
+    while (!disk_has_it(0))
+        if (ipc_park_unless_ready(esper_index(&me), rest_for(Thing::disk, 0, kHearIn), frame, disk_has_it)) return false;
+    frame[0] = pen_lost(k.ticket) ? static_cast<uint64_t>(-5) : k.answer; // -EIO
+    k = {};
+    return true;
+}
+
+// [SIGPIPE] A write to a pipe or a stream socket that nobody can read any more
+// fails with EPIPE -- and raises SIGPIPE in the writer (Linux pipe_write,
+// unix_stream_sendmsg, sk_stream_error), unless it is a send() that asked for
+// MSG_NOSIGNAL -- or sent a datagram (Esper::epipe_quiet; unix_dgram_sendmsg
+// raises nothing). The default action ends the writer: that is what stops the
+// left side of `producer | head -1`. Index returned the error and nothing
+// else, so a producer that does not check its writes ran for ever.
+// It is raised here, once the call has its answer. (The arguments are read first: that overwrites x0.)
+// A write to a PIPE that had written part of its buffer when the reader left returns that count and raises
+// the signal as well (Linux pipe_write; the writer asks for it with Esper::xfer_sigpipe).
+//
+// The same place forgets, for every call that has come to its end, what it has kept to go on with after a
+// sleep: whichever way it left, the next one starts from nothing. And the file it has worked with is let go
+// of here ([Genten]), before anybody hears of what was done.
+static void sendfile_over(Esper &me, uint64_t *frame);
+
+// [Orsola] May this call begin again if something is still to come from the disk?
+static Orsola orsola_of(Esper &me, const uint64_t *frame) {
+    switch (linux_call_meant(frame)) {
+    case 17 /*getcwd*/: case 43 /*statfs*/: case 44 /*fstatfs*/: case 48 /*faccessat*/: case 78 /*readlinkat*/: case 79 /*newfstatat*/:
+    case 80 /*fstat*/: case 291 /*statx*/: case 439 /*faccessat2*/:
+        return Orsola::asks;
+    case 27 /*inotify_add_watch*/: case 33 /*mknodat*/: case 34 /*mkdirat*/: case 35 /*unlinkat*/: case 36 /*symlinkat*/:
+    case 37 /*linkat*/: case 38 /*renameat*/: case 276 /*renameat2*/: case 45 /*truncate*/: case 46 /*ftruncate*/:
+    case 49 /*chdir*/: case 50 /*fchdir*/: case 51 /*chroot*/: case 52 /*fchmod*/: case 53 /*fchmodat*/: case 452 /*fchmodat2*/:
+    case 54 /*fchownat*/: case 55 /*fchown*/: case 88 /*utimensat*/: case 56 /*openat*/: case 61 /*getdents64*/: case 62 /*lseek*/:
+    case 221 /*execve*/: case 281 /*execveat*/:
+        return Orsola::does;
+    case 63: case 64: case 65: case 66: case 67: case 68: case 69: case 70: { // read() to pwritev(), and those with flags
+        const Genten *const f = linux_file(&me, static_cast<uint32_t>(frame[0]));
+        return f != nullptr && is_kept_file(*f) ? Orsola::does : Orsola::never; // (what comes out of a pipe is gone)
+    }
+    default: return Orsola::never; // (sendfile() says so by itself, where it reads)
+    }
+}
 
 void linux_syscall_dispatch(uint64_t *frame) {
-    namespace district = imaginary_number_district;
+    Esper &me = *esper_running();
     const uint64_t nr = frame[8];
+    const bool moves = nr >= 63 && nr <= 70; // read() to pwritev(): what /proc/<pid>/io counts
+    const bool writes = linux_socket_wait_direction(nr) == SocketWaitDirection::Send && nr != 203 /*connect*/;
+    const uint64_t send_flags = nr == 206 || nr == 269 ? frame[3] : nr == 211 ? frame[2] : 0;
+    const uint64_t shifts = esper_shifts();
+    me.xfer_sigpipe = me.epipe_quiet = false;
+    const Orsola how = orsola_of(me, frame);
+    bool here, over;
+    for (;;) {
+        if (how != Orsola::never) orsola_begins(me);
+        if (!me.keeps.known) linux_syscall_dispatch_inner(frame); // (else it has been made)
+        const int awaited = folios_awaited();
+        // Is this still the caller, and has the call returned? (If the CPU has gone on to another one there may be
+        // nothing left of the caller. One that was picked again at once where it went to sleep makes its call anew.)
+        const bool returned = esper_shifts() == shifts && me.svc.todo == SystemCall::Todo::none;
+        here = esper_shifts() == shifts && esper_task_alive(me);
+        over = here && returned;
+        const bool nothing = returned && awaited != 0 && (how == Orsola::asks || static_cast<int64_t>(frame[0]) < 0);
+        if (how != Orsola::never || awaited != 0) orsola_ends(!nothing);
+        if (nothing && over) { // (one that has been ended meanwhile does not make it again: it has done nothing)
+            if (!orsola_waits(me, frame, awaited)) return;
+            continue;
+        }
+        const bool later = over && frame[0] == static_cast<uint64_t>(kDiskLater);
+        if (!later && !(over && me.keeps.on)) break;
+        // [JohannsPen] It is made when the disk has room, or comes back when that has what it has done. (Asleep:
+        // `frame` is somebody else's.)
+        kazakiri_ring();
+        if (later ? !room_on_disk(me, frame) : !is_on_disk(me, frame)) return;
+        if (!later) break;
+    }
+    if (over) {
+        if (me.call.source != nullptr) sendfile_over(me, frame);
+        linux_call_over(&me);
+        if (me.xfer_active) linux_xfer_end(&me);
+        if (me.io_wait.identity != 0) {
+            linux_forget_io_vector(&me);
+            me.io_wait = {};
+        }
+    }
+    kazakiri_ring(); // (whatever was done to files: who watches them hears of it now)
+    if (!over) return;
+    if (moves) {
+        const int64_t got = static_cast<int64_t>(frame[0]);
+        scan_io((nr & 1) == 0, got > 0 ? static_cast<uint64_t>(got) : 0);
+    }
+    if (const int64_t got = static_cast<int64_t>(frame[0]); nr == 71 /*sendfile*/ && got > 0) {
+        scan_io(false, static_cast<uint64_t>(got));
+        scan_io(true, static_cast<uint64_t>(got));
+    }
+    if (!writes || (send_flags & 0x4000 /*MSG_NOSIGNAL*/) != 0) return;
+    if (me.xfer_sigpipe || (frame[0] == static_cast<uint64_t>(-32) /*-EPIPE*/ && !me.epipe_quiet)) linux_raise_self(&me, 13 /*SIGPIPE*/);
+}
+
+// [Collar] fcntl()'s locks on ranges of bytes. F_GETLK, F_SETLK and F_SETLKW: the process has them (they are
+// gone when it closes any descriptor of the file, or ends; a child does not have them). The F_OFD_ ones belong
+// to the open file, like flock()'s. kFdParked: it waits, and the call is made again.
+static int64_t linux_record_lock(Esper *me, const Genten &f, uint32_t cmd, uint64_t *frame) {
+    const bool ofd = cmd >= 36, query = cmd == 5 || cmd == 36, wait = cmd == 7 || cmd == 38;
+    struct Flock { // struct flock
+        int16_t type, whence;
+        int32_t pad;
+        int64_t start, len;
+        int32_t pid, pad2;
+    } l;
+    static_assert(sizeof(Flock) == 32);
+    if (!pr2_copy_from_user(me, frame[2], &l, sizeof l)) return -14;
+    const LateranHandle on = linux_lock_on(f);
+    constexpr int64_t kLast = INT64_MAX;
+    int64_t first = 0, last = kLast;
+    if (l.whence == 1 /*SEEK_CUR*/) {
+        first = static_cast<int64_t>(f.tell());
+    } else if (l.whence == 2 /*SEEK_END*/) {
+        uint64_t size = 0;
+        if (on.fs != 0 && lateran_handle_size(on, &size)) first = static_cast<int64_t>(size);
+    } else if (l.whence != 0) {
+        return -22;
+    }
+    if (l.start > kLast - first) return -75; // -EOVERFLOW
+    first += l.start;
+    if (first < 0) return -22;
+    if (l.len > 0) {
+        if (l.len - 1 > kLast - first) return -75;
+        last = first + (l.len - 1);
+    } else if (l.len < 0) { // the bytes before that place
+        if (first + l.len < 0) return -22;
+        last = first - 1;
+        first += l.len;
+    }
+    if (l.type < 0 || l.type > 2 || (query && l.type == 2)) return -22;
+    // To lock for reading needs a descriptor that can be read, for writing one that can be written.
+    if (!query && ((l.type == 0 && f.unreadable) || (l.type == 1 && !f.writable))) return -9;
+    if (ofd && l.pid != 0) return -22;
+    const uint64_t start = static_cast<uint64_t>(first), end = last == kLast ? kCollarToEnd : static_cast<uint64_t>(last);
+    const CollarKind kind = ofd ? CollarKind::Ofd : CollarKind::Posix;
+    const uint64_t owner = ofd ? f.identity : me->tgid;
+    // (A device, /host, /proc: there is nothing to hang a lock on. It is granted, and nobody is ever in the way.)
+    const bool nowhere = on.fs == 0;
+    if (query) {
+        CollarConflict c;
+        if (nowhere || !collar_test(on, kind, owner, l.type == 1, start, end, &c)) l.type = 2; // F_UNLCK
+        else l = {static_cast<int16_t>(c.exclusive ? 1 : 0), 0, 0, static_cast<int64_t>(c.start),
+                  c.end == kCollarToEnd ? 0 : static_cast<int64_t>(c.end - c.start + 1), c.kind == CollarKind::Posix ? static_cast<int32_t>(esper_seen(c.pid, me)) : -1, 0};
+        return pr2_copy_to_user(me, frame[2], &l, sizeof l) ? 0 : -14;
+    }
+    if (nowhere) return 0;
+    const int idx = esper_running_index();
+    for (;;) {
+        const uint32_t seen = collar_generation();
+        uint32_t holder = 0;
+        const int64_t r = collar_set(on, kind, owner, me->tgid, l.type, start, end, &holder);
+        // Closing any descriptor of the file takes the process's locks from it. If another thread
+        // has closed this one meanwhile, what was set after that would stay for good (Linux
+        // fcntl_setlk()).
+        if (r == 0 && !ofd && l.type != 2 && mokuroku_shared(*me->files) &&
+            MokurokuLook(me->files).at(static_cast<uint32_t>(frame[0])) != &f) {
+            (void)collar_set(on, kind, owner, me->tgid, 2, start, end, &holder);
+            return -9;
+        }
+        if (r != -11 || !wait || idx < 0) return r;
+        if (!ofd && holder != 0 && collar_circle(me, on, seen, holder)) return -35; // -EDEADLK
+        const bool left = ipc_park_unless_ready(idx, Rest{collar_bell(on), kHearIn, static_cast<int>(seen & 0x7fffffffu)}, frame,
+                                                collar_changed_since);
+        if (esper_running() == me) __atomic_store_n(&me->lock_wait.holder, 0u, __ATOMIC_RELEASE); // (it does not sleep, or no longer)
+        if (left) return kFdParked;
+    }
+}
+
+// flock(): a lock on the whole file, which the open file has: a descriptor that was dup()ed or inherited is
+// the same holder, and with the last one the lock goes. (On what is no file of the disk or of a tmpfs -- a
+// device, /host, /proc -- it is granted, and keeps nobody out.)
+static int64_t linux_flock(Esper *me, uint64_t *frame) {
+    const uint32_t what = static_cast<uint32_t>(frame[1]) & ~4u; // without LOCK_NB
+    const bool wait = (frame[1] & 4u) == 0;
+    if (what != 1 /*LOCK_SH*/ && what != 2 /*LOCK_EX*/ && what != 8 /*LOCK_UN*/) return -22;
+    const Genten *const f = file_of(me, frame);
+    if (f == nullptr) return -9;
+    const LateranHandle on = linux_lock_on(*f);
+    if (on.fs == 0) return 0;
+    const int type = what == 8 ? 2 : what == 2 ? 1 : 0, idx = esper_running_index();
+    for (;;) {
+        const int seen = static_cast<int>(collar_generation() & 0x7fffffffu);
+        const int64_t r = collar_set(on, CollarKind::Flock, f->identity, me->tgid, type, 0, kCollarToEnd);
+        if (r != -11 || !wait || idx < 0) return r; // (EWOULDBLOCK is EAGAIN)
+        if (ipc_park_unless_ready(idx, Rest{collar_bell(on), kHearIn, seen}, frame, collar_changed_since)) return kFdParked;
+    }
+}
+
+// fcntl(). (Linux do_fcntl())
+// May O_DIRECT be asked of it? It changes nothing: a file on the disk is read into memory all the same. (Linux
+// FMODE_CAN_ODIRECT. A pipe's packets are not there, and pipe2() says so as well.)
+static bool goes_direct(const Genten &f) { return f.kind == FdKind::file && !f.is_dir && f.file.fs != 0; }
+
+static int64_t linux_fcntl(Esper *me, uint64_t *frame) {
+    const uint32_t fd = static_cast<uint32_t>(frame[0]), cmd = static_cast<uint32_t>(frame[1]), arg = static_cast<uint32_t>(frame[2]);
+    Genten *const file = linux_file(me, fd);
+    if (file == nullptr) return -9; // -EBADF
+    Genten &f = *file;
+    if (f.name_only() && cmd > 3 && cmd != 1027 && cmd != 1030) return -9; // (of a name only its numbers can be dealt with)
+    switch (cmd) {
+    case 0:      // F_DUPFD: the lowest number that is free from `arg` on. (A shell puts its script out of the way like that.)
+    case 1030: { // F_DUPFD_CLOEXEC
+        if (arg >= linux_fd_limit(me)) return -22; // -EINVAL: there can be none
+        const int n = mokuroku_reserve(*me->files, arg, linux_fd_limit(me));
+        if (n >= 0) mokuroku_lead(*me->files, static_cast<uint32_t>(n), genten_hold(file), cmd == 1030);
+        return n;
+    }
+    case 1: return mokuroku_shut(*me->files, fd);                          // F_GETFD: FD_CLOEXEC, all that belongs to the number
+    case 2: return mokuroku_set_shut(*me->files, fd, (arg & 1u) != 0);     // F_SETFD
+    case 3: return __atomic_load_n(&f.flags, __ATOMIC_RELAXED);            // F_GETFL: the open file's, the same through all its names
+    case 4: { // F_SETFL: O_APPEND, O_NONBLOCK, O_ASYNC, O_DIRECT and O_NOATIME; the rest stays as it was opened
+        LateranEntry st;
+        if ((arg & ~f.flags & kOpenNoAtime) != 0 && linux_file_stat(f, &st) && !church_owns(visitor(me), st)) return -1; // -EPERM
+        if ((arg & kOpenDirect) != 0 && !goes_direct(f)) return -22;
+        if (voice_listens(me, f, fd, (arg & kOpenAsync) != 0) == -12) return -12;
+        genten_set_flags(f, arg, kOpenAppend | kOpenNonblock | kOpenDirect | kOpenNoAtime);
+        return 0;
+    }
+    case 5: case 6: case 7:    // F_GETLK, F_SETLK, F_SETLKW
+    case 36: case 37: case 38: // F_OFD_...
+        return linux_record_lock(me, f, cmd, frame);
+    case 1031:   // F_SETPIPE_SZ
+    case 1032: { // F_GETPIPE_SZ
+        if (f.kind != FdKind::pipe_read && f.kind != FdKind::pipe_write) return -9;
+        if (cmd == 1032) return aiwass_room(f.pipe_idx);
+        const bool resource = (me->cap_eff >> 24 /*CAP_SYS_RESOURCE*/ & 1u) != 0, admin = (me->cap_eff >> 21 /*CAP_SYS_ADMIN*/ & 1u) != 0;
+        const int64_t size = aiwass_set_room(f.pipe_idx, arg, resource, resource || admin);
+        if (size > 0) (void)item_ring(Thing::pipe, f.pipe_idx, kHearOut); // whoever waits for room may have it now
+        return size;
+    }
+    case 8: case 9: case 10: case 11: case 15: case 16: // F_SETOWN, F_GETOWN, F_SETSIG, F_GETSIG, F_SETOWN_EX, F_GETOWN_EX
+        return voice_call(me, f, cmd, frame[2]);
+    case 1033: // F_ADD_SEALS
+        return !f.writable ? -1 : (arg & ~kSealsAll) != 0 ? -22 : lateran_handle_seal(f.file, arg);
+    case 1034: return lateran_handle_seals(f.file); // F_GET_SEALS
+    case 1025: return 2; // F_GETLEASE: F_UNLCK, nobody has one
+    case 1027: { // F_DUPFD_QUERY: is that the same open file?
+        ScopedFdLease other;
+        return !other.acquire(me, arg) ? -9 : other.file == file ? 1 : 0;
+    }
+    default: return -22; // F_SETLEASE and F_NOTIFY, too: nobody would ever be told
+    }
+}
+
+// posix_fadvise(), and readahead() (`fetch`). Of what a program says beforehand about how it will use a file only one
+// thing changes anything here: that it will want some of it soon. (What it has no use for any more goes when there is
+// need of the memory, and who reads on and on is noticed without his saying so.)
+static int64_t linux_advice(const Genten *f, uint64_t off, uint64_t len, uint32_t advice, bool fetch) {
+    constexpr uint32_t kWillNeed = 3, kLast = 5; // POSIX_FADV_WILLNEED, _NOREUSE
+    if (f == nullptr || (fetch && f->unreadable)) return -9;
+    if (fetch) {
+        if (f->kind != FdKind::file || f->is_dir) return -22;
+        advice = kWillNeed;
+    } else if (f->kind == FdKind::pipe_read || f->kind == FdKind::pipe_write) {
+        return -29; // -ESPIPE
+    }
+    if (static_cast<int64_t>(len) < 0 || advice > kLast) return -22;
+    if (advice == kWillNeed && f->file.fs != 0) lateran_handle_ahead(f->file, off, len != 0 ? len : ~uint64_t{0});
+    return 0;
+}
+
+// close_range(): all from `first` to `last` are closed, or with CLOSE_RANGE_CLOEXEC given up by the next
+// exec. With CLOSE_RANGE_UNSHARE that is done to a table of the caller's own.
+static int64_t linux_close_range(Esper *me, uint32_t first, uint32_t last, uint32_t flags) {
+    if ((flags & ~6u) != 0 || first > last) return -22;
+    if ((flags & 2u) != 0)
+        if (const int no = esper_files_unshare(me); no != 0) return no;
+    for (uint32_t from = first;;) {
+        const int64_t n = MokurokuLook(me->files).next(from);
+        if (n < 0 || n > last) return 0;
+        from = static_cast<uint32_t>(n);
+        if ((flags & 4u) != 0) (void)mokuroku_set_shut(*me->files, from, true);
+        else (void)linux_fd_close(me, from);
+        if (from++ == last) return 0;
+    }
+}
+
+// lseek(). The position is the open file's: whoever has a name for it sees it move. One step, like a
+// read or a write.
+static int64_t linux_seek(Genten &f, int64_t off, uint32_t whence) {
+    if (whence > 4) return -22;
+    if (f.kind == FdKind::devnull || f.kind == FdKind::devzero || f.kind == FdKind::devfull || f.kind == FdKind::devrandom) return 0;
+    if (f.kind != FdKind::file) return -29; // -ESPIPE: a pipe, a socket, a terminal
+    FilePosGuard position(f);
+    int64_t base = 0, pos = 0;
+    if (whence == 1 /*SEEK_CUR*/) {
+        base = static_cast<int64_t>(f.tell());
+    } else if (whence >= 2) {
+        if (linux_file_in_proc(f) && !f.is_dir) return -22; // (Linux seq_lseek())
+        const int64_t has = linux_file_size(f), size = has > 0 ? has : 0;
+        if (folios_missed()) return -5; // (the end is not known yet)
+        base = size; // SEEK_END
+        if (whence != 2) {
+            // SEEK_DATA(3), SEEK_HOLE(4). Without a handle (/host) no holes are known: the data runs
+            // from the offset given to the end, and the only hole is the one every file has there.
+            pos = off < 0 || off >= size ? -6 : whence == 3 ? off : size; // -ENXIO
+            if (pos >= 0 && f.file.fs != 0) pos = lateran_handle_seek(f.file, static_cast<uint64_t>(off), whence == 3);
+            if (folios_missed()) return -5;
+            if (pos >= 0) f.seek(static_cast<uint64_t>(pos));
+            return pos;
+        }
+    }
+    if (__builtin_add_overflow(base, off, &pos) || pos < 0 ||
+        (f.file.fs == kLateranHandleExt2 && static_cast<uint64_t>(pos) > ext2_max_file_size())) return -22; // before the start, or too far
+    f.seek(static_cast<uint64_t>(pos));
+    return pos;
+}
+
+// ---- [Orsola] reading a file -------------------------------------------------------------------
+//
+// read(), readv(), pread64(), preadv(), preadv2() of what is on the disk or in a tmpfs. A long one is made in pieces: the lock
+// of the file systems is let go of after each of them, and if an interrupt waits then the call goes out for it and comes
+// back (call_goes_on()); if something is still to come from the disk it sleeps, and goes on with that.
+//
+// So the open file's place is moved at once, to where the read is going to end. Whoever reads from it meanwhile gets what comes
+// behind, and nobody gets anything twice, nor in between. (On Linux he would wait until this one is done, f_pos_lock.) If it does
+// not get so far in the end, and nobody has moved the place, that is put right.
+
+// It is left in the middle, with `got` bytes. (Its vector may lie in the very memory that it reads into.) False: there is no
+// memory for that.
+static bool read_is_left(Esper *me, const Buffers &to, uint64_t got, bool ahead) {
+    Esper::Call &c = me->call;
+    if (to.iov != nullptr && me->io_iov == nullptr) {
+        const uint64_t size = to.count * sizeof(IoVec);
+        me->io_iov = dark_matter_alloc(size);
+        if (me->io_iov == nullptr) return false;
+        __builtin_memcpy(me->io_iov, to.iov, size);
+    }
+    if (got != c.got) me->svc.naps = 0; // (it gets on)
+    c.got = got;
+    c.reads = true;
+    c.ahead = ahead;
+    return true;
+}
+// The vector of a readv(): the program's, or the one that it has begun with.
+static int64_t vector_to_read(Esper *me, uint64_t va, uint64_t count, Buffers *out) {
+    if (!me->call.reads || me->io_iov == nullptr) return load_vector(me, va, count, -22, out);
+    out->iov = static_cast<const IoVec *>(me->io_iov);
+    out->count = count;
+    return 0;
+}
+
+// `at` nullptr: at the open file's own place. That it may be read has been asked.
+static int64_t read_file(Esper *me, Genten &f, const Buffers &to, const uint64_t *at) {
+    constexpr uint64_t kPiece = 128 * 1024;
+    Esper::Call &c = me->call;
+    uint64_t done = 0, ready = 0; // (so much of the first piece's destination has been looked at)
+    if (c.reads) {
+        done = c.got;
+    } else {
+        if (to.total == 0) return 0;
+        const auto begins = [&](uint64_t from) -> int64_t {
+            uint64_t size = 0, i = 0;
+            if (!lateran_handle_size(f.file, &size)) return -5;
+            if (from >= size) return 0;
+            c.from = from;
+            c.goal = to.total < size - from ? from + to.total : size;
+            while (to.at(i).len == 0) ++i;
+            uint64_t n = kPiece - from % kPiece;
+            if (n > c.goal - from) n = c.goal - from;
+            if (n > to.at(i).len) n = to.at(i).len;
+            ready = usable(me, to.at(i).base, n, true);
+            return ready != 0 ? 1 : -14; // (before anything has moved)
+        };
+        int64_t yes;
+        if (at != nullptr) {
+            yes = begins(*at);
+        } else {
+            FilePosGuard position(f);
+            yes = begins(f.tell());
+            if (yes > 0) f.seek(c.goal);
+        }
+        if (yes <= 0) return yes;
+    }
+    const uint64_t all = c.goal - c.from;
+    int64_t no = 0;
+    for (uint64_t i = 0, before = 0; done < all;) { // (piece i begins with byte `before`)
+        for (; i < to.count && done - before >= to.at(i).len; ++i) before += to.at(i).len;
+        if (i == to.count) break;
+        const uint64_t there = c.from + done, here = to.at(i).base + (done - before);
+        uint64_t n = kPiece - there % kPiece;
+        if (n > all - done) n = all - done;
+        if (n > to.at(i).len - (done - before)) n = to.at(i).len - (done - before);
+        const uint64_t good = ready != 0 ? ready : usable(me, here, n, true);
+        ready = 0;
+        const int64_t got = good == 0 ? -14 : lateran_handle_pread(f.file, there, reinterpret_cast<char *>(here), static_cast<uint32_t>(good));
+        if (got > 0) done += static_cast<uint64_t>(got);
+        if (folios_missed()) {
+            if (read_is_left(me, to, done, at == nullptr)) return -5; // (void: it goes on from there)
+            folios_patient(false);
+            continue;
+        }
+        if (got <= 0) no = got == 0 || got == -14 ? got : -5;
+        if (got < static_cast<int64_t>(n)) break; // the file or the destination ends here, or the disk does not deliver
+        if (done < all && arch::irq_waits() && read_is_left(me, to, done, at == nullptr)) {
+            call_goes_on(*me);
+            return kFdParked;
+        }
+    }
+    if (done < all && at == nullptr) f.seek_from(c.goal, c.from + done);
+    if (c.reads) {
+        c.reads = c.ahead = false;
+        linux_forget_io_vector(me);
+    }
+    if (done == 0) return no;
+    kazakiri_through(f, IN_ACCESS);
+    return static_cast<int64_t>(done);
+}
+
+// pread64(), pwrite64(), preadv(), pwritev(): at a place that is given; the open file's own stays where
+// it is. *hit_limit: see linux_file_pwrite(). (The vector calls have the upper half of the place in x4 once more, for
+// machines where it does not fit into x3: pos_from_hilo().)
+static int64_t linux_at_place(Esper *me, const uint64_t *frame, uint32_t how, bool *hit_limit) {
+    const uint64_t nr = linux_call_meant(frame), at = frame[3];
+    const bool write = nr == 68 || nr == 70, vector = nr >= 69;
+    if (static_cast<int64_t>(at) < 0) return -22;
+    Genten *const file = file_of(me, frame);
+    if (file == nullptr) return -9;
+    Genten &f = *file;
+    if (f.kind != FdKind::file) return -29; // -ESPIPE
+    Buffers data;
+    if (!vector) data = one_buffer(frame[1], frame[2]);
+    else if (const int64_t no = write ? load_vector(me, frame[1], frame[2], -22, &data) : vector_to_read(me, frame[1], frame[2], &data)) return no;
+    if (write ? !f.writable : f.unreadable) return -9;
+    if (!vector && out_of_bounds(frame[1], frame[2])) return -14;
+    if (f.is_dir) return -21; // -EISDIR
+    if (!write && is_kept_file(f)) return read_file(me, f, data, &at);
+    if (write && vector && !linux_file_in_proc(f)) return write_file_vector(me, f, data, &at, how, hit_limit);
+    if (const int64_t no = write ? disk_has_room(f.file) : 0; no != 0) return no;
+    uint64_t done = 0;
+    int64_t n = 0;
+    for (uint64_t i = 0; i < data.count; ++i) {
+        const IoVec piece = data.at(i);
+        if (piece.len == 0) continue;
+        const uint64_t reach = write ? piece.len : within_reach(f, piece.len, at + done);
+        const uint64_t good = usable(me, piece.base, reach, !write);
+        n = good == 0 && reach != 0 ? -14
+          : write                   ? linux_file_pwrite(me, f, reinterpret_cast<const char *>(piece.base), good, at + done, hit_limit)
+                                    : linux_file_pread(f, reinterpret_cast<char *>(piece.base), good, at + done);
+        if (n <= 0) break;
+        done += static_cast<uint64_t>(n);
+        if (static_cast<uint64_t>(n) < piece.len) break;
+    }
+    if (done != 0) kazakiri_through(f, write ? IN_MODIFY : IN_ACCESS);
+    if (write && done != 0) keep_written(me, f);
+    return done != 0 ? static_cast<int64_t>(done) : n < 0 ? n : 0;
+}
+
+// ftruncate(). *too_long: see linux_truncate().
+static int64_t linux_ftruncate(Esper *me, const uint64_t *frame, bool *too_long) {
+    const uint64_t size = frame[1];
+    if (static_cast<int64_t>(size) < 0) return -22;
+    const Genten *const f = file_of(me, frame);
+    if (f == nullptr) return -9;
+    // Changing a file's size is writing it: who has it open for reading only cannot (-EINVAL: do_ftruncate()).
+    if (f->kind != FdKind::file || f->is_dir || !f->writable) return -22;
+    if (linux_fsize_grow_denied(me, linux_file_size(*f), size)) { // [SystemScan]
+        *too_long = true;
+        return -27; // -EFBIG
+    }
+    if (const int64_t no = disk_has_room(f->file); no != 0) return no;
+    const int64_t r = linux_file_truncate(me, *f, size);
+    if (r == 0) kazakiri_through(*f, IN_MODIFY);
+    return r;
+}
+
+// ---- [BookOfTheLaw] devices without a beginning or an end ------------------
+//
+// /dev/null, /dev/zero, /dev/full, /dev/random and /dev/urandom (Linux drivers/char/mem.c, random.c). It makes no
+// difference there at which place one reads or writes.
+static bool endless(FdKind k) { return k == FdKind::devnull || k == FdKind::devzero || k == FdKind::devfull || k == FdKind::devrandom; }
+
+// The bytes of `them` one after the other: `moves(va, n)` moves n bytes, at most `most`, and says how many it could.
+// Whoever wants very much can be called away from that as from any other long work: when an interrupt waits the
+// call goes out, is made again, and goes on from there. At a signal it ends with what it has done, but not before
+// the end of a page: who wants no more than that gets all of it.
+template <class Moves> static int64_t without_end(Esper *me, const Buffers &them, uint32_t most, Moves &&moves) {
+    uint64_t done = linux_xfer_resume(me), before = 0;
+    for (uint64_t i = 0; i < them.count; before += them.at(i).len, ++i) {
+        const IoVec piece = them.at(i);
+        while (done - before < piece.len) {
+            const uint64_t at = piece.base + (done - before), left = piece.len - (done - before), end = most - (at & (most - 1));
+            const uint64_t n = left < end ? left : end, good = moves(at, n);
+            const bool page = done / 4096 != (done + good) / 4096;
+            done += good;
+            if (good == n && (!page || done >= them.total)) continue;
+            if (good == n && !called_away(*me)) {
+                if (!arch::irq_waits()) continue;
+                linux_xfer_note(me, done);
+                call_goes_on(*me);
+                return kFdParked;
+            }
+            linux_xfer_end(me);
+            return done != 0 ? static_cast<int64_t>(done) : -14;
+        }
+    }
+    linux_xfer_end(me);
+    return static_cast<int64_t>(done);
+}
+static int64_t give_zeros(Esper *me, const Buffers &to) {
+    return without_end(me, to, 65536, [me](uint64_t at, uint64_t n) {
+        const uint64_t good = usable(me, at, n, true);
+        __builtin_memset(reinterpret_cast<void *>(at), 0, good);
+        return good;
+    });
+}
+// getrandom(), /dev/urandom and /dev/random give the same.
+static int64_t give_random(Esper *me, const Buffers &to) {
+    law_renew(/*now=*/false);
+    uint8_t some[512];
+    if (const IoVec &all = to.at(0); to.count == 1 && all.len <= 32 && (all.base & 4095) + all.len <= 4096) {
+        law_random(some, all.len);
+        const bool there = all.len == 0 || pr2_copy_to_user(me, all.base, some, all.len);
+        law_wipe(some, all.len);
+        return there ? static_cast<int64_t>(all.len) : -14;
+    }
+    LawStream stream;
+    const int64_t r = without_end(me, to, sizeof some, [&](uint64_t at, uint64_t n) { // (never across the end of a page)
+        for (uint64_t i = 0; i < n; i += 64) stream.next(some + i);
+        return pr2_copy_to_user(me, at, some, n) ? n : 0;
+    });
+    law_wipe(some, sizeof some);
+    return r;
+}
+// What is written there goes into the pool. (Nobody is believed to have written what nobody else knows.)
+static int64_t take_random(Esper *me, const Buffers &from) {
+    return without_end(me, from, 512, [me](uint64_t at, uint64_t n) {
+        uint8_t some[512];
+        const uint64_t good = usable(me, at, n, false);
+        if (good == 0 || !pr2_copy_from_user(me, at, some, good)) return uint64_t(0);
+        law_mix(some, static_cast<uint32_t>(good));
+        return good;
+    });
+}
+// Its ioctls (random(4)).
+static int64_t random_ioctl(Esper *me, uint32_t req, uint64_t arg) {
+    constexpr int32_t kBits = 256; // as many as the pool holds; it is never without
+    if (req == 0x80045200) return pr2_copy_to_user(me, arg, &kBits, sizeof kBits) ? 0 : -14; // RNDGETENTCNT
+    const bool admin = (me->cap_eff >> kCapSysAdmin & 1u) != 0;
+    switch (req) {
+    case 0x40045201:   // RNDADDTOENTCNT
+    case 0x40085203: { // RNDADDENTROPY: {how much of it nobody knows, how long it is}, and that
+        struct { int32_t bits, size; } head = {};
+        if (!admin) return -1;
+        if (!pr2_copy_from_user(me, arg, &head, req == 0x40045201 ? 4 : sizeof head)) return -14;
+        if (head.bits < 0) return -22;
+        if (req == 0x40045201) return 0;
+        const Buffers from = one_buffer(arg + sizeof head, static_cast<uint32_t>(head.size));
+        const int64_t r = out_of_bounds(arg, sizeof head + from.total) ? -14 : take_random(me, from);
+        return r == kFdParked ? r : r == static_cast<int64_t>(from.total) ? 0 : -14;
+    }
+    case 0x5204: case 0x5206: return admin ? 0 : -1; // RNDZAPENTCNT, RNDCLEARPOOL: Linux does nothing any more, either
+    case 0x5207:                                     // RNDRESEEDCRNG
+        if (!admin) return -1;
+        law_renew(/*now=*/true);
+        return 0;
+    default: return -22;
+    }
+}
+// read(), write(), readv(), writev(), pread64(), pwrite64(), preadv(), pwritev() of one of them.
+static int64_t endless_device(Esper *me, const Genten &f, const uint64_t *frame) {
+    const uint64_t nr = linux_call_meant(frame);
+    const bool write = nr % 2 == 0, vector = nr == 65 || nr == 66 || nr >= 69;
+    if (nr >= 67 && static_cast<int64_t>(frame[3]) < 0) return -22;
+    if (!open_for(f, write)) return -9;
+    if (!vector && out_of_bounds(frame[1], frame[2])) return -14;
+    Buffers them;
+    if (!vector) them = one_buffer(frame[1], frame[2]);
+    else if (const int64_t no = load_vector(me, frame[1], frame[2], -22, &them)) return no;
+    if (f.kind == FdKind::devrandom) return write ? take_random(me, them) : give_random(me, them);
+    if (!write) return f.kind == FdKind::devnull ? 0 : give_zeros(me, them);
+    return f.kind == FdKind::devfull && them.total != 0 ? -28 : static_cast<int64_t>(them.total); // (thrown away)
+}
+
+// ---- sendfile() -------------------------------------------------------------------
+// From a file into anything that can be written, without a detour through the program (Linux fs/read_write.c do_sendfile(),
+// fs/splice.c). The file and the place in it are looked at once, when the call begins, however often it sleeps; the place is
+// moved on when it is over, by whatever the answer is (sendfile_over()).
+//
+// What may go into a pipe or a terminal has a room of its own, so that a reader gets it in pieces of a decent size.
+[[gnu::noinline]] static int64_t linux_sendfile(Esper *me, uint64_t *frame, bool *hit_limit) {
+    constexpr uint32_t kRoom = 65536, kReadOn = 128 * 1024;
+    Esper::Call &c = me->call;
+    const int idx = esper_running_index();
+    uint64_t count = frame[3];
+    Genten *const to = file_of(me, frame);
+    if (c.source == nullptr) {
+        uint64_t at = 0;
+        if (frame[2] != 0 && !pr2_copy_from_user(me, frame[2], &at, sizeof at)) return -14;
+        Genten *const in = mokuroku_get(*me->files, static_cast<uint32_t>(frame[1]));
+        if (in == nullptr) return -9;
+        const bool file = in->kind == FdKind::file && !linux_file_in_proc(*in);
+        if (frame[2] == 0 && file) at = in->tell();
+        // (What is not a file cannot be asked again for what the other side has not taken: -EINVAL, and who wants that reads and
+        // writes. The disk's largest file ends where s_maxbytes says: -EOVERFLOW behind that.)
+        const int64_t no = in->name_only() || !open_for(*in, false) ? -9
+                         : in->kind != FdKind::file && frame[2] != 0 && !endless(in->kind) ? -29
+                         : static_cast<int64_t>(at) < 0 || static_cast<int64_t>(count) < 0 || static_cast<int64_t>(at + count) < 0 ? -22
+                         : to == nullptr || !open_for(*to, true) ? -9
+                         : file && in->file.fs == kLateranHandleExt2 && at >= ext2_max_file_size() ? -75
+                         : !file || in->is_dir ? -22 : 0;
+        if (no != 0) {
+            genten_drop(in);
+            return no;
+        }
+        c.source = in;
+        c.from = at;
+        c.told = frame[2];
+    }
+    const bool pipe = to->kind == FdKind::pipe_write || to->kind == FdKind::pipe_read;
+    if (to->append() && !pipe) return -22;
+    const int64_t size = linux_file_size(*c.source);
+    if (count > kMostPerCall) count = kMostPerCall;
+    if (size < 0) return -5;
+    if (c.from >= static_cast<uint64_t>(size)) return 0;
+    if (count > static_cast<uint64_t>(size) - c.from) count = static_cast<uint64_t>(size) - c.from;
+    if (count == 0) return 0;
+    Buffers data;
+    data.file = c.source;
+    data.from = c.from;
+    data.total = count;
+    // The file does not give what it should: it has become shorter meanwhile, or the disk does not deliver.
+    const auto none = [&c]() -> int64_t { return linux_file_size(*c.source) > static_cast<int64_t>(c.from) ? -5 : 0; };
+    if (endless(to->kind)) return to->kind == FdKind::devfull ? -28 : to->kind == FdKind::devrandom ? -22 : static_cast<int64_t>(count);
+    if (is_message_fd(*to)) {
+        const Wire w = wire_of(*to);
+        if (!is_stream(w)) return -22;
+        // (What the socket is about to take is waited for before that is locked: orsola.hpp.)
+        orsola_begins(*me);
+        for (uint64_t at = linux_xfer_resume(me), end = at + 2 * kReadOn; at < end && at < count; at += kReadOn)
+            (void)lateran_handle_here(c.source->file, c.from + at, static_cast<uint32_t>(count - at < kReadOn ? count - at : kReadOn));
+        if (folios_missed()) return -5;
+        folios_patient(false);
+        me->svc.naps = 0;
+        OutMessage m;
+        m.data = data;
+        const int64_t r = linux_send_message(me, frame, *to, m);
+        return r == -14 ? none() : r;
+    }
+    if (!pipe && to->kind != FdKind::file && to->kind != FdKind::pty_master && to->kind != FdKind::pty_slave) return -22;
+    // (A pipe takes what there is room for as soon as there is any, and that is all: whoever is to read it may be the caller
+    // itself. Linux splice_file_to_pipe().)
+    const bool all = !pipe && linux_fd_writes_all(*to);
+    if (c.room == nullptr && count > kStage) c.room = static_cast<uint8_t *>(dark_matter_alloc(kRoom));
+    uint8_t *const room = c.room != nullptr ? c.room : g_message_stage[arch::this_cpu_id()];
+    const uint32_t most = c.room != nullptr ? kRoom : kStage;
+    uint64_t done = linux_xfer_resume(me);
+    int64_t no = 0;
+    while (done < count) {
+        const uint64_t n = count - done < most ? count - done : most;
+        linux_xfer_note(me, done);
+        orsola_begins(*me);
+        const bool there = gather(me, data, done, room, n);
+        if (!there && folios_missed()) return -5; // (void: it goes on from here when the disk has brought that)
+        folios_patient(false);
+        if (!there) {
+            no = none();
+            break;
+        }
+        me->svc.naps = 0;
+        const int64_t r = pipe && done != 0 ? linux_pipe_write(idx, *to, reinterpret_cast<const char *>(room), n, frame, /*waits=*/false)
+                                            : fd_write_dispatch(me, idx, *to, reinterpret_cast<const char *>(room), n, frame, hit_limit, /*staged=*/true, /*first=*/done == 0);
+        if (r == kFdParked) return r; // (made again from its svc, with the count that has been noted)
+        if (r < 0) {
+            no = r;
+            break;
+        }
+        done += static_cast<uint64_t>(r);
+        if (static_cast<uint64_t>(r) < n && (!all || r == 0)) break;
+        if (done < count && arch::irq_waits()) {
+            linux_xfer_note(me, done);
+            call_goes_on(*me);
+            return kFdParked;
+        }
+    }
+    linux_xfer_end(me);
+    return done != 0 ? static_cast<int64_t>(done) : no;
+}
+// It is over, and this is its answer.
+static void sendfile_over(Esper &me, uint64_t *frame) {
+    const Esper::Call &c = me.call;
+    const int64_t n = static_cast<int64_t>(frame[0]);
+    const uint64_t end = c.from + (n > 0 ? static_cast<uint64_t>(n) : 0);
+    if (n > 0) kazakiri_through(*c.source, IN_ACCESS);
+    if (c.told == 0) {
+        if (n > 0) c.source->seek(end);
+    } else if (!pr2_copy_to_user(&me, c.told, &end, sizeof end)) {
+        frame[0] = static_cast<uint64_t>(-14);
+    }
+}
+
+// A number for an eventfd, a timerfd, a signalfd or an inotify. (EFD_NONBLOCK, IN_CLOEXEC and all of
+// those are O_NONBLOCK and O_CLOEXEC.)
+static int64_t install_event(Esper *me, FdKind kind, int number, uint32_t flags) {
+    Genten opened;
+    opened.kind = kind;
+    opened.sock_idx = number;
+    opened.unwritable = kind == FdKind::inotify; // (O_RDONLY; the others are O_RDWR, though nobody can write to some)
+    opened.flags = flags & kOpenNonblock;
+    return linux_install_fd(me, opened, (flags & kOpenCloexec) != 0);
+}
+
+// get_robust_list(): for whoever may look into that thread.
+static int64_t linux_robust_list_of(Esper *me, int32_t pid, uint64_t head_va, uint64_t len_va) {
+    int64_t no = 0;
+    uint64_t head = me->robust_list;
+    if (pid != 0) {
+        const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+        const Esper *const t = esper_meant_locked(me, pid);
+        no = t == nullptr ? -3 : t != me && !church_may_look(me, t, /*attach=*/false) ? -1 : 0;
+        if (no == 0) head = t->robust_list;
+        anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    }
+    const uint64_t len = 24;
+    return no != 0 ? no : pr2_copy_to_user(me, len_va, &len, sizeof len) && pr2_copy_to_user(me, head_va, &head, sizeof head) ? 0 : -14;
+}
+
+// reboot(): the machine is switched off, stands still, or begins anew (Linux kernel/reboot.c). What has not been brought to the
+// disk by then (sync()) is lost there; here it is brought there first. For somebody in a pid namespace that is his machine: its
+// first process ends, and looks from outside as if a signal had done it, SIGHUP if it was to begin anew, else SIGINT.
+// (It used to say "done", and the machine ran on: `poweroff` left it there without its first process.)
+static int64_t linux_reboot(Esper *me, uint32_t magic, uint32_t more, uint32_t what, uint64_t word_va) {
+    constexpr uint32_t kAgain = 0x01234567, kAgainWith = 0xA1B2C3D4, kHalt = 0xCDEF0123, kOff = 0x4321FEDC, kKeysOn = 0x89ABCDEF, kKeysOff = 0;
+    if ((me->cap_eff & (1ull << 22 /*CAP_SYS_BOOT*/)) == 0) return -1;
+    if (magic != 0xfee1dead || (more != 672274793 && more != 85072278 && more != 369367448 && more != 537993216)) return -22;
+    const bool again = what == kAgain || what == kAgainWith, ends = again || what == kHalt || what == kOff;
+    {
+        const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+        const NumberSpace &space = esper_space(*me);
+        const bool inside = space.level != 0;
+        if (const int32_t sig = again ? 1 : 2; inside && ends && space.first != nullptr) group_die_locked(*space.first, 128 + sig, sig);
+        anti_skill_unlock_irqrestore(g_esper_lock, flags);
+        if (inside) return ends ? 0 : -22; // (nobody hears the first one)
+    }
+    if (what == kKeysOn || what == kKeysOff) return 0; // Ctrl-Alt-Del, which nobody can press here
+    if (!ends) return -22; // there is no other kernel to go on with, and it cannot be put to sleep
+    char word[256];
+    if (what == kAgainWith && linux_copy_text(me, word_va, word, sizeof word) == -14) return -14; // (for the firmware, which does not ask)
+    lateran_mark_clean();
+    namespace district = imaginary_number_district;
+    district::writeln(again ? "[Index] reboot: the machine begins anew" : what == kOff ? "[Index] reboot: the machine is switched off" : "[Index] reboot: the machine stands still");
+    district::flush();
+    if (what == kHalt) misaka_network_halts();
+    drivers::othinus_ends(again);
+}
+
+// kcmp(): do two tasks have the same open file, the same memory, the same table? 0: yes. If not, 1 or 2 says which of the
+// two comes first, in an order that says nothing about where they lie (Linux kernel/kcmp.c).
+static int64_t linux_kcmp(Esper *me, int32_t pid1, int32_t pid2, uint32_t what, uint64_t fd1, uint64_t fd2) {
+    static uint64_t secret = 0;
+    if (__atomic_load_n(&secret, __ATOMIC_RELAXED) == 0) {
+        uint64_t some = 0;
+        law_random(&some, sizeof some);
+        some |= 1;
+        uint64_t none = 0;
+        (void)__atomic_compare_exchange_n(&secret, &none, some, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    }
+    uint64_t has[2] = {};
+    int64_t no = 0;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    const Esper *const t[2] = {esper_meant_locked(me, pid1), esper_meant_locked(me, pid2)};
+    if (t[0] == nullptr || t[1] == nullptr) no = -3;
+    for (const Esper *const one : t)
+        if (no == 0 && one != me && !church_may_look(me, one, /*attach=*/false)) no = -1;
+    for (int i = 0; i < 2 && no == 0; ++i) {
+        const void *it = nullptr;
+        switch (what) {
+        case 0: { // KCMP_FILE
+            const uint64_t fd = i == 0 ? fd1 : fd2;
+            it = fd <= UINT32_MAX ? MokurokuLook(t[i]->files).at(static_cast<uint32_t>(fd)) : nullptr;
+            if (it == nullptr) no = -9;
+            break;
+        }
+        case 1: it = t[i]->mm; break;
+        case 2: it = t[i]->files; break;
+        case 3: it = t[i]->fs; break;
+        case 4: it = t[i]->actions; break;
+        case 5: break;             // KCMP_IO: nobody has a context of his own for that
+        case 6: case 7: no = -95; break; // KCMP_SYSVSEM, KCMP_EPOLL_TFD: that is not told here
+        default: no = -22; break;
+        }
+        has[i] = (reinterpret_cast<uint64_t>(it) ^ secret) * secret;
+    }
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return no != 0 ? no : has[0] == has[1] ? 0 : has[0] < has[1] ? 1 : 2;
+}
+
+// membarrier(): a program whose threads pass each other data without barriers, because that has to be quick, has the other side,
+// for which it need not be, make all of them at once (Linux kernel/sched/membarrier.c). With the private ones a CPU is only
+// disturbed by programs that have a thread on it.
+static int64_t linux_membarrier(Esper *me, uint32_t what, uint32_t flags) {
+    constexpr uint32_t kGlobal = 1, kGlobalQuick = 2, kEnterGlobal = 4, kPrivate = 8, kEnterPrivate = 16, kCore = 32, kEnterCore = 64, kEntered = 512;
+    if (flags != 0) return -22;
+    PersonalReality *with = nullptr;
+    uint32_t those = 0;
+    switch (what) {
+    case 0: return kGlobal | kGlobalQuick | kEnterGlobal | kPrivate | kEnterPrivate | kCore | kEnterCore | kEntered; // MEMBARRIER_CMD_QUERY
+    case kEnterGlobal: case kEnterPrivate: case kEnterCore: __atomic_fetch_or(&me->mm->barriers, what, __ATOMIC_SEQ_CST); return 0;
+    case kEntered: return __atomic_load_n(&me->mm->barriers, __ATOMIC_RELAXED);
+    case kGlobal: break;
+    case kGlobalQuick: those = kEnterGlobal; break;
+    case kPrivate: case kCore: // (the instructions are synchronised by the way back from an interrupt)
+        with = me->mm;
+        if ((__atomic_load_n(&with->barriers, __ATOMIC_RELAXED) & what << 1) == 0) return -1;
+        break;
+    default: return -22;
+    }
+    // Who comes to a CPU after this look, or has left one before it, has been through this lock, and that is as good.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const uint64_t irq = anti_skill_lock_irqsave(g_esper_lock);
+    const uint32_t cpus = esper_cpus_with_locked(with, those);
+    anti_skill_unlock_irqrestore(g_esper_lock, irq);
+    misaka_network_barrier(cpus);
+    return 0;
+}
+
+static void linux_syscall_dispatch_inner(uint64_t *frame) {
+    namespace district = imaginary_number_district;
+    const uint64_t nr = linux_call_meant(frame);
     Esper *me = cur_esper();
-    if (me != nullptr) me->last_syscall = static_cast<uint32_t>(nr); // [WD] hang diag
+    if (me != nullptr) me->last_syscall = static_cast<uint32_t>(frame[8]); // [WD] hang diag
+    if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; } // (nobody but a task makes a call)
+    genten_position_reap(); // [Genten] nothing may be held across system calls
+    // [Accelerator] preadv2(), pwritev2(): the vector first, then the flags, and only where there is something to be moved.
+    const uint32_t how = nr != frame[8] ? static_cast<uint32_t>(frame[5]) : 0;
+    if (how != 0 && !me->call.reads) {
+        const bool write = nr % 2 == 0, there = nr <= 66 || static_cast<int64_t>(frame[3]) >= 0;
+        const Genten *const f = there ? file_of(me, frame) : nullptr;
+        Buffers them;
+        int64_t no = !there ? -22 : f == nullptr ? -9 : nr > 66 && f->kind != FdKind::file && !endless(f->kind) ? -29 : !open_for(*f, write) ? -9
+                   : load_vector(me, frame[1], frame[2], -22, &them);
+        if (no == 0 && them.total != 0) no = refused_so(*f, how, write);
+        if (no != 0 || them.total == 0) { frame[0] = static_cast<uint64_t>(no); return; }
+    }
+    if (nr >= 63 && nr <= 70)
+        if (const Genten *const f = file_of(me, frame); f != nullptr && endless(f->kind)) {
+            if (const int64_t r = endless_device(me, *f, frame); r != kFdParked) frame[0] = static_cast<uint64_t>(r);
+            return;
+        }
     switch (nr) {
 
     // ---- I/O ----------------------------------------------------------
     case 64 /*write*/: {
-        const uint32_t fd = static_cast<uint32_t>(frame[0]);
-        const uint64_t buf = frame[1];
-        const uint64_t len = frame[2];
-        if (buf != 0 && !ensure_user(me, buf, len)) {
-            frame[0] = static_cast<uint64_t>(-14); return;
-        }
+        Genten *const f = file_of(me, frame);
+        if (f == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }
+        const uint64_t buf = frame[1], len = frame[2];
         const int idx = esper_running_index();
-        const int64_t r = fd_write_dispatch(me, idx, fd,
-                                            reinterpret_cast<const char *>(buf),
-                                            len, frame);
-        if (r == kFdParked) return; // frame[0] is set on resume
+        bool hit_limit = false;
+        // [Accelerator] All of it, where a blocking write means that. (An eventfd that had no room for a
+        // number has it already, and does not look at the buffer again.)
+        const int64_t r = me->io_wait.event_increment != 0 && f->kind == FdKind::eventfd
+                              ? eventfd_write_record(me, idx, *f, frame, buf, len, 0)
+                              : linux_write_buffer(me, idx, *f, reinterpret_cast<const char *>(buf), len, frame, &hit_limit);
+        if (r == kFdParked) return; // the svc is replayed, from the count noted
         // cgroups io.max: charge block-file writes (no-op unless in an io.max cgroup).
-        if (r > 0 && fd < kMaxFds && me->fds[fd].kind == FdKind::file)
-            cgroup_io_charge(me, static_cast<uint64_t>(r), true);
+        if (r > 0 && f->kind == FdKind::file) cgroup_io_charge(me, static_cast<uint64_t>(r), true);
         frame[0] = static_cast<uint64_t>(r);
+        // The filesystem's addressing limit also returns EFBIG, without a signal.
+        if (r == -27 && hit_limit) linux_raise_sigxfsz(me);
         return;
     }
     case 66 /*writev*/: {
-        const uint32_t fd = static_cast<uint32_t>(frame[0]);
-        const uint64_t iov_va = frame[1];
-        const uint64_t cnt = frame[2];
-        if (cnt > 1024) { frame[0] = static_cast<uint64_t>(-22); return; } // UIO_MAXIOV: bound before cnt*16 can overflow
-        if (!ensure_user(me, iov_va, cnt * sizeof(IoVec))) {
-            frame[0] = static_cast<uint64_t>(-14); return;
-        }
-        const IoVec *iov = reinterpret_cast<const IoVec *>(iov_va);
+        Genten *const f = file_of(me, frame);
+        if (f == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }
         const int idx = esper_running_index();
-        int64_t total = 0;
-        for (uint64_t i = 0; i < cnt; ++i) {
-            if (iov[i].len == 0) continue;
-            if (!ensure_user(me, iov[i].base, iov[i].len)) {
-                frame[0] = static_cast<uint64_t>(-14); return;
-            }
-            const char *vb = reinterpret_cast<const char *>(iov[i].base);
-            const int64_t n = fd_write_dispatch(me, idx, fd, vb, iov[i].len, frame);
-            if (n == kFdParked) return;
-            if (n < 0) {
-                frame[0] = static_cast<uint64_t>(total > 0 ? total : n);
-                return;
-            }
-            total += n;
+        if (is_message_fd(*f)) { // [Telepath] the whole vector is one datagram
+            const int64_t r = linux_message_call(me, frame);
+            if (r != kFdParked) frame[0] = static_cast<uint64_t>(r);
+            return;
         }
-        frame[0] = static_cast<uint64_t>(total);
+        const bool counter = f->kind == FdKind::eventfd, saved = counter && me->io_wait.event_increment != 0 && me->io_iov != nullptr;
+        Buffers data; // (a copy: nobody changes it while this goes on)
+        if (const int64_t no = saved ? 0 : load_vector(me, frame[1], frame[2], -22, &data); no != 0) {
+            frame[0] = linux_xfer_cut_short(me, no); return;
+        }
+        bool hit_limit = false;
+        const int64_t r = !counter ? linux_write_vector(me, idx, *f, data, frame, how, &hit_limit)
+                        : frame[2] == 0 ? 0 : eventfd_write_vector(me, idx, *f, frame);
+        if (r == kFdParked) return;
+        if (r > 0 && f->kind == FdKind::file) cgroup_io_charge(me, static_cast<uint64_t>(r), true);
+        frame[0] = static_cast<uint64_t>(r);
+        // [SystemScan] Only when the WHOLE call fails: bytes already written make it a short write.
+        if (r == -27 && hit_limit) linux_raise_sigxfsz(me);
         return;
     }
     case 63 /*read*/: {
-        const uint32_t fd = static_cast<uint32_t>(frame[0]);
-        const uint64_t buf = frame[1];
-        const uint64_t len = frame[2];
-        if (!ensure_user(me, buf, len)) {
-            frame[0] = static_cast<uint64_t>(-14); return;
-        }
-        const int idx = esper_running_index();
-        const int64_t r = fd_read_dispatch(me, idx, fd, reinterpret_cast<char *>(buf), len, frame);
-        if (r == kFdParked) return; // frame[0] is set (console or pipe)
+        Genten *const f = file_of(me, frame);
+        if (f == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }
+        const int64_t r = !is_kept_file(*f) ? fd_read_dispatch(me, esper_running_index(), *f, reinterpret_cast<char *>(frame[1]), frame[2], frame)
+                        : f->unreadable ? -9 : out_of_bounds(frame[1], frame[2]) ? -14
+                        : read_file(me, *f, one_buffer(frame[1], frame[2]), nullptr);
+        if (r == kFdParked) return;
         // cgroups io.max: charge block-file reads (no-op unless in an io.max cgroup).
-        if (r > 0 && fd < kMaxFds && me->fds[fd].kind == FdKind::file)
-            cgroup_io_charge(me, static_cast<uint64_t>(r), false);
+        if (r > 0 && f->kind == FdKind::file) cgroup_io_charge(me, static_cast<uint64_t>(r), false);
         frame[0] = static_cast<uint64_t>(r);
         return;
     }
     case 65 /*readv*/: {
-        // readv(fd, iov, cnt): read sequentially into each iovec. Used by
-        // musl's buffered stdio fread path. Backed by the same fd dispatch.
-        const uint32_t fd = static_cast<uint32_t>(frame[0]);
-        const uint64_t iov_va = frame[1];
+        // Into one piece after the other. (musl's stdio reads like this.)
+        Genten *const f = file_of(me, frame);
+        if (f == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }
         const uint64_t cnt = frame[2];
-        if (cnt > 1024) { frame[0] = static_cast<uint64_t>(-22); return; } // UIO_MAXIOV: bound before cnt*16 can overflow
-        if (!ensure_user(me, iov_va, cnt * sizeof(IoVec))) {
-            frame[0] = static_cast<uint64_t>(-14); return;
-        }
-        const IoVec *iov = reinterpret_cast<const IoVec *>(iov_va);
         const int idx = esper_running_index();
+        if (is_message_fd(*f)) { // [Telepath] the whole vector is one datagram
+            const int64_t r = linux_message_call(me, frame);
+            if (r != kFdParked) frame[0] = static_cast<uint64_t>(r);
+            return;
+        }
+        const bool counter = is_counter_fd(f->kind), slave = f->kind == FdKind::pty_slave;
+        const bool saved = (counter || slave) && me->io_wait.identity != 0 && me->io_iov != nullptr;
+        Buffers data; // (a copy: nobody changes it while this goes on)
+        if (const int64_t no = saved ? 0 : vector_to_read(me, frame[1], cnt, &data); no != 0) {
+            frame[0] = static_cast<uint64_t>(no); return;
+        }
+        if (!open_for(*f, false)) { frame[0] = static_cast<uint64_t>(-9); return; }
+        if (is_kept_file(*f)) {
+            const int64_t r = read_file(me, *f, data, nullptr);
+            if (r == kFdParked) return;
+            if (r > 0) cgroup_io_charge(me, static_cast<uint64_t>(r), false);
+            frame[0] = static_cast<uint64_t>(r);
+            return;
+        }
+        if (counter || slave) { // what these give goes over all the pieces at once
+            int64_t r = 0;
+            if (cnt == 0) {
+                // nothing was asked for
+            } else if (slave) {
+                r = pty_slave_read(me, idx, *f, frame);
+            } else {
+                if (!saved) linux_begin_io_wait(me, *f);
+                r = snapshot_io_vector(me, frame);
+                if (r == 0) r = read_counter_record(me, idx, *f, frame, static_cast<const IoVec *>(me->io_iov), cnt, true);
+            }
+            if (r != kFdParked) frame[0] = static_cast<uint64_t>(r);
+            return;
+        }
+        FilePosGuard position(*f); // [Genten] one read for the whole vector
         int64_t total = 0;
         for (uint64_t i = 0; i < cnt; ++i) {
-            if (iov[i].len == 0) continue;
-            if (!ensure_user(me, iov[i].base, iov[i].len)) {
-                frame[0] = static_cast<uint64_t>(-14); return;
-            }
-            char *b = reinterpret_cast<char *>(iov[i].base);
-            const int64_t n = fd_read_dispatch(me, idx, fd, b, iov[i].len, frame);
-            if (n == kFdParked) return;
+            const IoVec &piece = data.at(i);
+            if (piece.len == 0) continue;
+            // What has been taken out of a pipe or a socket is gone: a call that slept now would be made
+            // again from the first piece, and lose that. Once there is something it is the answer.
+            if (total > 0 && (linux_file_revents(me, *f) & 0x1u) == 0) break;
+            const int64_t n = fd_read_dispatch(me, idx, *f, reinterpret_cast<char *>(piece.base), piece.len, frame, /*may_wait=*/total == 0);
+            if (n == kFdParked) return; // (nothing has been taken yet)
+            // An error at the first piece is the call's; later the count is the answer. (0 for an error
+            // would be the end of the stream: stdio took it for that on every non-blocking pipe.)
+            if (n < 0 && total == 0) total = n;
             if (n <= 0) break;
             total += n;
-            if (static_cast<uint64_t>(n) < iov[i].len) break; // short read
+            if (static_cast<uint64_t>(n) < piece.len) break; // short read
         }
+        if (total > 0 && f->kind == FdKind::file) cgroup_io_charge(me, static_cast<uint64_t>(total), false);
         frame[0] = static_cast<uint64_t>(total);
         return;
     }
-    case 67 /*pread64*/: {
-        // pread64(fd, buf, count, offset): read at `offset` WITHOUT moving the
-        // fd position (POSIX). openjdk25's nio/zip uses it where openjdk8 used a
-        // plain read. Implement by save-seek-read-restore on the existing fd
-        // cursor (same primitives lseek uses). Mirrors Linux's pread64 contract.
-        const uint32_t fd = static_cast<uint32_t>(frame[0]);
-        const uint64_t buf = frame[1];
-        const uint64_t len = frame[2];
-        const uint64_t offset = frame[3];
-        if (!ensure_user(me, buf, len)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        if (!linux_fd_is_file(me, fd)) { frame[0] = static_cast<uint64_t>(-29); return; } // -ESPIPE
-        const uint64_t save = linux_fd_tell(me, fd);
-        linux_fd_seek(me, fd, offset);
-        const int64_t r = linux_file_read(me, fd, reinterpret_cast<char *>(buf), len);
-        linux_fd_seek(me, fd, save); // restore: pread must not move the cursor
-        frame[0] = static_cast<uint64_t>(r);
-        return;
-    }
-    case 68 /*pwrite64*/: {
-        // pwrite64(fd, buf, count, offset): write at `offset` WITHOUT moving the
-        // fd position (POSIX). The seek-write-restore mirror of pread64 above;
-        // SQLite and other random-access writers rely on it (it was -ENOSYS, so
-        // those silently lost data). Same save-seek-write-restore primitives.
-        const uint32_t fd = static_cast<uint32_t>(frame[0]);
-        const uint64_t buf = frame[1];
-        const uint64_t len = frame[2];
-        const uint64_t offset = frame[3];
-        if (!ensure_user(me, buf, len)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        if (!linux_fd_is_file(me, fd)) { frame[0] = static_cast<uint64_t>(-29); return; } // -ESPIPE
-        const uint64_t save = linux_fd_tell(me, fd);
-        linux_fd_seek(me, fd, offset);
-        const int64_t w = linux_file_write(me, fd, reinterpret_cast<const char *>(buf), len);
-        linux_fd_seek(me, fd, save); // restore: pwrite must not move the cursor
-        frame[0] = static_cast<uint64_t>(w);
-        return;
-    }
+    case 67 /*pread64*/:
+    case 68 /*pwrite64*/:
     case 69 /*preadv*/:
     case 70 /*pwritev*/: {
-        // p{read,write}v(fd, iov, iovcnt, pos_l, pos_h): scatter/gather at an
-        // explicit offset WITHOUT moving the fd cursor. The vectored siblings of
-        // pread64/pwrite64 (were -ENOSYS, and unlike readv/writev some libs use
-        // ONLY the positioned form, so there was no fallback). 64-bit splits the
-        // offset across two arg slots; recombine. Seek-once, run the iovecs
-        // contiguously from there, then restore the cursor.
-        const bool is_write = (nr == 70);
-        const uint32_t fd = static_cast<uint32_t>(frame[0]);
-        const uint64_t iov_va = frame[1];
-        const uint64_t cnt = frame[2];
-        const uint64_t off = frame[3] | (frame[4] << 32);
-        if (cnt > 1024) { frame[0] = static_cast<uint64_t>(-22); return; } // UIO_MAXIOV
-        if (!ensure_user(me, iov_va, cnt * sizeof(IoVec))) { frame[0] = static_cast<uint64_t>(-14); return; }
-        if (!linux_fd_is_file(me, fd)) { frame[0] = static_cast<uint64_t>(-29); return; } // -ESPIPE
-        const IoVec *iov = reinterpret_cast<const IoVec *>(iov_va);
-        const uint64_t save = linux_fd_tell(me, fd);
-        linux_fd_seek(me, fd, off);
-        int64_t total = 0;
-        for (uint64_t i = 0; i < cnt; ++i) {
-            if (iov[i].len == 0) continue;
-            if (!ensure_user(me, iov[i].base, iov[i].len)) { total = total ? total : -14; break; }
-            const int64_t n = is_write
-                ? linux_file_write(me, fd, reinterpret_cast<const char *>(iov[i].base), iov[i].len)
-                : linux_file_read(me, fd, reinterpret_cast<char *>(iov[i].base), iov[i].len);
-            if (n <= 0) { if (total == 0 && n < 0) total = n; break; }
-            total += n;
-            if (static_cast<uint64_t>(n) < iov[i].len) break; // short transfer
-        }
-        linux_fd_seek(me, fd, save); // positioned I/O must not move the cursor
-        frame[0] = static_cast<uint64_t>(total);
+        bool hit_limit = false;
+        const int64_t r = linux_at_place(me, frame, how, &hit_limit);
+        if (r == kFdParked) return;
+        if (r > 0) cgroup_io_charge(me, static_cast<uint64_t>(r), nr % 2 == 0);
+        frame[0] = static_cast<uint64_t>(r);
+        if (r == -27 && hit_limit) linux_raise_sigxfsz(me); // [SystemScan]
         return;
     }
     case 168 /*getcpu*/: {
@@ -3003,11 +6596,11 @@ void linux_syscall_dispatch(uint64_t *frame) {
         const uint64_t cpu_va = frame[0];
         const uint64_t node_va = frame[1];
         if (cpu_va != 0) {
-            if (!ensure_user(me, cpu_va, 4)) { frame[0] = static_cast<uint64_t>(-14); return; }
+            if (!ensure_user_write(me, cpu_va, 4)) { frame[0] = static_cast<uint64_t>(-14); return; }
             *reinterpret_cast<uint32_t *>(cpu_va) = arch::this_cpu_id();
         }
         if (node_va != 0) {
-            if (!ensure_user(me, node_va, 4)) { frame[0] = static_cast<uint64_t>(-14); return; }
+            if (!ensure_user_write(me, node_va, 4)) { frame[0] = static_cast<uint64_t>(-14); return; }
             *reinterpret_cast<uint32_t *>(node_va) = 0;
         }
         frame[0] = 0;
@@ -3027,43 +6620,66 @@ void linux_syscall_dispatch(uint64_t *frame) {
         frame[0] = static_cast<uint64_t>(-38); // -ENOSYS
         return;
     case 62 /*lseek*/: {
-        const uint64_t fd = frame[0];
-        const int64_t off = static_cast<int64_t>(frame[1]);
-        const uint64_t whence = frame[2];
-        if (!linux_fd_is_file(me, static_cast<uint32_t>(fd))) {
-            frame[0] = static_cast<uint64_t>(-29); // -ESPIPE for console/pipe
-            return;
-        }
-        uint64_t base = 0;
-        if (whence == 1 /*SEEK_CUR*/) {
-            base = linux_fd_tell(me, static_cast<uint32_t>(fd));
-        } else if (whence == 2 /*SEEK_END*/) {
-            const int64_t sz = linux_fd_size(me, static_cast<uint32_t>(fd));
-            base = (sz > 0) ? static_cast<uint64_t>(sz) : 0;
-        }
-        const uint64_t pos = base + static_cast<uint64_t>(off);
-        linux_fd_seek(me, static_cast<uint32_t>(fd), pos);
-        frame[0] = pos;
+        Genten *const f = file_of(me, frame);
+        frame[0] = static_cast<uint64_t>(f == nullptr ? -9 : linux_seek(*f, static_cast<int64_t>(frame[1]), static_cast<uint32_t>(frame[2])));
         return;
     }
     case 29 /*ioctl*/: {
-        const uint64_t fd = frame[0];
+        const uint32_t fd = static_cast<uint32_t>(frame[0]);
         // musl passes the request as a signed int that gets sign-extended into
         // x1 -- ioctls with bit 31 set (any _IOR with non-zero size) arrive as
         // 0xFFFFFFFF........  Mask to the canonical 32-bit value so the
         // comparisons below stay readable.
         const uint64_t req = frame[1] & 0xFFFFFFFFULL;
         const uint64_t arg = frame[2];
-        // "Is this fd a tty?"  An explicit openat("/dev/console") / "/dev/tty"
-        // / "/dev/pts/N" returns one of the FdKind tty variants; fd 0/1/2
-        // start out as FdKind::console at exec time and dup2(pipe_w, 1) etc.
-        // will overwrite that. Checking the kind (not the fd number) is what
-        // lets `cmd | wc` look like a pipe to the child and not a terminal.
-        const FdKind kk = (me != nullptr && fd < kMaxFds) ? me->fds[fd].kind
-                                                           : FdKind::closed;
-        const bool is_tty = kk == FdKind::console || kk == FdKind::devtty ||
-                            kk == FdKind::pty_master || kk == FdKind::pty_slave;
-        const bool is_master = (kk == FdKind::pty_master);
+        Genten *const file = file_of(me, frame);
+        if (file == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; } // -EBADF
+        const FdKind kk = file->kind;
+        // Requests every kind of descriptor takes (Linux do_vfs_ioctl handles
+        // them before the file's own ioctl). FIONBIO is the same switch as
+        // fcntl(F_SETFL, O_NONBLOCK) and belongs to the open file description;
+        // FIOCLEX / FIONCLEX set and clear the descriptor's FD_CLOEXEC.
+        if (req == 0x5421 /*FIONBIO*/ || req == 0x5451 /*FIOCLEX*/ || req == 0x5450 /*FIONCLEX*/) {
+            int32_t on = 0;
+            if (req != 0x5421) {
+                frame[0] = static_cast<uint64_t>(mokuroku_set_shut(*me->files, fd, req == 0x5451));
+            } else if (!pr2_copy_from_user(me, arg, &on, sizeof on)) {
+                frame[0] = static_cast<uint64_t>(-14);
+            } else {
+                genten_set_flags(*file, on != 0 ? kOpenNonblock : 0, kOpenNonblock);
+                frame[0] = 0;
+            }
+            return;
+        }
+        if (req == 0x5452 /*FIOASYNC*/) {
+            int32_t on = 0;
+            frame[0] = static_cast<uint64_t>(!pr2_copy_from_user(me, arg, &on, sizeof on) ? -14 : voice_listens(me, *file, fd, on != 0));
+            return;
+        }
+        if (kk == FdKind::pty_master || kk == FdKind::pty_slave) {
+            // (Once the other side has been opened, the master hears when nobody has it open any more.)
+            if (const int no = req == 0x5441 /*TIOCGPTPEER*/ ? linux_number(me) : 0; no < 0) {
+                frame[0] = static_cast<uint64_t>(static_cast<int64_t>(no));
+                return;
+            }
+            frame[0] = static_cast<uint64_t>(terminal_ioctl(me, *file, static_cast<uint32_t>(req), arg));
+            return;
+        }
+        // How much can be read, or is on its way.
+        if (req == 0x541b || ((req == 0x5411 || req == 0x8905 || req == 0x894b) && socket_kind(kk))) {
+            const int64_t n = linux_queued(*file, static_cast<uint32_t>(req));
+            const int32_t out = static_cast<int32_t>(n);
+            frame[0] = static_cast<uint64_t>(n == -25 || n == -22 ? n : pr2_copy_to_user(me, arg, &out, sizeof out) ? 0 : -14);
+            return;
+        }
+        if (socket_kind(kk)) {
+            frame[0] = static_cast<uint64_t>(socket_ioctl(me, *file, static_cast<uint32_t>(req), arg));
+            return;
+        }
+        if (kk == FdKind::devrandom) {
+            if (const int64_t r = random_ioctl(me, static_cast<uint32_t>(req), arg); r != kFdParked) frame[0] = static_cast<uint64_t>(r);
+            return;
+        }
         // evdev ioctls on /dev/input/event0 -- libinput/SDL/evtest query the
         // device identity + capabilities before reading events. low 16 bits =
         // (type 'E'<<8 | nr); the EVIOCG{NAME,BIT} size is in bits 16..29.
@@ -3071,12 +6687,12 @@ void linux_syscall_dispatch(uint64_t *frame) {
             const uint32_t low = static_cast<uint32_t>(req & 0xffff);
             const uint32_t sz = static_cast<uint32_t>((req >> 16) & 0x3fff);
             if (low == 0x4501) { // EVIOCGVERSION -> int (1.0.1)
-                if (!ensure_user(me, arg, 4)) { frame[0] = static_cast<uint64_t>(-14); return; }
+                if (!ensure_user_write(me, arg, 4)) { frame[0] = static_cast<uint64_t>(-14); return; }
                 *reinterpret_cast<int32_t *>(arg) = 0x010001;
                 frame[0] = 0; return;
             }
             if (low == 0x4502) { // EVIOCGID -> struct input_id { bustype, vendor, product, version }
-                if (!ensure_user(me, arg, 8)) { frame[0] = static_cast<uint64_t>(-14); return; }
+                if (!ensure_user_write(me, arg, 8)) { frame[0] = static_cast<uint64_t>(-14); return; }
                 uint16_t *id = reinterpret_cast<uint16_t *>(arg);
                 id[0] = 0x06 /*BUS_VIRTUAL*/; id[1] = 0x1d1e; id[2] = 0x0001; id[3] = 0x0001;
                 frame[0] = 0; return;
@@ -3084,7 +6700,7 @@ void linux_syscall_dispatch(uint64_t *frame) {
             if (low == 0x4506) { // EVIOCGNAME(len) -> device name string
                 const char *name = "Index Virtual Keyboard";
                 uint32_t i = 0;
-                if (sz > 0 && ensure_user(me, arg, sz)) {
+                if (sz > 0 && ensure_user_write(me, arg, sz)) {
                     char *d = reinterpret_cast<char *>(arg);
                     for (; name[i] && i + 1 < sz; ++i) d[i] = name[i];
                     d[i] = 0; ++i;
@@ -3092,14 +6708,25 @@ void linux_syscall_dispatch(uint64_t *frame) {
                 frame[0] = static_cast<uint64_t>(i); return;
             }
             if (low == 0x4520) { // EVIOCGBIT(0,len) -> supported event-type bitmask: EV_SYN|EV_KEY
-                if (sz > 0 && ensure_user(me, arg, sz)) {
+                if (sz > 0 && ensure_user_write(me, arg, sz)) {
                     uint8_t *d = reinterpret_cast<uint8_t *>(arg);
                     for (uint32_t i = 0; i < sz; ++i) d[i] = 0;
                     d[0] = (1u << 0) | (1u << 1); // EV_SYN(0), EV_KEY(1)
                 }
                 frame[0] = static_cast<uint64_t>(sz); return;
             }
-            frame[0] = 0; return; // other evdev probes: succeed quietly
+            // Which keys there are; and what is held down, lit, sounding or switched, the properties, the axes and lights: there
+            // is nothing of that, and that is said in full. EVIOCGKEY.. EVIOCGSW, EVIOCGPROP, EVIOCGBIT(1..). It has no other
+            // names (EVIOCGPHYS, EVIOCGUNIQ), and cannot be had by one alone (EVIOCGRAB).
+            if ((low >= 0x4518 && low <= 0x451b) || low == 0x4509 || (low > 0x4520 && low < 0x4540)) {
+                const uint32_t n = sz < 96 ? sz : 96;
+                uint8_t bits[96] = {};
+                if (low == 0x4521) __builtin_memset(bits, 0xff, 32); // (the keys: a key goes by the byte that it types)
+                frame[0] = static_cast<uint64_t>(pr2_copy_to_user(me, arg, bits, n) ? static_cast<int64_t>(n) : -14);
+                return;
+            }
+            frame[0] = static_cast<uint64_t>(low == 0x4507 || low == 0x4508 ? -2 : -22);
+            return;
         }
         // fbdev geometry ioctls on /dev/fb0 -- fbi / SDL linuxfb / Qt read these
         // before mmap()ing the framebuffer. Fill the essential fields for a
@@ -3109,7 +6736,7 @@ void linux_syscall_dispatch(uint64_t *frame) {
             uint64_t fpa = 0; uint32_t w = 0, h = 0, stride = 0;
             if (!drivers::ramfb_info(&fpa, &w, &h, &stride)) { frame[0] = static_cast<uint64_t>(-19); return; }
             if (req == 0x4600) { // struct fb_var_screeninfo (160 bytes)
-                if (!ensure_user(me, arg, 160)) { frame[0] = static_cast<uint64_t>(-14); return; }
+                if (!ensure_user_write(me, arg, 160)) { frame[0] = static_cast<uint64_t>(-14); return; }
                 uint8_t *v = reinterpret_cast<uint8_t *>(arg);
                 for (uint32_t i = 0; i < 160; ++i) v[i] = 0;
                 auto w32 = [&](uint32_t off, uint32_t val) { *reinterpret_cast<uint32_t *>(v + off) = val; };
@@ -3120,7 +6747,7 @@ void linux_syscall_dispatch(uint64_t *frame) {
                 w32(56, 0);  w32(60, 8);                      // blue  offset,length
                 w32(68, 24); w32(72, 0);                      // transp(X) offset,length
             } else { // struct fb_fix_screeninfo (~80 bytes)
-                if (!ensure_user(me, arg, 80)) { frame[0] = static_cast<uint64_t>(-14); return; }
+                if (!ensure_user_write(me, arg, 80)) { frame[0] = static_cast<uint64_t>(-14); return; }
                 uint8_t *f = reinterpret_cast<uint8_t *>(arg);
                 for (uint32_t i = 0; i < 80; ++i) f[i] = 0;
                 const char *id = "ramfb"; for (int i = 0; i < 5; ++i) f[i] = static_cast<uint8_t>(id[i]);
@@ -3132,726 +6759,50 @@ void linux_syscall_dispatch(uint64_t *frame) {
             frame[0] = 0;
             return;
         }
-        if (req == 0x5413 /*TIOCGWINSZ*/ && is_tty && arg != 0 && ensure_user(me, arg, 8)) {
-            // Must reject non-tty fds: musl's isatty() probes by issuing this
-            // ioctl, so always-succeed had ls/grep treating piped stdout as
-            // a terminal and emitting columnar+color output instead of one
-            // file per line, breaking `ls | wc -l` (94 files reported as 9).
-            uint16_t *ws = reinterpret_cast<uint16_t *>(arg); // {row,col,xpixel,ypixel}
-            ws[2] = 0; ws[3] = 0;
-            if (kk == FdKind::pty_master || kk == FdKind::pty_slave) {
-                SisterRelay *r = sr_at(me->fds[fd].sock_idx);
-                ws[0] = r ? r->rows : 24;
-                ws[1] = r ? r->cols : 80;
-            } else {
-                ws[0] = 24; ws[1] = 80;
-            }
-            frame[0] = 0;
-        } else if (req == 0x5414 /*TIOCSWINSZ*/ && is_tty && arg != 0 && ensure_user(me, arg, 8)) {
-            const uint16_t *ws = reinterpret_cast<const uint16_t *>(arg);
-            if (kk == FdKind::pty_master || kk == FdKind::pty_slave) {
-                SisterRelay *r = sr_at(me->fds[fd].sock_idx);
-                if (r) { r->rows = ws[0]; r->cols = ws[1]; }
-            }
-            frame[0] = 0;
-        } else if (req == 0x80045430 /*TIOCGPTN*/ && is_master && arg != 0 &&
-                   ensure_user(me, arg, 4)) {
-            // Master fd -> slave number for /dev/pts/N lookup.
-            *reinterpret_cast<int32_t *>(arg) = me->fds[fd].sock_idx;
-            frame[0] = 0;
-        } else if (req == 0x40045431 /*TIOCSPTLCK*/ && is_master && arg != 0 &&
-                   ensure_user(me, arg, 4)) {
-            const int lock = *reinterpret_cast<const int32_t *>(arg);
-            SisterRelay *r = sr_at(me->fds[fd].sock_idx);
-            if (r) r->slave_locked = (lock != 0);
-            frame[0] = 0;
-        } else if (req == 0x5401 /*TCGETS*/ && is_tty && arg != 0 && ensure_user(me, arg, 36)) {
-            // The kernel `struct termios` TCGETS fills is EXACTLY 36 bytes
-            // (4 tcflag_t + c_line + c_cc[NCCS=19]); glibc's tcgetattr passes a
-            // 36-byte __kernel_termios. Writing 44 (a termios2-sized blob) here
-            // overran the caller's buffer by 8 bytes and smashed its stack canary
-            // -- "*** stack smashing detected ***" aborted dpkg-deb's file
-            // extraction whenever its stdout was a tty (so `apt install`'s dpkg
-            // --unpack died; the bug hid when stdout was redirected to a file).
-            const uint8_t *t = termios_blob();
-            if (kk == FdKind::pty_master || kk == FdKind::pty_slave) {
-                SisterRelay *r = sr_at(me->fds[fd].sock_idx);
-                if (r) t = r->termios;
-            }
-            for (uint32_t i = 0; i < 36; ++i) reinterpret_cast<uint8_t *>(arg)[i] = t[i];
-            frame[0] = 0;
-        } else if ((req == 0x5402 || req == 0x5403 || req == 0x5404) /*TCSETS/W/F*/ &&
-                   is_tty && arg != 0 && ensure_user(me, arg, 36)) {
-            uint8_t *t = termios_blob();
-            if (kk == FdKind::pty_master || kk == FdKind::pty_slave) {
-                SisterRelay *r = sr_at(me->fds[fd].sock_idx);
-                if (r) t = r->termios;
-            }
-            for (uint32_t i = 0; i < 36; ++i) t[i] = reinterpret_cast<const uint8_t *>(arg)[i];
-            // If this TCSETS is for the console (not a pty), republish ISIG +
-            // VINTR for the PL011 IRQ-path SIGINT generator. c_lflag at byte
-            // 12 (bit 0 = ISIG); c_cc[VINTR] at byte 17.
-            if (kk == FdKind::console) {
-                const uint32_t lflag = *reinterpret_cast<const uint32_t *>(t + 12);
-                const bool isig_on = (lflag & 0x01) != 0;
-                const char vintr = static_cast<char>(t[17]);
-                district::set_console_isig(isig_on, vintr != 0 ? vintr : 3);
-                const char vsusp = static_cast<char>(t[17 + 10]); // c_cc[VSUSP]
-                district::set_console_vsusp(vsusp != 0 ? vsusp : 26);
-            }
-            frame[0] = 0;
-        } else if (req == 0x540E /*TIOCSCTTY*/ && is_tty) {
-            // Acquire the controlling tty. Linux sets the tty's foreground
-            // process group (and session) to the acquirer's right here: the
-            // session leader that opens a pty becomes its foreground group.
-            // WITHOUT this, the pty kept a STALE fg pgrp (the sshd session's,
-            // e.g. 8) so the freshly setsid+exec'd shell (pgrp 9) ran its
-            // job-control init -- while (tcgetpgrp(tty) != getpgrp()) kill(0,
-            // SIGTTIN); -- forever, SIGTTIN'd itself and died (no prompt). It
-            // "worked" before only when the fg pgrp raced to the right value.
-            // Stamping it here at ctty-acquire makes it deterministic. ptys
-            // carry it in the SisterRelay; the console keeps its existing
-            // (working) global behaviour.
-            if ((kk == FdKind::pty_master || kk == FdKind::pty_slave) &&
-                me != nullptr) {
-                SisterRelay *r = sr_at(me->fds[fd].sock_idx);
-                if (r != nullptr) {
-                    r->fg_pgid = static_cast<int>(me->pgrp);
-                    r->sid = static_cast<int>(me->sid);
-                }
-            }
-            frame[0] = 0;
-        } else if (req == 0x540F /*TIOCGPGRP*/ && is_tty && arg != 0 && ensure_user(me, arg, 4)) {
-            // Foreground process group of the *controlling tty* -- MUST be
-            // per-tty. A single global value let the console shell's pgrp leak
-            // onto the SSH pty, so the pty shell's job-control init loop
-            //   while (tcgetpgrp(tty) != getpgrp()) kill(0, SIGTTIN);
-            // never matched and spun forever (ioctl<->kill), so it never printed
-            // its prompt. ptys carry their own fg pgrp in the SisterRelay; the
-            // console keeps the global (the PL011 VINTR IRQ path reads it for
-            // SIGINT). If this tty's fg pgrp is unset, report the CALLER as
-            // foreground so the loop exits on its first iteration.
-            int32_t fg = 0;
-            if (kk == FdKind::pty_master || kk == FdKind::pty_slave) {
-                SisterRelay *r = sr_at(me->fds[fd].sock_idx);
-                if (r != nullptr && r->fg_pgid > 0) fg = r->fg_pgid;
-            } else {
-                fg = static_cast<int32_t>(district::get_fg_pgrp());
-            }
-            *reinterpret_cast<int32_t *>(arg) =
-                (fg > 0) ? fg : (me != nullptr ? static_cast<int32_t>(me->pgrp) : 1);
-            frame[0] = 0;
-        } else if (req == 0x5410 /*TIOCSPGRP*/ && is_tty && arg != 0 && ensure_user(me, arg, 4)) {
-            // tcsetpgrp: install the new fg pgrp on THIS tty. ptys store it in
-            // their own SisterRelay; the console updates the global the VINTR
-            // IRQ path reads when delivering SIGINT.
-            const uint32_t newpg = *reinterpret_cast<const uint32_t *>(arg);
-            if (kk == FdKind::pty_master || kk == FdKind::pty_slave) {
-                SisterRelay *r = sr_at(me->fds[fd].sock_idx);
-                if (r != nullptr) r->fg_pgid = static_cast<int>(newpg);
-            } else {
-                district::set_fg_pgrp(newpg);
-            }
-            frame[0] = 0;
-        } else if (req == 0x5421 /*FIONBIO*/) {
-            // Set non-blocking mode -- accept silently.
-            frame[0] = 0;
-        } else if (req == 0x540B /*TCFLSH*/) {
-            // Flush tty input/output: we have no pending buffers per-tty yet.
-            frame[0] = 0;
-        } else {
-            frame[0] = static_cast<uint64_t>(-25); // -ENOTTY
-        }
+        frame[0] = static_cast<uint64_t>(-25); // -ENOTTY: isatty() asks like this
         return;
     }
     case 56 /*openat*/: {
-        // openat(dirfd, path, flags, mode): resolve cwd-relative paths against
-        // either the dirfd's stored path (a real open dir) or the caller's
-        // cwd (AT_FDCWD or anything else). Honours O_CREAT/O_TRUNC/O_WRONLY/
-        // O_RDWR/O_APPEND so programs can create + write files.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int32_t dirfd = static_cast<int32_t>(frame[0]);
-        const uint64_t path_va = frame[1];
-        const uint64_t flags = frame[2];
-        if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const bool tmpfile = (flags & 0x400000) != 0;   // __O_TMPFILE: anon temp in a dir
-        const bool writable = (flags & 0x3) != 0 || tmpfile; // O_WRONLY(1) | O_RDWR(2)
-        const bool create = (flags & 0x40) != 0 || tmpfile;  // O_CREAT (O_TMPFILE always creates)
-        const bool excl = (flags & 0x80) != 0 && !tmpfile;   // O_EXCL (with O_CREAT)
-        const bool trunc = (flags & 0x200) != 0;        // O_TRUNC
-        const bool append = (flags & 0x400) != 0;       // O_APPEND
-        char abs[kCwdCap];
-        if (!resolve_at(me, dirfd, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        // overlayfs M3: opening a lowerdir-only file for write copies it up into
-        // the writable upperdir and redirects the open there (no-op unless an
-        // overlay with an upperdir covers `abs`).
-        if (writable || create) overlay_copyup(me, abs, kCwdCap);
-        // /proc/<pid>/ns/{uts,net} (and /proc/self/ns/...): a namespace handle.
-        // open() returns an nsfd carrying the target's ns slot; setns(fd, nstype)
-        // then joins it. This is the "join an existing namespace" primitive that
-        // nsenter / docker exec use (and the RTM_SETLINK netns move a veth needs).
-        // ns_kind (stored in the nsfd's pipe_idx, unused for nsfds): 0=uts, 1=net.
-        if (me != nullptr) {
-            int ns_target = -1;
-            int ns_kind = -1;
-            auto ns_leaf_kind = [](const char *leaf) -> int {
-                if (str_eq(leaf, "uts")) return 0;
-                if (str_eq(leaf, "net")) return 1;
-                return -1;
-            };
-            if (str_prefix(abs, "/proc/self/ns/")) {
-                ns_kind = ns_leaf_kind(abs + 14);
-                if (ns_kind == 0) ns_target = me->uts_ns;
-                else if (ns_kind == 1) ns_target = me->net_ns;
-            } else if (str_prefix(abs, "/proc/")) {
-                const char *q = abs + 6;
-                uint32_t pid = 0;
-                while (*q >= '0' && *q <= '9') { pid = pid * 10 + (*q - '0'); ++q; }
-                if (q != abs + 6 && str_prefix(q, "/ns/")) {
-                    ns_kind = ns_leaf_kind(q + 4);
-                    if (ns_kind >= 0) {
-                        for (uint32_t i = 0; i < kMaxEspers; ++i) {
-                            Esper *c = esper_at(i);
-                            if (c != nullptr && c->pid == pid && c->state != EsperState::free &&
-                                c->state != EsperState::exited && c->state != EsperState::faulted) {
-                                ns_target = (ns_kind == 0) ? c->uts_ns : c->net_ns; break;
-                            }
-                        }
-                        if (ns_target < 0) { frame[0] = static_cast<uint64_t>(-3); return; } // -ESRCH
-                    }
-                }
-            }
-            if (ns_target >= 0 && ns_kind >= 0) {
-                const uint32_t lim = me->rlimits[7].cur < kMaxFds
-                                         ? static_cast<uint32_t>(me->rlimits[7].cur) : kMaxFds;
-                int nfd = -1;
-                for (uint32_t i = 0; i < lim; ++i) {
-                    if (me->fds[i].kind == FdKind::closed) { nfd = static_cast<int>(i); break; }
-                }
-                if (nfd < 0) { frame[0] = static_cast<uint64_t>(-24); return; } // -EMFILE
-                me->fds[nfd] = Fd{};
-                me->fds[nfd].kind = FdKind::nsfd;
-                me->fds[nfd].sock_idx = ns_target;  // the ns slot; close() is kind-gated
-                me->fds[nfd].pipe_idx = ns_kind;    // 0=uts, 1=net (which ns this handle joins)
-                frame[0] = static_cast<uint64_t>(nfd);
-                return;
-            }
-            // /proc/self/{uid,gid}_map: opened for writing to install a user-ns map.
-            const int mapkind = str_eq(abs, "/proc/self/uid_map") ? 0
-                              : str_eq(abs, "/proc/self/gid_map") ? 1 : -1;
-            if (mapkind >= 0) {
-                const uint32_t lim = me->rlimits[7].cur < kMaxFds
-                                         ? static_cast<uint32_t>(me->rlimits[7].cur) : kMaxFds;
-                int nfd = -1;
-                for (uint32_t i = 0; i < lim; ++i) {
-                    if (me->fds[i].kind == FdKind::closed) { nfd = static_cast<int>(i); break; }
-                }
-                if (nfd < 0) { frame[0] = static_cast<uint64_t>(-24); return; }
-                me->fds[nfd] = Fd{};
-                me->fds[nfd].kind = FdKind::usermap;
-                me->fds[nfd].sock_idx = mapkind; // 0 = uid_map, 1 = gid_map
-                me->fds[nfd].writable = true;
-                frame[0] = static_cast<uint64_t>(nfd);
-                return;
-            }
-            // /proc/self/timens_offsets: write sets the time-ns MONOTONIC offset.
-            if (str_eq(abs, "/proc/self/timens_offsets")) {
-                int nfd = -1;
-                for (uint32_t i = 0; i < kMaxFds; ++i)
-                    if (me->fds[i].kind == FdKind::closed) { nfd = static_cast<int>(i); break; }
-                if (nfd < 0) { frame[0] = static_cast<uint64_t>(-24); return; }
-                me->fds[nfd] = Fd{};
-                me->fds[nfd].kind = FdKind::timens;
-                me->fds[nfd].writable = true;
-                frame[0] = static_cast<uint64_t>(nfd);
-                return;
-            }
-        }
-        // O_CREAT|O_EXCL on an existing path must fail EEXIST. GNU tar extracts
-        // every file with open(O_CREAT|O_EXCL) and falls back to unlink+retry on
-        // EEXIST -- with O_EXCL ignored, extraction over a leftover file silently
-        // skipped both the truncate and the unlink, so a shorter new file kept
-        // the old file's tail bytes (dpkg-deb --control over dpkg's lingering
-        // tmp.ci produced a control file with the previous package's trailing
-        // lines -- the apt "parsing file tmp.ci/control: field name 'ano'" abort).
-        if (create && excl) {
-            LateranEntry exst = {};
-            if (lateran_stat_nofollow(abs, &exst) || lateran_is_dir(abs)) {
-                frame[0] = static_cast<uint64_t>(-17); // -EEXIST
-                return;
-            }
-        }
-        // Chroot-relative view for the synthetic /dev/* lookups below: resolve_at
-        // prepends the chroot root (me->root_dir) to absolute paths, so inside a
-        // chroot abs is e.g. "/apt-debian/dev/null" -- which str_eq(abs,"/dev/null")
-        // never matches. The rootfs's /dev is usually empty, so /dev/null etc.
-        // then failed ENOENT *inside every chroot*. dpkg --unpack opens /dev/null
-        // to wire its decompressor's stdin: that ENOENT broke the control-tar
-        // stream and surfaced as "package control information contained directory".
-        const char *dev = abs;
-        if (me->root_dir[0] != 0) {
-            uint32_t rl = 0; while (me->root_dir[rl] != 0) ++rl;
-            bool pref = true;
-            for (uint32_t i = 0; i < rl; ++i) if (abs[i] != me->root_dir[i]) { pref = false; break; }
-            // Component boundary: "/apt-debianX" must NOT match root "/apt-debian".
-            if (pref && (abs[rl] == '/' || abs[rl] == 0)) { dev = abs + rl; if (dev[0] == 0) dev = "/"; }
-        }
-
-        // /dev/* synthetic devices come ahead of the on-disk lookup so they
-        // work even when the rootfs has no device nodes.
-        {
-            FdKind dk = FdKind::closed;
-            if (str_eq(dev, "/dev/null")) dk = FdKind::devnull;
-            else if (str_eq(dev, "/dev/zero")) dk = FdKind::devzero;
-            else if (str_eq(dev, "/dev/random") || str_eq(dev, "/dev/urandom"))
-                dk = FdKind::devrandom;
-            else if (str_eq(dev, "/dev/tty") || str_eq(dev, "/dev/console"))
-                dk = FdKind::devtty;
-            else if (str_eq(dev, "/dev/fb0") &&
-                     drivers::ramfb_info(nullptr, nullptr, nullptr, nullptr))
-                dk = FdKind::devfb; // framebuffer present -> graphical fbdev
-            else if (str_eq(dev, "/dev/input/event0"))
-                dk = FdKind::evdev; // console keystrokes as Linux input_event records
-            if (dk != FdKind::closed) {
-                int dfd = -1;
-                for (uint32_t i = 0; i < kMaxFds; ++i) {
-                    if (me->fds[i].kind == FdKind::closed) { dfd = static_cast<int>(i); break; }
-                }
-                if (dfd < 0) { frame[0] = static_cast<uint64_t>(-24); return; } // -EMFILE
-                me->fds[dfd] = Fd{};
-                me->fds[dfd].kind = dk;
-                me->fds[dfd].writable = writable || (dk != FdKind::devnull); // /dev/null read returns EOF anyway
-                frame[0] = static_cast<uint64_t>(dfd);
-                return;
-            }
-        }
-
-        // /dev/ptmx -- allocate a fresh SisterRelay pair, hand back the master.
-        // /dev/pts/N -- open the slave end of pair N (must be unlocked).
-        if (str_eq(dev, "/dev/ptmx")) {
-            const int si = sr_alloc();
-            if (si < 0) { frame[0] = static_cast<uint64_t>(-23); return; }
-            int dfd = -1;
-            for (uint32_t i = 0; i < kMaxFds; ++i) {
-                if (me->fds[i].kind == FdKind::closed) { dfd = static_cast<int>(i); break; }
-            }
-            if (dfd < 0) {
-                sr_close_master(si);
-                frame[0] = static_cast<uint64_t>(-24); return;
-            }
-            me->fds[dfd] = Fd{};
-            me->fds[dfd].kind = FdKind::pty_master;
-            me->fds[dfd].sock_idx = si;
-            frame[0] = static_cast<uint64_t>(dfd);
-            return;
-        }
-        if (dev[0] == '/' && dev[1] == 'd' && dev[2] == 'e' && dev[3] == 'v' &&
-            dev[4] == '/' && dev[5] == 'p' && dev[6] == 't' && dev[7] == 's' &&
-            dev[8] == '/') {
-            int n = 0;
-            const char *p = dev + 9;
-            if (*p < '0' || *p > '9') { frame[0] = static_cast<uint64_t>(-2); return; }
-            while (*p >= '0' && *p <= '9') { n = n * 10 + (*p - '0'); ++p; }
-            if (*p != 0) { frame[0] = static_cast<uint64_t>(-2); return; }
-            const int si = sr_open_slave(n);
-            if (si < 0) { frame[0] = static_cast<uint64_t>(-13); return; } // -EACCES (locked or invalid)
-            int dfd = -1;
-            for (uint32_t i = 0; i < kMaxFds; ++i) {
-                if (me->fds[i].kind == FdKind::closed) { dfd = static_cast<int>(i); break; }
-            }
-            if (dfd < 0) {
-                sr_close_slave(si);
-                frame[0] = static_cast<uint64_t>(-24); return;
-            }
-            me->fds[dfd] = Fd{};
-            me->fds[dfd].kind = FdKind::pty_slave;
-            me->fds[dfd].sock_idx = si;
-            frame[0] = static_cast<uint64_t>(dfd);
-            return;
-        }
-
-        // O_TMPFILE: `abs` is a DIRECTORY and the caller wants an unnamed temp file
-        // in it. Index has no anonymous inodes, so synthesize a uniquely-named
-        // regular file ".idxtmp.<hex>" inside the directory and hand that fd back
-        // (writable). apt-key/gpg and apt's acquire methods use O_TMPFILE; without
-        // this the open resolved the directory itself -> write() returned -1
-        // (EPERM) -> "Write error - write (1: Operation not permitted)".
-        if (tmpfile) {
-            static uint64_t g_otmpfile_ctr = 0;
-            const uint64_t id = __atomic_add_fetch(&g_otmpfile_ctr, 1, __ATOMIC_RELAXED);
-            char tpath[kCwdCap];
-            uint32_t n = 0;
-            for (uint32_t i = 0; abs[i] != 0 && n + 1 < sizeof(tpath); ++i) tpath[n++] = abs[i];
-            if (n > 0 && tpath[n - 1] != '/' && n + 1 < sizeof(tpath)) tpath[n++] = '/';
-            const char *pfx = ".idxtmp.";
-            for (uint32_t i = 0; pfx[i] != 0 && n + 1 < sizeof(tpath); ++i) tpath[n++] = pfx[i];
-            for (int sh = 60; sh >= 0 && n + 1 < sizeof(tpath); sh -= 4) {
-                const uint32_t nib = static_cast<uint32_t>((id >> sh) & 0xF);
-                tpath[n++] = static_cast<char>(nib < 10 ? ('0' + nib) : ('a' + nib - 10));
-            }
-            tpath[n] = 0;
-            const int tfd = linux_file_open_ex(me, tpath, /*create=*/true, /*trunc=*/true, /*writable=*/true);
-            frame[0] = (tfd >= 0) ? static_cast<uint64_t>(tfd) : static_cast<uint64_t>(-2);
-            return;
-        }
-
-        // Follow a final-component symlink that lives on tmpfs before opening
-        // (reads only). ext2 symlinks are followed by ext2's resolve_from at read
-        // time, but a tmpfs symlink's read returns the link BODY -- so apt's file:
-        // repo lists entry (lists is a tmpfs mount; the entry is a symlink to the
-        // on-disk Packages) read back as its 51-byte target path -> "Unable to
-        // parse package file". Gated to tmpfs so ext2/JVM symlink behaviour is
-        // untouched; bounded for symlink chains. resolve_path re-roots an absolute
-        // target under the chroot (and a relative one against the link's dir).
-        if (!create && !writable) {
-            for (int sl = 0; sl < 8; ++sl) {
-                if (!tmpfs_owns_path(abs)) break;
-                // Detect a symlink via readlink (NOT lateran_stat_nofollow: for
-                // tmpfs/9p/proc that falls back to follow-stat and never reports
-                // S_IFLNK). readlink returns the target length for a symlink, <=0
-                // otherwise -- so a non-symlink tmpfs read breaks out immediately.
-                char tgt[kCwdCap];
-                const int32_t tl = lateran_readlink(abs, tgt, sizeof(tgt));
-                if (tl <= 0 || static_cast<uint32_t>(tl) >= sizeof(tgt)) break;
-                tgt[tl] = 0;
-                char nx[kCwdCap];
-                bool ok2;
-                if (tgt[0] == '/') {
-                    ok2 = resolve_path(me, nullptr, tgt, nx, sizeof(nx));
-                } else {
-                    // Relative target: resolve against the link's (chroot-prefixed) dir.
-                    char dir[kCwdCap]; uint32_t lastslash = 0, k = 0;
-                    for (; abs[k] != 0 && k + 1 < sizeof(dir); ++k) { dir[k] = abs[k]; if (abs[k] == '/') lastslash = k; }
-                    dir[lastslash == 0 ? 1 : lastslash] = 0; // keep leading '/'
-                    ok2 = resolve_path(me, dir, tgt, nx, sizeof(nx));
-                }
-                if (!ok2) break;
-                uint32_t c = 0; for (; nx[c] != 0 && c + 1 < kCwdCap; ++c) abs[c] = nx[c]; abs[c] = 0;
-            }
-        }
-
-        // ---- Filesystem permission enforcement (real multi-user) ----
-        // euid 0 (crowley) bypasses ALL checks -- so every existing all-root program
-        // (apt/dpkg/sshd/java, chrooted or not) is completely unaffected; only a
-        // genuinely non-root opener (after su/setuid-drop) is checked. For an
-        // EXISTING file, pick the permission class -- owner if euid==file uid, else
-        // group if egid==file gid (Index tracks only the primary gid), else other --
-        // and require: O_RDONLY->r, O_WRONLY->w, O_RDWR->r+w. Creating a brand-new
-        // file isn't blocked here (directory write/search-bit traversal is a
-        // separate, deeper concern), so this enforces FILE read/write perms.
-        // CAP_DAC_OVERRIDE(1) gates the euid-0 bypass: root keeps cap_eff=~0 by
-        // default so apt/SSH/java still bypass, but a root process that has
-        // dropped CAP_DAC_OVERRIDE becomes subject to the same file-perm checks.
-        if (me->euid != 0 || !(me->cap_eff & (1ull << 1))) {
-            LateranEntry pst = {};
-            // user-ns CAP_DAC_OVERRIDE: a ns-root (its euid maps to ns-uid 0) has
-            // full access to files owned by a uid mapped INTO its namespace -- but
-            // NOT to unmapped host-owned files, so it cannot read /etc/shadow etc.
-            // (no privilege escalation). The plain perm check runs for everyone else.
-            const bool ns_root_owns = me->user_ns > 0 &&
-                userns_map_uid(me, me->euid) == 0 &&
-                lateran_stat(abs, &pst) && userns_owns_uid(me, pst.uid);
-            if (!ns_root_owns && lateran_stat(abs, &pst) && pst.mode != 0) {
-                uint32_t shift; // 6=owner, 3=group, 0=other
-                if (me->euid == pst.uid)      shift = 6;
-                else if (me->egid == pst.gid) shift = 3;
-                else                          shift = 0;
-                const uint32_t perm = (pst.mode >> shift) & 0x7u; // r=4 w=2 x=1
-                const uint32_t acc = static_cast<uint32_t>(flags) & 0x3u;
-                bool denied = false;
-                if (acc == 0 /*O_RDONLY*/ && !(perm & 0x4u)) denied = true;
-                if (acc == 1 /*O_WRONLY*/ && !(perm & 0x2u)) denied = true;
-                if (acc == 2 /*O_RDWR*/   && (perm & 0x6u) != 0x6u) denied = true;
-                if (denied) { frame[0] = static_cast<uint64_t>(-13); return; } // -EACCES
-            }
-            // Directory search (x) bit on every ancestor -- a file is unreachable if
-            // any parent dir withholds search permission, even when the file itself
-            // is readable. ns_root (CAP_DAC_OVERRIDE within its user-ns) bypasses,
-            // matching the file-perm branch above.
-            if (!ns_root_owns && path_search_denied(me, abs)) {
-                frame[0] = static_cast<uint64_t>(-13); return; // -EACCES
-            }
-        }
-
-        // inotify IN_CREATE fires only when O_CREAT actually makes a new file, so
-        // record prior existence -- but only for O_CREAT opens, so the common
-        // non-creating open pays nothing.
-        bool pre_exists = true;
-        if (create) { LateranEntry cst; pre_exists = lateran_is_dir(abs) || lateran_stat(abs, &cst); }
-
-        // A newly-created file is owned by the caller's euid/egid (so a non-root
-        // user owns what it makes). Reset to 0/0 afterwards so internal FS writes
-        // default to root. No-op effect while logged in as crowley (euid 0).
-        if (create) ext2_set_create_owner(me->fsuid_eff(), me->fsgid_eff());
-        int fd = (writable || create)
-                     ? linux_file_open_ex(me, abs, create, trunc, writable)
-                     : linux_file_open(me, abs);
-        if (create) ext2_set_create_owner(0, 0);
-        if (fd < 0 && !writable && !create && lateran_is_dir(abs)) {
-            // Opening a directory (e.g. for getdents64): give it an fd whose
-            // path is the directory, even though it has no file content.
-            fd = linux_dir_open(me, abs);
-        }
-        if (fd >= 0 && append) {
-            const int64_t sz = linux_fd_size(me, static_cast<uint32_t>(fd));
-            if (sz > 0) linux_fd_seek(me, static_cast<uint32_t>(fd), static_cast<uint64_t>(sz));
-        }
-        if (fd == -24) { frame[0] = static_cast<uint64_t>(-24); return; } // -EMFILE (RLIMIT_NOFILE)
-        if (fd >= 0 && create && !pre_exists) kazakiri_notify(abs, IN_CREATE);
-        // NOTE: O_CLOEXEC deliberately NOT applied (see pipe2) -- apt's file
-        // method relies on Index's historical fd-survives-exec behaviour, and
-        // honouring it here broke `apt update`. Load-bearing leak; revisit with
-        // apt's fd handling as a separate task.
-        frame[0] = (fd >= 0) ? static_cast<uint64_t>(fd) : static_cast<uint64_t>(-2); // -ENOENT
+        const int64_t r = me == nullptr ? -14 : linux_open(me, frame);
+        if (r != kFdParked) frame[0] = static_cast<uint64_t>(r);
         return;
     }
-    case 35 /*unlinkat*/: {
-        // unlinkat(dirfd, path, flags): remove a file, or a directory when
-        // AT_REMOVEDIR (0x200) is set (that's how glibc rmdir() is implemented).
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int32_t dirfd = static_cast<int32_t>(frame[0]);
-        const uint64_t path_va = frame[1];
-        const uint64_t flags = frame[2];
-        if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        char abs[kCwdCap];
-        if (!resolve_at(me, dirfd, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        const bool want_dir = (flags & 0x200) != 0; // AT_REMOVEDIR
-        const bool is_dir = lateran_is_dir(abs);
-        // Enforce the type/flag contract. rmdir() on a non-directory MUST fail
-        // with ENOTDIR, and unlink() on a directory MUST fail with EISDIR --
-        // ignoring the flag (the old behaviour: unlink anything, return 0) broke
-        // dpkg's control-info validation, which does rmdir(tmp.ci/control) and
-        // reads the expected ENOTDIR as proof the entry is a regular file. With
-        // rmdir() spuriously succeeding, dpkg both DELETED the control file and
-        // aborted with "package control information contained directory".
-        if (want_dir != is_dir) {
-            LateranEntry st = {};
-            const bool exists = is_dir || lateran_stat(abs, &st);
-            if (!exists) { frame[0] = static_cast<uint64_t>(-2); return; } // -ENOENT
-            frame[0] = static_cast<uint64_t>(want_dir ? -20 /*ENOTDIR*/ : -21 /*EISDIR*/);
-            return;
-        }
-        // overlayfs M4/M5: deleting a file OR directory through an overlay leaves a
-        // whiteout in the upperdir instead of touching the read-only lowerdir (rmdir
-        // first refuses ENOTEMPTY on the merged view). No-op / falls through when no
-        // overlay with an upperdir covers `abs`.
-        {
-            int wres = 0;
-            if (overlay_unlink_intercept(me, abs, is_dir, &wres)) {
-                if (wres == 0) kazakiri_notify(abs, IN_DELETE | (is_dir ? IN_ISDIR : 0u));
-                frame[0] = static_cast<uint64_t>(wres);
-                return;
-            }
-        }
-        const bool ok = lateran_unlink(abs);
-        if (ok) kazakiri_notify(abs, IN_DELETE | (is_dir ? IN_ISDIR : 0u));
-        // rmdir() of an EXISTING but non-empty directory must be -ENOTEMPTY,
-        // not -ENOENT. dpkg's recursive remove (path_remove) tries rmdir first
-        // and recurses into the contents ONLY on ENOTEMPTY; our old ENOENT told
-        // it "already gone", so /var/lib/dpkg/tmp.ci survived between installs
-        // and the next dpkg-deb control extraction landed on stale files (the
-        // "field name 'ano'" parse aborts -- nano's control tail bleeding into
-        // htop's). The dir is known to exist here (is_dir above), so a failed
-        // dir unlink means "not empty".
-        frame[0] = ok ? 0
-                      : static_cast<uint64_t>(want_dir ? -39 /*ENOTEMPTY*/
-                                                       : -2 /*ENOENT*/);
+    case 35 /*unlinkat*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_unlink(me, static_cast<int32_t>(frame[0]), frame[1], static_cast<uint32_t>(frame[2])));
         return;
-    }
-    case 34 /*mkdirat*/: {
-        // mkdirat(dirfd, path, mode): create a directory (dirfd → cwd base).
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int32_t dirfd = static_cast<int32_t>(frame[0]);
-        const uint64_t path_va = frame[1];
-        if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        char abs[kCwdCap];
-        if (!resolve_at(me, dirfd, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        ext2_set_create_owner(me->fsuid_eff(), me->fsgid_eff()); // new dir owned by the caller's fsuid
-        const bool mok = lateran_mkdir(abs);
-        ext2_set_create_owner(0, 0);
-        if (mok) {
-            kazakiri_notify(abs, IN_CREATE | IN_ISDIR);
-            overlay_mkdir_finish(me, abs); // M5: clear stale whiteout / mark opaque on recreate
-        }
-        frame[0] = mok ? 0 : static_cast<uint64_t>(-17); // -EEXIST / failure
+    case 33 /*mknodat*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_mknod(me, static_cast<int32_t>(frame[0]), frame[1], static_cast<uint32_t>(frame[2])));
         return;
-    }
-    case 78 /*readlinkat*/: {
-        // readlinkat(dirfd, path, buf, bufsiz): copy the symlink target into
-        // `buf` (NOT NUL-terminated -- musl handles that). Returns the byte
-        // count, or -EINVAL if the path isn't a symlink.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int32_t dirfd = static_cast<int32_t>(frame[0]);
-        const uint64_t path_va = frame[1];
-        const uint64_t buf_va = frame[2];
-        const uint64_t cap = frame[3];
-        if (!ensure_user(me, path_va, 1) || !ensure_user(me, buf_va, cap)) {
-            frame[0] = static_cast<uint64_t>(-14); return;
-        }
-        char abs[kCwdCap];
-        if (!resolve_at(me, dirfd, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        // /proc/self/exe (and /proc/<pid>/exe for self) -> the running image's
-        // absolute path. The musl dynamic loader readlink()s this to resolve
-        // $ORIGIN in a binary's RUNPATH -- without it the OpenJDK launcher can't
-        // locate libjli.so ($ORIGIN/../lib/aarch64/jli) and dies at startup.
-        if (me != nullptr && me->exe_path[0] != 0) {
-            bool is_exe = str_eq(abs, "/proc/self/exe");
-            if (!is_exe && str_prefix(abs, "/proc/")) {
-                const char *q = abs + 6;
-                uint32_t pid = 0;
-                while (*q >= '0' && *q <= '9') { pid = pid * 10 + (*q - '0'); ++q; }
-                is_exe = (q != abs + 6 && pid == me->pid &&
-                          q[0] == '/' && q[1] == 'e' && q[2] == 'x' && q[3] == 'e' && q[4] == 0);
-            }
-            if (is_exe) {
-                uint32_t ln = 0; while (me->exe_path[ln] != 0) ++ln;
-                const uint32_t w = (ln < cap) ? ln : static_cast<uint32_t>(cap);
-                uint8_t *out = reinterpret_cast<uint8_t *>(buf_va);
-                for (uint32_t i = 0; i < w; ++i) out[i] = static_cast<uint8_t>(me->exe_path[i]);
-                frame[0] = w;
-                return;
-            }
-        }
-        // /proc/self/fd/<N> and /proc/<pid>/fd/<N> are symlinks to the open
-        // file's path -- the Linux mechanism musl/glibc ttyname() uses to turn
-        // a pty slave fd into "/dev/pts/N". Resolve the fd before Lateran.
-        {
-            const char *rest = nullptr;
-            if (str_prefix(abs, "/proc/self/fd/")) {
-                rest = abs + 14;
-            } else if (str_prefix(abs, "/proc/")) {
-                const char *q = abs + 6;
-                uint32_t pid = 0;
-                while (*q >= '0' && *q <= '9') { pid = pid * 10 + (*q - '0'); ++q; }
-                if (q != abs + 6 && q[0] == '/' && q[1] == 'f' && q[2] == 'd' &&
-                    q[3] == '/' && me != nullptr && pid == me->pid) {
-                    rest = q + 4;
-                }
-            }
-            if (rest != nullptr && *rest >= '0' && *rest <= '9') {
-                int fdn = 0;
-                const char *q = rest;
-                while (*q >= '0' && *q <= '9') { fdn = fdn * 10 + (*q - '0'); ++q; }
-                char fp[kCwdCap];
-                if (*q == 0 && fd_link_target(me, fdn, fp, kCwdCap)) {
-                    uint32_t ln = 0; while (fp[ln] != 0) ++ln;
-                    const uint32_t w = (ln < cap) ? ln : static_cast<uint32_t>(cap);
-                    uint8_t *out = reinterpret_cast<uint8_t *>(buf_va);
-                    for (uint32_t i = 0; i < w; ++i) out[i] = static_cast<uint8_t>(fp[i]);
-                    frame[0] = w;
-                    return;
-                }
-                if (*q == 0) { frame[0] = static_cast<uint64_t>(-2); return; } // -ENOENT
-            }
-        }
-        char tgt[256];
-        const int32_t n = lateran_readlink(abs, tgt, sizeof(tgt));
-        if (n < 0) { frame[0] = static_cast<uint64_t>(-22); return; } // -EINVAL
-        const uint32_t w = (static_cast<uint32_t>(n) < cap) ? static_cast<uint32_t>(n)
-                                                            : static_cast<uint32_t>(cap);
-        uint8_t *out = reinterpret_cast<uint8_t *>(buf_va);
-        for (uint32_t i = 0; i < w; ++i) out[i] = static_cast<uint8_t>(tgt[i]);
-        frame[0] = w;
+    case 34 /*mkdirat*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_mkdir(me, static_cast<int32_t>(frame[0]), frame[1], static_cast<uint32_t>(frame[2])));
         return;
-    }
-    case 36 /*symlinkat*/: {
-        // symlinkat(target, newdirfd, linkpath): create a symbolic link. The
-        // target string is stored as-is (no resolution at create time).
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t target_va = frame[0];
-        const int32_t dirfd = static_cast<int32_t>(frame[1]);
-        const uint64_t path_va = frame[2];
-        if (!ensure_user(me, target_va, 1) || !ensure_user(me, path_va, 1)) {
-            frame[0] = static_cast<uint64_t>(-14); return;
-        }
-        char abs[kCwdCap];
-        if (!resolve_at(me, dirfd, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        const bool ok = lateran_symlink(reinterpret_cast<const char *>(target_va), abs);
-        frame[0] = ok ? 0 : static_cast<uint64_t>(-17); // -EEXIST or unsupported
+    case 78 /*readlinkat*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_readlink(me, static_cast<int32_t>(frame[0]), frame[1], frame[2], static_cast<int32_t>(frame[3])));
         return;
-    }
-    case 38 /*renameat*/:
-    case 276 /*renameat2*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int32_t old_dirfd = static_cast<int32_t>(frame[0]);
-        const uint64_t old_va = frame[1];
-        const int32_t new_dirfd = static_cast<int32_t>(frame[2]);
-        const uint64_t new_va = frame[3];
-        if (!ensure_user(me, old_va, 1) || !ensure_user(me, new_va, 1)) {
-            frame[0] = static_cast<uint64_t>(-14); return;
-        }
-        char old_abs[kCwdCap], new_abs[kCwdCap];
-        if (!resolve_at(me, old_dirfd, reinterpret_cast<const char *>(old_va), old_abs, kCwdCap) ||
-            !resolve_at(me, new_dirfd, reinterpret_cast<const char *>(new_va), new_abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        const bool rdir = lateran_is_dir(old_abs); // capture before the move (IN_ISDIR)
-        const bool rok = lateran_rename(old_abs, new_abs);
-        if (rok) {
-            // MOVED_FROM + MOVED_TO carry a shared nonzero cookie so a watcher can
-            // pair the two halves of a rename (Linux semantics).
-            static uint32_t g_mv_cookie = 0;
-            uint32_t cookie = __atomic_add_fetch(&g_mv_cookie, 1, __ATOMIC_RELAXED);
-            if (cookie == 0) cookie = 1;
-            const uint32_t dirbit = rdir ? IN_ISDIR : 0u;
-            kazakiri_notify(old_abs, IN_MOVED_FROM | dirbit, cookie);
-            kazakiri_notify(new_abs, IN_MOVED_TO | dirbit, cookie);
-        }
-        frame[0] = rok ? 0 : static_cast<uint64_t>(-2);
+    case 36 /*symlinkat*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_symlink(me, frame[0], static_cast<int32_t>(frame[1]), frame[2]));
         return;
-    }
+    case 38 /*renameat*/: // (without the fifth argument)
+    case 276 /*renameat2*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_rename(me, static_cast<int32_t>(frame[0]), frame[1], static_cast<int32_t>(frame[2]), frame[3], nr == 276 ? static_cast<uint32_t>(frame[4]) : 0u));
+        return;
     case 45 /*truncate*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t path_va = frame[0];
-        const uint64_t new_size = frame[1];
-        if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        char abs[kCwdCap];
-        if (!resolve_at(me, -100, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        frame[0] = lateran_truncate(abs, new_size) ? 0 : static_cast<uint64_t>(-2);
+        bool too_long = false;
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_truncate(me, frame[0], frame[1], &too_long));
+        if (too_long) linux_raise_sigxfsz(me);
         return;
     }
     case 46 /*ftruncate*/: {
-        if (me == nullptr || frame[0] >= kMaxFds) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const uint32_t fd = static_cast<uint32_t>(frame[0]);
-        const uint64_t new_size = frame[1];
-        if (!linux_fd_is_file(me, fd)) { frame[0] = static_cast<uint64_t>(-9); return; }
-        frame[0] = lateran_truncate(linux_fd_path(me, fd), new_size) ? 0 : static_cast<uint64_t>(-2);
+        bool too_long = false;
+        frame[0] = static_cast<uint64_t>(linux_ftruncate(me, frame, &too_long));
+        if (too_long) linux_raise_sigxfsz(me);
         return;
     }
     case 47 /*fallocate*/: {
-        // fallocate(fd, mode, offset, len). mode 0 = allocate, growing the file to
-        // offset+len when larger (the "reserve space then write" pattern -- which
-        // has NO read/write fallback, unlike copy_file_range, so -ENOSYS actually
-        // broke such programs). KEEP_SIZE(1)/PUNCH_HOLE(2)/etc. are accepted as a
-        // no-op: Index files fill in on write and have no explicit extent mgmt.
-        if (me == nullptr || frame[0] >= kMaxFds) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const uint32_t fd = static_cast<uint32_t>(frame[0]);
-        const uint64_t mode = frame[1];
-        const uint64_t offset = frame[2];
-        const uint64_t len = frame[3];
-        if (!linux_fd_is_file(me, fd)) { frame[0] = static_cast<uint64_t>(-9); return; } // -EBADF
-        if (mode == 0 && len > 0) {
-            const uint64_t want = offset + len;
-            const int64_t cur = linux_fd_size(me, fd);
-            if (cur >= 0 && want > static_cast<uint64_t>(cur)) {
-                if (!lateran_truncate(linux_fd_path(me, fd), want)) {
-                    frame[0] = static_cast<uint64_t>(-28); return; // -ENOSPC
-                }
-            }
-        }
-        frame[0] = 0;
+        bool too_long = false;
+        if (me == nullptr) frame[0] = static_cast<uint64_t>(-14);
+        else linux_fallocate(me, frame, &too_long);
+        if (too_long) linux_raise_sigxfsz(me);
         return;
     }
     // NOTE: copy_file_range(285) is deliberately LEFT as -ENOSYS. A positioned
@@ -3862,146 +6813,92 @@ void linux_syscall_dispatch(uint64_t *frame) {
     // accounting then overflowed). coreutils/apt fall back to read/write on
     // -ENOSYS (proven working), so leaving it unimplemented is strictly safer.
     // Revisit only with a libapt-FileFd-accurate repro. (See posix-conformance-fixes.)
-    case 52 /*fchmod*/: {
-        if (me == nullptr || frame[0] >= kMaxFds) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const uint32_t fd = static_cast<uint32_t>(frame[0]);
-        const uint32_t mode = static_cast<uint32_t>(frame[1]);
-        if (!linux_fd_is_file(me, fd)) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const char *fpath = linux_fd_path(me, fd);
-        // CAP_FOWNER(3): chmod on a file whose owner != euid needs the capability --
-        // same rule fchmodat(53) enforces below; it was missing here, letting fchmod
-        // bypass the check. Owner-matched chmod is always allowed (dpkg unaffected).
-        {
-            LateranEntry st = {};
-            if (fpath != nullptr && lateran_stat(fpath, &st) && me->euid != st.uid &&
-                !(me->cap_eff & (1ull << 3))) {
-                frame[0] = static_cast<uint64_t>(-1); return; // -EPERM
-            }
-        }
-        frame[0] = lateran_chmod(fpath, mode) ? 0 : static_cast<uint64_t>(-2);
+    case 52 /*fchmod*/:
+        frame[0] = static_cast<uint64_t>(chmod_open(me, frame[0], static_cast<uint32_t>(frame[1]), false));
         return;
-    }
-    case 53 /*fchmodat*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int32_t dirfd = static_cast<int32_t>(frame[0]);
-        const uint64_t path_va = frame[1];
-        const uint32_t mode = static_cast<uint32_t>(frame[2]);
-        if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        char abs[kCwdCap];
-        if (!resolve_at(me, dirfd, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        // Dynamic pty char devices have no ext2 inode; sshd's pty_setowner
-        // chmod()s /dev/pts/N -- accept it as a no-op (the SisterRelay owns perms).
-        if (str_prefix(abs, "/dev/pts/") || str_eq(abs, "/dev/ptmx")) { frame[0] = 0; return; }
-        // CAP_FOWNER(3): chmod on a file whose owner != euid needs the capability.
-        // Owner-matched chmod is always allowed, so root chmodding its own (and
-        // dpkg's freshly-extracted root-owned) files is unaffected; cap_eff defaults
-        // ~0 so only a process that dropped CAP_FOWNER is held to the owner rule.
-        {
-            LateranEntry st = {};
-            if (lateran_stat(abs, &st) && me->euid != st.uid && !(me->cap_eff & (1ull << 3))) {
-                frame[0] = static_cast<uint64_t>(-1); return; // -EPERM
-            }
-        }
-        frame[0] = lateran_chmod(abs, mode) ? 0 : static_cast<uint64_t>(-2);
+    case 53 /*fchmodat*/: // (three arguments; libc tries fchmodat2 for AT_SYMLINK_NOFOLLOW)
+    case 452 /*fchmodat2*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_chmod(me, static_cast<int32_t>(frame[0]), frame[1], static_cast<uint32_t>(frame[2]), nr == 452 ? static_cast<uint32_t>(frame[3]) : 0u));
         return;
-    }
-    case 55 /*fchown*/: {
-        if (me == nullptr || frame[0] >= kMaxFds) { frame[0] = static_cast<uint64_t>(-9); return; }
-        if (!(me->cap_eff & (1ull << 0))) { frame[0] = static_cast<uint64_t>(-1); return; } // CAP_CHOWN(0)
-        const uint32_t fd = static_cast<uint32_t>(frame[0]);
-        const uint32_t uid = static_cast<uint32_t>(frame[1]);
-        const uint32_t gid = static_cast<uint32_t>(frame[2]);
-        if (!linux_fd_is_file(me, fd)) { frame[0] = static_cast<uint64_t>(-9); return; }
-        frame[0] = lateran_chown(linux_fd_path(me, fd), uid, gid) ? 0 : static_cast<uint64_t>(-2);
+    case 55 /*fchown*/:
+        frame[0] = static_cast<uint64_t>(chown_open(me, frame[0], static_cast<uint32_t>(frame[1]),
+                                                    static_cast<uint32_t>(frame[2]), false));
         return;
-    }
-    case 54 /*fchownat*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        if (!(me->cap_eff & (1ull << 0))) { frame[0] = static_cast<uint64_t>(-1); return; } // CAP_CHOWN(0)
-        const int32_t dirfd = static_cast<int32_t>(frame[0]);
-        const uint64_t path_va = frame[1];
-        const uint32_t uid = static_cast<uint32_t>(frame[2]);
-        const uint32_t gid = static_cast<uint32_t>(frame[3]);
-        if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        char abs[kCwdCap];
-        if (!resolve_at(me, dirfd, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        if (str_prefix(abs, "/dev/pts/") || str_eq(abs, "/dev/ptmx")) { frame[0] = 0; return; }
-        if (lateran_chown(abs, uid, gid)) { frame[0] = 0; return; }
-        // lateran_chown resolves THROUGH a final symlink, so lchown()
-        // (AT_SYMLINK_NOFOLLOW) of a symlink whose target doesn't exist (yet)
-        // failed ENOENT -- dpkg does exactly that on every extracted symlink
-        // ("error setting ownership of symlink 'lessfile.dpkg-new'"), aborting
-        // less/nano/htop installs. If the LEAF itself is a symlink, treat the
-        // chown as a no-op success (single-user system: link ownership is
-        // cosmetic). The readlink probe runs only on this cold failure path.
-        {
-            // 512B: ext2_readlink fails (-1) when the target exceeds the cap,
-            // so a tiny probe buffer would mis-classify ordinary symlinks.
-            char sl[512];
-            if (lateran_readlink(abs, sl, sizeof(sl)) >= 0) {
-                frame[0] = 0; return;
-            }
-        }
-        frame[0] = static_cast<uint64_t>(-2);
+    case 54 /*fchownat*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_chown(me, static_cast<int32_t>(frame[0]), frame[1], static_cast<uint32_t>(frame[2]), static_cast<uint32_t>(frame[3]), static_cast<uint32_t>(frame[4])));
         return;
-    }
-    case 37 /*linkat*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int32_t old_dirfd = static_cast<int32_t>(frame[0]);
-        const uint64_t old_va = frame[1];
-        const int32_t new_dirfd = static_cast<int32_t>(frame[2]);
-        const uint64_t new_va = frame[3];
-        if (!ensure_user(me, old_va, 1) || !ensure_user(me, new_va, 1)) {
-            frame[0] = static_cast<uint64_t>(-14); return;
-        }
-        char old_abs[kCwdCap], new_abs[kCwdCap];
-        if (!resolve_at(me, old_dirfd, reinterpret_cast<const char *>(old_va), old_abs, kCwdCap) ||
-            !resolve_at(me, new_dirfd, reinterpret_cast<const char *>(new_va), new_abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        frame[0] = lateran_link(old_abs, new_abs) ? 0 : static_cast<uint64_t>(-2);
+    case 37 /*linkat*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_link(me, static_cast<int32_t>(frame[0]), frame[1], static_cast<int32_t>(frame[2]), frame[3], static_cast<uint32_t>(frame[4])));
         return;
-    }
+    // [JohannsPen] What has been written is on its way to the disk in any case, within seconds: these come back when it
+    // is there (Esper::keeps). What was stored through a shared mapping of a file is written first.
     case 81 /*sync*/:
+        shahon_flush_all();
+        me->keeps.until(lateran_last_change(), /*all=*/true);
+        frame[0] = 0;
+        return;
     case 82 /*fsync*/:
     case 83 /*fdatasync*/:
-        // QEMU is mounted cache=directsync, so guest writes already hit the
-        // host image atomically; nothing buffered to flush. Honest answer is 0.
-        frame[0] = 0;
+    case 84 /*sync_file_range*/: // (dpkg calls it while writing its database)
+    case 267 /*syncfs*/: {
+        const Genten *const f = file_of(me, frame);
+        if (f == nullptr) {
+            frame[0] = static_cast<uint64_t>(-9); // -EBADF
+        } else if (nr == 267) {
+            shahon_flush_all();
+            me->keeps.until(lateran_last_change(), /*all=*/true);
+            frame[0] = 0;
+        } else {
+            // sync_file_range(fd, offset, bytes, flags) waits only with one of the flags for that, and starts writing.
+            constexpr uint32_t kBefore = 1, kWrite = 2, kAfter = 4;
+            const uint32_t how = nr == 84 ? static_cast<uint32_t>(frame[3]) : kAfter;
+            const int64_t from = nr == 84 ? static_cast<int64_t>(frame[1]) : 0, n = nr == 84 ? static_cast<int64_t>(frame[2]) : 0;
+            int64_t end;
+            if ((how & ~(kBefore | kWrite | kAfter)) != 0 || from < 0 || n < 0 || __builtin_add_overflow(from, n, &end)) {
+                frame[0] = static_cast<uint64_t>(-22); // -EINVAL
+                return;
+            }
+            if (f->kind != FdKind::file || linux_file_in_proc(*f)) { // a pipe, a socket, a terminal: nothing that could be kept
+                frame[0] = static_cast<uint64_t>(nr == 84 ? -29 : -22); // -ESPIPE, -EINVAL
+                return;
+            }
+            const int64_t no = how != 0 && f->file.fs != 0 ? shahon_flush_file(f->file) : 0;
+            // (A directory, too: whoever has renamed something in it asks that.)
+            if (PenTicket in; no == 0 && how != 0 && lateran_changed(f->file.fs != 0 ? f->file : f->place.at, &in)) {
+                if ((how & (kBefore | kAfter)) != 0) {
+                    me->keeps.until(in);
+                } else {
+                    const LateranSection section;
+                    pen_wants(in, false);
+                }
+            }
+            frame[0] = static_cast<uint64_t>(no);
+        }
         return;
-    case 227 /*msync*/:
-        // Flush a file-backed MAP_SHARED (FileShared) mapping's dirty pages back to
-        // the file. Anonymous/private/tmpfs mappings have nothing to flush (their
-        // writes are already in the mapped pages), so pr2_msync no-ops on them --
-        // it only writes back page-cache pages in the range. (apt's pkgcache.bin on
-        // the tmpfs /var/cache/apt overlay still needs msync to succeed silently.)
-        if (me != nullptr) pr2_msync(me, frame[0], frame[1]);
-        frame[0] = 0;
+    }
+    case 227 /*msync*/: {
+        // msync(addr, len, flags): write what was stored through shared mappings of
+        // files to the files. Other mappings have nothing to write, which is success
+        // too (apt syncs its private package cache this way). The arguments are
+        // judged first, as Linux does.
+        const uint64_t addr = frame[0], len = frame[1];
+        const uint32_t how = static_cast<uint32_t>(frame[2]);
+        constexpr uint32_t kAsync = 1, kInvalidate = 2, kSync = 4;
+        if ((how & ~(kAsync | kInvalidate | kSync)) != 0 || (addr & 0xFFFu) != 0 ||
+            (how & (kAsync | kSync)) == (kAsync | kSync)) {
+            frame[0] = static_cast<uint64_t>(-22); return; // -EINVAL
+        }
+        const uint64_t end = addr + ((len + 0xFFFu) & ~uint64_t(0xFFF));
+        if (end < addr) { frame[0] = static_cast<uint64_t>(-12); return; } // -ENOMEM
+        // MS_ASYNC: "start writing". There is nobody who would do it later, so it is
+        // done now; but whether it worked is only for those to hear who wait for it. (They wait
+        // until the disk has it: Esper::keeps.)
+        const int64_t r = pr2_msync(me, addr, end, (how & (kAsync | kSync)) != 0, (how & kInvalidate) != 0, (how & kSync) != 0);
+        frame[0] = static_cast<uint64_t>((how & kSync) == 0 && (r == -5 || r == -28) ? 0 : r);
         return;
-    case 84 /*sync_file_range*/:
-        // Flush a byte range of a file. Same story as fsync (writes already hit
-        // the backing store / are in-memory on tmpfs): nothing buffered to flush.
-        // dpkg calls this while writing its database; returning -ENOSYS aborted it.
-        frame[0] = 0;
-        return;
-    case 223 /*fadvise64*/:
-        // Access-pattern hint (WILLNEED/DONTNEED/SEQUENTIAL). Purely advisory;
-        // ignoring it is always correct. dpkg/tar issue it while reading archives.
-        frame[0] = 0;
-        return;
-    case 232 /*mincore*/:
-        // mincore(addr, length, vec): report page residency. Answering SUCCESS
-        // with "all resident" perturbed the JDK's CDS archive validation (the
-        // JVM mincores classes.jsa and a resident verdict broke its mapping
-        // check -> "[cds] error processing the shared archive file"). The HotSpot
-        // and glibc callers all tolerate -ENOSYS, so answer it *quietly* via this
-        // explicit case (suppresses the generic unknown-syscall console flood
-        // dpkg/apt produced) -- identical behaviour to the pre-existing fallback.
-        frame[0] = static_cast<uint64_t>(-38); // -ENOSYS
+    }
+    case 213 /*readahead*/: case 223 /*fadvise64*/:
+        frame[0] = static_cast<uint64_t>(linux_advice(file_of(me, frame), frame[1], frame[2], static_cast<uint32_t>(frame[3]), /*fetch=*/nr == 213));
         return;
     // Extended attributes: Index's filesystems (ext2/tmpfs as built) carry no
     // xattrs, so report "not supported" rather than -ENOSYS. GNU coreutils ls,
@@ -4015,577 +6912,89 @@ void linux_syscall_dispatch(uint64_t *frame) {
     case 14 /*removexattr*/:case 15 /*lremovexattr*/:case 16 /*fremovexattr*/:
         frame[0] = static_cast<uint64_t>(-95); // -EOPNOTSUPP/-ENOTSUP
         return;
-    case 88 /*utimensat*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int32_t dirfd = static_cast<int32_t>(frame[0]);
-        const uint64_t path_va = frame[1];
-        const uint64_t times_va = frame[2];
-        // path NULL means "the fd is the file" (Linux extension). We don't
-        // support that without an fd-only path -- emulate by reading the fd's
-        // stored path.
-        char abs[kCwdCap];
-        if (path_va != 0) {
-            if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-            if (!resolve_at(me, dirfd, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-                frame[0] = static_cast<uint64_t>(-2); return;
-            }
+    case 88 /*utimensat*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_utimens(me, static_cast<int32_t>(frame[0]), frame[1], frame[2], static_cast<uint32_t>(frame[3])));
+        return;
+    case 48 /*faccessat*/: // (three arguments)
+    case 439 /*faccessat2*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_access(me, static_cast<int32_t>(frame[0]), frame[1], frame[2], nr == 439 ? static_cast<uint32_t>(frame[3]) : 0u));
+        return;
+    case 61 /*getdents64*/:
+        if (Genten *const dir = file_of(me, frame); dir == nullptr) {
+            frame[0] = static_cast<uint64_t>(-9);
         } else {
-            if (dirfd < 0 || static_cast<uint32_t>(dirfd) >= kMaxFds ||
-                !linux_fd_is_file(me, static_cast<uint32_t>(dirfd))) {
-                frame[0] = static_cast<uint64_t>(-9); return;
-            }
-            const char *fp = linux_fd_path(me, static_cast<uint32_t>(dirfd));
-            uint32_t i = 0;
-            for (; fp[i] && i + 1 < kCwdCap; ++i) abs[i] = fp[i];
-            abs[i] = 0;
+            const int64_t n = list_names(me, *dir, frame[1], static_cast<uint32_t>(frame[2]));
+            if (n >= 0) kazakiri_through(*dir, IN_ACCESS);
+            frame[0] = static_cast<uint64_t>(n);
         }
-        // times[2] = { atime, mtime }, each timespec{tv_sec, tv_nsec}. NULL
-        // means UTIME_NOW for both. Special tv_nsec values: UTIME_NOW
-        // (1073741823), UTIME_OMIT (1073741822).
-        int64_t atime = -1, mtime = -1;
-        const uint32_t kUtimeNow = 0x3fffffffu;
-        const uint32_t kUtimeOmit = 0x3ffffffeu;
-        const uint32_t now = static_cast<uint32_t>(idol_theory_epoch_seconds());
-        if (times_va == 0) {
-            atime = now; mtime = now;
-        } else if (ensure_user(me, times_va, 32)) {
-            const int64_t *ts = reinterpret_cast<const int64_t *>(times_va);
-            const uint32_t a_ns = static_cast<uint32_t>(ts[1]);
-            const uint32_t m_ns = static_cast<uint32_t>(ts[3]);
-            if (a_ns == kUtimeNow) atime = now;
-            else if (a_ns != kUtimeOmit) atime = ts[0];
-            if (m_ns == kUtimeNow) mtime = now;
-            else if (m_ns != kUtimeOmit) mtime = ts[2];
-        }
-        if (lateran_utime(abs, atime, mtime)) { frame[0] = 0; return; }
-        // Same symlink hazard as fchownat: lateran_utime follows a final symlink,
-        // so utimensat on a symlink whose target doesn't exist yet (dpkg sets the
-        // timestamp of every extracted symlink, e.g. 'lessfile.dpkg-new' ->
-        // 'less' before 'less' lands) fails ENOENT and aborts the install. A
-        // symlink leaf has no meaningful mtime of its own here -> treat as a
-        // no-op success when the leaf itself is a symlink.
-        {
-            char sl[512];
-            if (lateran_readlink(abs, sl, sizeof(sl)) >= 0) { frame[0] = 0; return; }
-        }
-        frame[0] = static_cast<uint64_t>(-2);
+        return;
+    case 57 /*close*/: {
+        const int64_t r = me != nullptr ? linux_close(me, frame) : -9;
+        if (r != kFdParked) frame[0] = static_cast<uint64_t>(r);
         return;
     }
-    case 48 /*faccessat*/:
-    case 439 /*faccessat2*/: {
-        // faccessat(dirfd, path, mode, flags). R_OK/W_OK aren't enforced (every
-        // process is crowley/euid 0, which bypasses read/write perms anyway), so
-        // those map to "does the file exist?". X_OK is the exception: even root
-        // gets EACCES executing a file with NO execute bit (Linux semantics), and
-        // `configure`/`command -v`/PATH probes use access(f, X_OK) to decide if a
-        // file is runnable -- mapping X_OK to mere existence made every data file
-        // look executable.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int32_t dirfd = static_cast<int32_t>(frame[0]);
-        const uint64_t path_va = frame[1];
-        const uint64_t amode = frame[2];
-        if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        char abs[kCwdCap];
-        if (!resolve_at(me, dirfd, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        LateranEntry meta = {};
-        const bool statted = lateran_stat(abs, &meta);
-        const bool isdir = meta.is_dir || lateran_is_dir(abs);
-        bool exists = statted || isdir;
-        if (!exists) {
-            const int64_t sz = linux_file_size(abs);
-            exists = (sz >= 0);
-        }
-        if (!exists) { frame[0] = static_cast<uint64_t>(-2); return; } // -ENOENT
-        // X_OK on a regular file whose mode is known and carries no execute bit
-        // -> EACCES. Directories are always searchable; an unknown mode (0) stays
-        // permissive so we never wrongly block exec of a real binary.
-        if ((amode & 1u /*X_OK*/) && !isdir && meta.mode != 0 &&
-            (meta.mode & 0111u) == 0) {
-            frame[0] = static_cast<uint64_t>(-13); // -EACCES
-            return;
-        }
-        frame[0] = 0;
-        return;
-    }
-    case 61 /*getdents64*/: {
-        // getdents64(fd, dirp, count): list the directory the fd was opened on.
-        // We don't keep a real dir fd, so we list by the fd's stored path; the
-        // fd's offset doubles as a "已经返回到第几个条目" cursor so repeated
-        // calls eventually return 0 (end). struct linux_dirent64 is
-        // { u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type; char d_name[]; }.
-        if (me == nullptr || frame[0] >= kMaxFds) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const uint32_t fd = static_cast<uint32_t>(frame[0]);
-        const uint64_t dirp = frame[1];
-        const uint64_t cap = frame[2];
-        if (!linux_fd_is_file(me, fd)) { frame[0] = static_cast<uint64_t>(-20); return; } // -ENOTDIR
-        if (!ensure_user(me, dirp, cap)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        // Per-CPU scratch row (race-free vs a concurrent getdents64 on another
-        // CPU; EL1 syscalls don't migrate, so this_cpu_id() is stable here).
-        const uint32_t cpu = (arch::this_cpu_id() < kGetdentsScratchCpus)
-                                 ? arch::this_cpu_id() : 0;
-        LateranEntry *dents = g_dirents[cpu];
-        uint32_t total = lateran_list_dir(linux_fd_path(me, fd), dents, 2048);
-        // overlayfs: if this fd is an overlay dir, merge in the other lowerdirs'
-        // entries (deduped). No-op when no overlay is mounted.
-        total = overlay_union_dents(me, cpu, linux_fd_path(me, fd), dents, total);
-        const uint64_t start = linux_fd_tell(me, fd); // resume cursor
-        uint8_t *out = reinterpret_cast<uint8_t *>(dirp);
-        uint64_t used = 0;
-        uint32_t i = static_cast<uint32_t>(start);
-        for (; i < total; ++i) {
-            uint32_t nlen = 0;
-            while (dents[i].name[nlen]) ++nlen;
-            const uint64_t reclen = (19 + nlen + 1 + 7) & ~uint64_t(7); // align 8
-            if (used + reclen > cap) break;
-            uint8_t *d = out + used;
-            for (uint32_t b = 0; b < reclen; ++b) d[b] = 0;
-            *reinterpret_cast<uint64_t *>(d + 0) = dents[i].first_cluster + 2; // d_ino
-            *reinterpret_cast<int64_t *>(d + 8) = static_cast<int64_t>(i + 1); // d_off
-            *reinterpret_cast<uint16_t *>(d + 16) = static_cast<uint16_t>(reclen);
-            // d_type = the S_IFMT nibble (DTTOIF is d_type<<12), so symlinks
-            // report DT_LNK(10), not DT_REG. ldconfig trusts d_type for its
-            // is_link decision: with symlinks mislabelled DT_REG it skipped the
-            // follow-stat, processed both libX.so.1 AND libX.so.1.0 links to the
-            // same real library, and inserted the same (ino,ctime,size,dev) id
-            // twice into its aux-cache -- insert_to_aux_cache() abort()s on a
-            // duplicate (exit 134), failing libc-bin's ldconfig trigger.
-            d[18] = dents[i].mode != 0
-                        ? static_cast<uint8_t>((dents[i].mode >> 12) & 0xF)
-                        : (dents[i].is_dir ? 4 /*DT_DIR*/ : 8 /*DT_REG*/);
-            for (uint32_t b = 0; b < nlen; ++b) d[19 + b] = static_cast<uint8_t>(dents[i].name[b]);
-            used += reclen;
-        }
-        linux_fd_seek(me, fd, i); // advance cursor past what we returned
-        frame[0] = used;
-        return;
-    }
-    case 57 /*close*/:
-        if (me != nullptr) {
-            linux_fd_close(me, static_cast<uint32_t>(frame[0]));
-        }
-        frame[0] = 0;
-        return;
 
-    // ---- memory -------------------------------------------------------
+    // ---- memory ([MovePoint] above) -----------------------------------
     case 214 /*brk*/: {
-        const uint64_t req = frame[0];
-        if (me == nullptr || me->mm == nullptr) { frame[0] = 0; return; }
-        PersonalReality *mm = me->mm; // brk lives in the shared address space
-        if (req == 0) {
-            frame[0] = mm->brk_cur; // query
-            return;
-        }
-        if (req >= mm->brk_start && req <= mm->brk_start + 0x4000000ULL) {
-            mm->brk_cur = req; // pages fault in (zero) on demand
-            frame[0] = mm->brk_cur;
-        } else {
-            frame[0] = mm->brk_cur; // refuse out-of-range; return unchanged break
-        }
+        const uint64_t want = frame[0];
+        uint64_t end = 0;
+        (void)hound_tried([&] { // (it never says that it has failed, let alone why)
+            bool refused = false;
+            end = pr2_brk(me, want, &refused);
+            return refused ? int64_t{-12} : int64_t{0};
+        });
+        frame[0] = end;
         return;
     }
-    case 222 /*mmap*/: {
-        // mmap(addr, len, prot, flags, fd, off). Anonymous (MAP_ANONYMOUS=0x20)
-        // bumps a fresh VMA out of the per-process mmap region; file-backed
-        // (MAP_PRIVATE) snapshots the file into a resident buffer and backs
-        // the VMA with it. MAP_FIXED (0x10) honours the caller's `addr`
-        // verbatim and displaces any overlapping mapping -- ld-musl's PT_LOAD
-        // layout (wide R|X cover, then RW MAP_FIXED on top for .data/.bss)
-        // doesn't work without this.
-        const uint64_t addr = frame[0];
-        const uint64_t len = frame[1];
-        const uint64_t prot = frame[2];
-        const uint64_t flags = frame[3];
-        const uint64_t fd = frame[4];
-        const uint64_t offset = frame[5];
-        if (me == nullptr || me->mm == nullptr || len == 0) { frame[0] = static_cast<uint64_t>(-12); return; }
-        const uint64_t alen = (len + 0xFFF) & ~uint64_t(0xFFF);
-        // Bound the length: the page-round must not wrap (alen < len), and the
-        // mapping must fit under the 39-bit EL0 ceiling. Mainstream mmap caps
-        // length to TASK_SIZE; without this a len near 2^64 wraps alen to 0 /
-        // garbage and pr2_add_vma's own (end+mask) round then stores a bogus or
-        // inverted VMA. (#3-class integer overflow on a user-controlled length.)
-        constexpr uint64_t kUserCeiling = 0x8000000000ULL;
-        if (alen == 0 || alen < len || alen > kUserCeiling) {
-            frame[0] = static_cast<uint64_t>(-12); return; // -ENOMEM
-        }
-        const bool fixed = (flags & 0x10) != 0;
-        uint64_t at;
-        if (fixed) {
-            if (addr == 0) { frame[0] = static_cast<uint64_t>(-22); return; } // -EINVAL
-            at = addr & ~uint64_t(0xFFF);
-        } else if (addr != 0) {
-            // Honor a non-NULL hint when that range is free (Linux mmap places a
-            // mapping at the hint if possible). HotSpot reserves its heap at a
-            // computed narrow-oop base via a hint; a bump-only allocator that
-            // ignores it makes HotSpot retry across the whole address space and
-            // eventually MAP_FIXED over the dynamic linker (gap 10). Fall back to
-            // the bump pointer if the hint range is already taken.
-            const uint64_t h = addr & ~uint64_t(0xFFF);
-            // Don't honor a low hint (Linux mmap_min_addr): placing a mapping
-            // at/near 0 would defeat NULL-deref protection. Fall back to the
-            // bump pointer for low or already-taken hints.
-            constexpr uint64_t kMmapMinAddr = 0x10000; // 64 KiB
-            at = (h >= kMmapMinAddr && h <= kUserCeiling - alen && pr2_range_free(me, h, h + alen))
-                     ? h : me->mm->mmap_next;
-        } else {
-            at = me->mm->mmap_next;
-        }
-        if (at > kUserCeiling - alen) { // at + alen would overflow / exceed the ceiling
-            frame[0] = static_cast<uint64_t>(-12); return; // -ENOMEM
-        }
-        if (fixed) {
-            pr2_remove_vma_range(me, at, at + alen);
-        }
-        uint8_t vprot = kVmaProtR;
-        if (prot & 0x2) vprot |= kVmaProtW; // PROT_WRITE
-        if (prot & 0x4) vprot |= kVmaProtX; // PROT_EXEC
-        bool ok;
-        if ((flags & 0x01 /*MAP_SHARED*/) && (flags & 0x20 /*MAP_ANONYMOUS*/)) {
-            // Anonymous shared memory: back it with a fresh shm segment so the
-            // pages stay shared writable across fork (and any process that maps
-            // the same segment). file_off = the segment's base PA.
-            const int seg = pr2_shm_get(0 /*IPC_PRIVATE*/, alen, /*create=*/true, me->ipc_ns, /*anon=*/true);
-            if (seg < 0) { frame[0] = static_cast<uint64_t>(-12); return; } // -ENOMEM (pool full)
-            pr2_shm_attach(seg);
-            ok = pr2_add_vma(me, at, at + alen, vprot,
-                             static_cast<uint8_t>(VmaKind::Shared), nullptr,
-                             pr2_shm_base_pa(seg), 0, 0);
-            // If the VMA couldn't be installed (per-process VMA table full), undo the
-            // fresh segment: detach (nattach 1->0) frees it since it is anon. No VMA
-            // was added, so no later munmap/teardown path can double-detach it.
-            if (!ok) { pr2_shm_detach(seg); }
-        } else if (flags & 0x20 /*MAP_ANONYMOUS*/) {
-            ok = pr2_add_vma(me, at, at + alen, vprot,
-                             static_cast<uint8_t>(VmaKind::Anon), nullptr, 0, 0, 0);
-        } else if (fd < kMaxFds && me->fds[static_cast<uint32_t>(fd)].kind == FdKind::devfb) {
-            // /dev/fb0 mmap: map straight to the framebuffer's physical memory.
-            // file_off carries the device base PA (+ the requested offset); the
-            // fault handler installs PTEs pointing there (no allocation, no
-            // refcount -- page_ref/unref skip this PA range). MAP_SHARED RW so the
-            // process's writes land directly on the screen.
-            uint64_t fpa = 0;
-            if (!drivers::ramfb_info(&fpa, nullptr, nullptr, nullptr)) {
-                frame[0] = static_cast<uint64_t>(-19); return; // -ENODEV
-            }
-            ok = pr2_add_vma(me, at, at + alen, vprot,
-                             static_cast<uint8_t>(VmaKind::Device), nullptr, fpa + offset, 0, 0);
-        } else if (linux_fd_is_file(me, static_cast<uint32_t>(fd))) {
-            // Demand-paged file mmap: record path + offset and fault pages in from
-            // the filesystem on first touch, instead of slurping the whole file
-            // into the kernel heap (rt.jar is 33 MB; the old whole-file buffer
-            // OOM'd the 64 MB heap and was capped at 8 buffers). file_src=nullptr
-            // + file_path marks the VMA demand-paged (see pr2_handle_fault).
-            const char *fpath = me->fds[static_cast<uint32_t>(fd)].path;
-            const int64_t fsz = linux_file_size(fpath);
-            if (fsz < 0) { frame[0] = static_cast<uint64_t>(-12); return; }
-            const uint64_t avail = (offset < static_cast<uint64_t>(fsz))
-                                       ? (static_cast<uint64_t>(fsz) - offset) : 0;
-            // A WRITABLE MAP_SHARED file mapping goes through the shared page cache
-            // (VmaKind::FileShared): mappers see each other's writes and dirty pages
-            // are flushed back to the file. A read-only or MAP_PRIVATE mapping stays
-            // a private demand-paged copy (VmaKind::File) -- no coherence needed, and
-            // it doesn't consume the (small) page cache.
-            const bool file_shared = (flags & 0x01 /*MAP_SHARED*/) && (prot & 0x2 /*PROT_WRITE*/);
-            const uint8_t vk = file_shared ? static_cast<uint8_t>(VmaKind::FileShared)
-                                           : static_cast<uint8_t>(VmaKind::File);
-            ok = pr2_add_vma(me, at, at + alen, vprot, vk, nullptr, offset, avail, at, fpath);
-            // Cache the file's inode NOW so page faults read by inode rather than
-            // re-walking the path (which races with concurrent directory writes --
-            // see Vma::file_ino). For a shared mapping resolve via the fcache key
-            // (also yields the tmpfs high-bit inode) so faults survive the path
-            // being unlinked while mapped -- musl sem_open unlinks its temp before
-            // the first fault. Private File mappings keep the ext2-only resolver
-            // (0 for tmpfs -> read by path, which is fine without the unlink race).
-            if (ok) pr2_set_vma_ino(me, at,
-                        file_shared ? pr2_fcache_key_ino(fpath) : lateran_resolve_disk_ino(fpath));
-        } else {
-            frame[0] = static_cast<uint64_t>(-9); // -EBADF
-            return;
-        }
-        if (!ok) {
-            frame[0] = static_cast<uint64_t>(-12); // -ENOMEM (VMA table full)
-            return;
-        }
-        // Bump the pointer past this mapping. With a honored hint `at` may be
-        // above the old mmap_next, so advance to at+alen (not just +=alen) to
-        // keep later anonymous mmaps from colliding with the hinted placement.
-        if (!fixed && at + alen > me->mm->mmap_next) {
-            me->mm->mmap_next = at + alen;
-        }
-        frame[0] = at;
+    case 222 /*mmap*/:
+        frame[0] = static_cast<uint64_t>(linux_mmap(me, frame));
+        return;
+    case 270 /*process_vm_readv*/: case 271 /*process_vm_writev*/:
+        frame[0] = static_cast<uint64_t>(linux_process_vm(me, frame, nr == 271));
+        return;
+    case 215 /*munmap*/:
+        frame[0] = static_cast<uint64_t>(linux_munmap(me, frame[0], frame[1]));
+        return;
+    case 216 /*mremap*/:
+        frame[0] = static_cast<uint64_t>(linux_mremap(me, frame));
+        return;
+    case 226 /*mprotect*/:
+        frame[0] = static_cast<uint64_t>(linux_mprotect(me, frame[0], frame[1], frame[2]));
+        return;
+    case 233 /*madvise*/:
+        frame[0] = static_cast<uint64_t>(linux_madvise(me, frame[0], frame[1], static_cast<uint32_t>(frame[2])));
+        return;
+    case 232 /*mincore*/:
+        linux_mincore(me, frame);
+        return;
+    case 228 /*mlock*/:
+    case 230 /*mlockall*/:
+    case 284 /*mlock2*/:
+        linux_mlock(me, frame);
+        return;
+    case 229 /*munlock*/: {
+        const uint64_t lo = frame[0] & ~uint64_t(0xFFF), hi = lo + whole_pages(frame[1] + (frame[0] & 0xFFF));
+        frame[0] = static_cast<uint64_t>(hi < lo ? -22 : pr2_lock(me, lo, hi, false));
         return;
     }
-    case 215 /*munmap*/: {
-        // munmap(addr, len): tear down the VMA(s) covering this range AND
-        // free the leaf pages they backed. Was a silent no-op (bump-allocator
-        // grew mmap_next monotonically + VMA table filled at kMaxVmas=32) --
-        // exhausted with ~20 shell commands because busybox malloc rounds
-        // every alloc to a fresh mmap. pr2_remove_vma_range handles both
-        // the VMA table compaction and the page_unref for any leaf pages
-        // that were faulted in.
-        if (me == nullptr) { frame[0] = 0; return; }
-        const uint64_t addr = frame[0];
-        const uint64_t len = frame[1];
-        const uint64_t alen = (len + 0xFFF) & ~uint64_t(0xFFF);
-        if (addr == 0 || alen == 0) { frame[0] = 0; return; }
-        pr2_remove_vma_range(me, addr, addr + alen);
-        frame[0] = 0;
+    case 231 /*munlockall*/:
+        frame[0] = static_cast<uint64_t>(pr2_lock_all(me, false, 0));
         return;
-    }
-    case 216 /*mremap*/: {
-        // mremap(old_addr, old_len, new_len, flags, new_addr). Resize the mapping
-        // at old_addr. Was ENOSYS, which broke apt: libapt's DynamicMMap grows an
-        // anonymous mapping with mremap(MREMAP_MAYMOVE) as it builds the package
-        // cache, so a missing mremap left the cache stuck at its initial size --
-        // `apt-get update` wrote a 51-byte index and parsed only ~375 of 5968
-        // packages (the "375 packages" / mmap-truncation bug).
-        if (me == nullptr || me->mm == nullptr) { frame[0] = static_cast<uint64_t>(-22); return; }
-        const uint64_t old_addr = frame[0] & ~uint64_t(0xFFF);
-        const uint64_t new_len  = frame[2];
-        const uint64_t flags    = frame[3];
-        if (new_len == 0) { frame[0] = static_cast<uint64_t>(-22); return; }
-        const uint64_t new_a = (new_len + 0xFFF) & ~uint64_t(0xFFF);
-        constexpr uint64_t kUserCeiling = 0x8000000000ULL;
-        if (new_a == 0 || new_a < new_len || new_a > kUserCeiling) {
-            frame[0] = static_cast<uint64_t>(-12); return; // -ENOMEM
-        }
-        // Locate the VMA that starts at old_addr (apt remaps a whole region).
-        uint64_t os_start = 0, os_end = 0; uint8_t os_prot = 0; bool found = false;
-        for (uint32_t i = 0; i < me->mm->vma_count; ++i) {
-            const Vma &v = me->mm->vmas[i];
-            if (v.kind != VmaKind::Free && v.start == old_addr) {
-                os_start = v.start; os_end = v.end; os_prot = v.prot; found = true; break;
-            }
-        }
-        if (!found) { frame[0] = static_cast<uint64_t>(-22); return; } // -EINVAL
-        const uint64_t old_size = os_end - os_start;
-        const uint64_t new_end = os_start + new_a;
-        // Shrink: drop the tail (free its pages), keep the head in place.
-        if (new_a <= old_size) {
-            if (new_a < old_size) pr2_remove_vma_range(me, new_end, os_end);
-            frame[0] = os_start; return;
-        }
-        // Grow in place if the range just above is unmapped: extend the VMA end
-        // (new pages fault in lazily -- zero for anon). Mutating end is what the
-        // bump-allocated mmap region usually allows (nothing mapped above yet).
-        if (pr2_range_free(me, os_end, new_end) && new_end <= kUserCeiling) {
-            for (uint32_t i = 0; i < me->mm->vma_count; ++i) {
-                Vma &v = me->mm->vmas[i];
-                if (v.kind != VmaKind::Free && v.start == os_start) { v.end = new_end; break; }
-            }
-            if (new_end > me->mm->mmap_next) me->mm->mmap_next = new_end;
-            frame[0] = os_start; return;
-        }
-        // Must move. MREMAP_MAYMOVE (0x1) required; else -ENOMEM.
-        if ((flags & 0x1) == 0) { frame[0] = static_cast<uint64_t>(-12); return; }
-        uint64_t nat = me->mm->mmap_next;
-        if (nat > kUserCeiling - new_a) { frame[0] = static_cast<uint64_t>(-12); return; }
-        if (!pr2_add_vma(me, nat, nat + new_a, os_prot,
-                         static_cast<uint8_t>(VmaKind::Anon), nullptr, 0, 0, 0)) {
-            frame[0] = static_cast<uint64_t>(-12); return;
-        }
-        // Copy the old contents into the new region (page-chunked through the
-        // kernel; both VAs live in this mm). Then drop the old mapping.
-        static uint8_t g_mremap_buf[4096];
-        for (uint64_t off = 0; off < old_size; off += sizeof(g_mremap_buf)) {
-            uint64_t chunk = old_size - off;
-            if (chunk > sizeof(g_mremap_buf)) chunk = sizeof(g_mremap_buf);
-            if (!pr2_read_user(me, os_start + off, g_mremap_buf, chunk)) break;
-            if (!pr2_write_user(me, nat + off, g_mremap_buf, chunk)) break;
-        }
-        pr2_remove_vma_range(me, os_start, os_end);
-        me->mm->mmap_next = nat + new_a;
-        frame[0] = nat;
-        return;
-    }
-    case 226 /*mprotect*/: {
-        // mprotect(addr, len, prot): actually apply it. musl maps a thread
-        // stack and then mprotects it writable; ignoring that loops forever.
-        const uint64_t addr = frame[0];
-        const uint64_t len = frame[1];
-        const uint64_t prot = frame[2];
-        uint8_t vprot = 0;
-        if (prot & 0x1) vprot |= kVmaProtR; // PROT_READ
-        if (prot & 0x2) vprot |= kVmaProtW | kVmaProtR; // PROT_WRITE (imply R)
-        if (prot & 0x4) vprot |= kVmaProtX; // PROT_EXEC
-        if (me != nullptr) {
-            pr2_mprotect(me, addr, len, vprot);
-        }
-        frame[0] = 0;
-        return;
-    }
 
     // ---- stat (minimal; musl checks stdout to pick buffering) ---------
     case 80 /*fstat*/:
-    case 79 /*newfstatat*/: {
-        // struct stat is 128 bytes on aarch64. fds 0/1/2 report as a character
-        // device (tty); an open file fd reports S_IFREG/S_IFDIR with its real
-        // size at st_size (offset 48). newfstatat(dirfd, path, statbuf, flags)
-        // resolves a path through Lateran when the empty-path flag is unset.
-        const uint64_t fd = frame[0];
-        uint64_t st_va = (nr == 80) ? frame[1] : frame[2];
-        bool by_path = false;
-        bool nofollow = false; // AT_SYMLINK_NOFOLLOW: lstat() must NOT follow
-        char abs[kCwdCap];
-        if (nr == 79) {
-            const uint64_t path_va = frame[1];
-            const uint64_t flags = frame[3];
-            nofollow = (flags & 0x100) != 0;
-            st_va = frame[2];
-            // AT_EMPTY_PATH (0x1000): stat the dirfd itself; else resolve path.
-            if (!(flags & 0x1000) && path_va != 0) {
-                if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-                const char *path = reinterpret_cast<const char *>(path_va);
-                if (path[0] != 0) {
-                    if (!resolve_at(me, static_cast<int32_t>(fd), path, abs, kCwdCap)) {
-                        frame[0] = static_cast<uint64_t>(-2); return;
-                    }
-                    by_path = true;
-                }
-            }
-        }
-        if (!ensure_user(me, st_va, 128)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        uint8_t *st = reinterpret_cast<uint8_t *>(st_va);
-        for (uint32_t i = 0; i < 128; ++i) st[i] = 0;
-        const uint32_t S_IFCHR = 0020000, S_IFDIR = 0040000, S_IFREG = 0100000;
-        uint64_t *st_dev = reinterpret_cast<uint64_t *>(st + 0);
-        uint64_t *st_ino = reinterpret_cast<uint64_t *>(st + 8);
-        uint32_t *mode = reinterpret_cast<uint32_t *>(st + 16);
-        int64_t *size = reinterpret_cast<int64_t *>(st + 48);
-        int64_t *st_atime = reinterpret_cast<int64_t *>(st + 72);
-        int64_t *st_mtime = reinterpret_cast<int64_t *>(st + 88);
-        int64_t *st_ctime = reinterpret_cast<int64_t *>(st + 104);
-        uint32_t *st_uid = reinterpret_cast<uint32_t *>(st + 24);
-        uint32_t *st_gid = reinterpret_cast<uint32_t *>(st + 28);
-        uint32_t *st_nlink = reinterpret_cast<uint32_t *>(st + 20);
-        *st_nlink = 1; // baseline; ext2_stat could override
-        // Single virtual device for Lateran. Non-zero so musl ld's dlopen
-        // dedup (which keys on (st_dev, st_ino)) doesn't collapse distinct
-        // files to the same identity.
-        *st_dev = 1;
-        if (by_path) {
-            // Dynamic char devices with no ext2 inode: /dev/pts/<N> + /dev/ptmx.
-            // ttyname() stats the path /proc/self/fd gave it and matches st_rdev
-            // against fstat(fd) -- synthesize a char device with the SAME rdev
-            // (Linux pts major 136, ptmx 5:2).
-            if (str_prefix(abs, "/dev/pts/")) {
-                int n = 0; const char *p = abs + 9; bool digit = (*p >= '0' && *p <= '9');
-                while (*p >= '0' && *p <= '9') { n = n * 10 + (*p - '0'); ++p; }
-                if (digit && *p == 0) {
-                    *mode = S_IFCHR | 0620;
-                    *reinterpret_cast<uint64_t *>(st + 32) =
-                        (136u << 8) | (static_cast<uint32_t>(n) & 0xffu);
-                    frame[0] = 0; return;
-                }
-            }
-            if (str_eq(abs, "/dev/ptmx")) {
-                *mode = S_IFCHR | 0666;
-                *reinterpret_cast<uint64_t *>(st + 32) = (5u << 8) | 2u;
-                frame[0] = 0; return;
-            }
-            // lstat (AT_SYMLINK_NOFOLLOW): report the LEAF itself. For a
-            // symlink that means S_IFLNK, size = target length, and -- just as
-            // important -- the link's OWN ino/ctime: glibc ldconfig keys its
-            // aux-cache on (st_ino, st_ctime, st_size, st_dev) from lstat, and
-            // partial/zeroed identity here collides ids across files, tripping
-            // insert_to_aux_cache's abort() (exit 134 in libc-bin's trigger).
-            // update-alternatives also needs the S_IFLNK type for
-            // /etc/alternatives/<name> or it bails "cannot stat".
-            LateranEntry meta = {};
-            const bool got = nofollow ? lateran_stat_nofollow(abs, &meta)
-                                      : lateran_stat(abs, &meta);
-            if (got) {
-                *mode = meta.mode != 0 ? meta.mode : (meta.is_dir ? (S_IFDIR | 0755) : (S_IFREG | 0644));
-                *size = meta.is_dir ? 0 : meta.size;
-                *st_uid = meta.uid;
-                *st_gid = meta.gid;
-                *st_nlink = meta.nlink;
-                *st_atime = meta.atime;
-                *st_mtime = meta.mtime;
-                *st_ctime = meta.ctime;
-                *st_ino = meta.ino;
-            } else if (lateran_is_dir(abs)) {
-                *mode = S_IFDIR | 0755;
-                *size = 0;
-            } else {
-                const int64_t sz = linux_file_size(abs);
-                if (sz < 0) { frame[0] = static_cast<uint64_t>(-2); return; }
-                *mode = S_IFREG | 0644;
-                *size = sz;
-            }
-        } else if (fd <= 2) {
-            *mode = S_IFCHR | 0644;
-        } else if (me != nullptr && fd < kMaxFds &&
-                   (me->fds[fd].kind == FdKind::devnull ||
-                    me->fds[fd].kind == FdKind::devzero ||
-                    me->fds[fd].kind == FdKind::devrandom ||
-                    me->fds[fd].kind == FdKind::devtty)) {
-            *mode = S_IFCHR | 0666;
-        } else if (linux_fd_is_file(me, static_cast<uint32_t>(fd))) {
-            const char *fp = linux_fd_path(me, static_cast<uint32_t>(fd));
-            if (fp[0] != 0 && lateran_is_dir(fp)) {
-                *mode = S_IFDIR | 0755;
-                *size = 0;
-            } else {
-                // Same lateran_stat call the path branch uses, so st_ino is
-                // a real per-file value when ext2 has it.
-                LateranEntry meta = {};
-                if (fp[0] != 0 && lateran_stat(fp, &meta)) {
-                    *mode = meta.mode != 0 ? meta.mode : (S_IFREG | 0644);
-                    *size = meta.is_dir ? 0 : meta.size;
-                    *st_uid = meta.uid;
-                    *st_gid = meta.gid;
-                    *st_nlink = meta.nlink;
-                    *st_atime = meta.atime;
-                    *st_mtime = meta.mtime;
-                    *st_ctime = meta.ctime;
-                    *st_ino = meta.ino;
-                } else {
-                    *mode = S_IFREG | 0644;
-                    const int64_t sz = linux_fd_size(me, static_cast<uint32_t>(fd));
-                    *size = (sz > 0) ? sz : 0;
-                }
-            }
-        } else if (me != nullptr && fd < kMaxFds &&
-                   (me->fds[fd].kind == FdKind::pty_slave ||
-                    me->fds[fd].kind == FdKind::pty_master)) {
-            // pty endpoints are char devices. st_rdev must equal what the path
-            // stat of /dev/pts/N (pts major 136) or /dev/ptmx (5:2) reports, so
-            // musl ttyname()'s rdev comparison passes.
-            *mode = S_IFCHR | 0620;
-            if (me->fds[fd].kind == FdKind::pty_slave) {
-                const uint32_t n = static_cast<uint32_t>(me->fds[fd].sock_idx) & 0xffu;
-                *reinterpret_cast<uint64_t *>(st + 32) = (136u << 8) | n;
-            } else {
-                *reinterpret_cast<uint64_t *>(st + 32) = (5u << 8) | 2u;
-            }
-        } else if (me != nullptr && fd < kMaxFds &&
-                   (me->fds[fd].kind == FdKind::pipe_read ||
-                    me->fds[fd].kind == FdKind::pipe_write)) {
-            // POSIX: fstat of a pipe end reports S_IFIFO. (Was the S_IFREG
-            // catch-all below; correct type only -- still success, so it does
-            // not perturb apt's lax-fd reliance. Closed/anon-inode fds keep the
-            // legacy S_IFREG-success in the final else.)
-            *mode = 0010000 /*S_IFIFO*/ | 0644;
-        } else if (me != nullptr && fd < kMaxFds &&
-                   (me->fds[fd].kind == FdKind::socket ||
-                    me->fds[fd].kind == FdKind::unix_sock)) {
-            *mode = 0140000 /*S_IFSOCK*/ | 0644;
-        } else {
-            *mode = S_IFREG | 0644;
-        }
-        frame[0] = 0;
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_stat(me, static_cast<int32_t>(frame[0]), false, 0, frame[1], 0));
         return;
-    }
+    case 79 /*newfstatat*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_stat(me, static_cast<int32_t>(frame[0]), true, frame[1], frame[2], static_cast<uint32_t>(frame[3])));
+        return;
 
+    case 272 /*kcmp*/:
+        frame[0] = static_cast<uint64_t>(linux_kcmp(me, static_cast<int32_t>(frame[0]), static_cast<int32_t>(frame[1]), static_cast<uint32_t>(frame[2]), frame[3], frame[4]));
+        return;
     case 291 /*statx*/:
-        // statx: kept on the proven newfstatat(79) fallback path. A real statx
-        // that returns SUCCESS perturbs the JDK's CDS/file-attribute path
-        // (classes.jsa validation fails) and does NOT fix dpkg's control-info
-        // type check, so answer -ENOSYS quietly (suppresses javac's per-call spam).
-        frame[0] = static_cast<uint64_t>(-38); // -ENOSYS
+        frame[0] = static_cast<uint64_t>(linux_statx(me, static_cast<int32_t>(frame[0]), frame[1], static_cast<uint32_t>(frame[2]),
+                                                     static_cast<uint32_t>(frame[3]), frame[4]));
         return;
 
     // ---- process / thread identity & signals (mostly no-ops) ----------
@@ -4594,365 +7003,32 @@ void linux_syscall_dispatch(uint64_t *frame) {
         // on this Esper's exit (pthread_join rendezvous). Returns the tid.
         if (me != nullptr) {
             me->clear_child_tid = frame[0];
-            frame[0] = me->pid;
+            frame[0] = number_seen(me->number, me);
         } else {
             frame[0] = 1;
         }
         return;
-    case 99 /*set_robust_list*/:
-        frame[0] = 0;
+    case 99 /*set_robust_list*/: // (its head, and how long that is)
+        if (frame[1] == 24) me->robust_list = frame[0];
+        frame[0] = frame[1] == 24 ? 0 : static_cast<uint64_t>(-22);
         return;
-    case 134 /*rt_sigaction*/: {
-        // rt_sigaction(sig, const struct sigaction* act, struct sigaction* old,
-        // size_t setsize). Kernel struct sigaction: {handler@0, flags@8,
-        // restorer@16, mask@24}. We record handler/restorer/flags per signal.
-        const uint64_t sig = frame[0];
-        const uint64_t act_va = frame[1];
-        const uint64_t old_va = frame[2];
-        if (me == nullptr || sig == 0 || sig >= 64) {
-            frame[0] = static_cast<uint64_t>(-22); // -EINVAL
-            return;
-        }
-        if (old_va != 0 && ensure_user(me, old_va, 32)) {
-            uint64_t *o = reinterpret_cast<uint64_t *>(old_va);
-            o[0] = me->sig_handler[sig];
-            o[1] = me->sig_flags[sig];
-            o[2] = me->sig_restorer[sig];
-            o[3] = 0;
-        }
-        if (act_va != 0 && ensure_user(me, act_va, 32)) {
-            const uint64_t *a = reinterpret_cast<const uint64_t *>(act_va);
-            me->sig_handler[sig] = a[0];
-            me->sig_flags[sig] = a[1];
-            me->sig_restorer[sig] = a[2];
-            // sa_mask is at offset 24 in struct sigaction. Only the low 64
-            // signals are tracked; SIGKILL/SIGSTOP are silently stripped.
-            me->sig_act_mask[sig] = a[3] & ~kNonmaskable;
-        }
-        frame[0] = 0;
+    case 100 /*get_robust_list*/:
+        frame[0] = static_cast<uint64_t>(linux_robust_list_of(me, static_cast<int32_t>(frame[0]), frame[1], frame[2]));
         return;
-    }
-    case 135 /*rt_sigprocmask*/: {
-        // rt_sigprocmask(how, *set, *oldset, sigsetsize). On aarch64 sigset_t
-        // is 128 bytes / 1024 bits; we track only the low 64 (the rest stays
-        // zeroed). how: 0=SIG_BLOCK, 1=SIG_UNBLOCK, 2=SIG_SETMASK.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-22); return; }
-        const uint64_t how = frame[0];
-        const uint64_t set_va = frame[1];
-        const uint64_t old_va = frame[2];
-        if (old_va != 0 && ensure_user(me, old_va, 8)) {
-            *reinterpret_cast<uint64_t *>(old_va) = me->sig_mask;
-        }
-        if (set_va != 0 && ensure_user(me, set_va, 8)) {
-            const uint64_t newset = *reinterpret_cast<const uint64_t *>(set_va) & ~kNonmaskable;
-            switch (how) {
-            case 0 /*SIG_BLOCK*/:   me->sig_mask |= newset; break;
-            case 1 /*SIG_UNBLOCK*/: me->sig_mask &= ~newset; break;
-            case 2 /*SIG_SETMASK*/: me->sig_mask = newset; break;
-            default: frame[0] = static_cast<uint64_t>(-22); return;
-            }
-            // Mask just dropped -- deliver any pending signals it was blocking.
-            uint64_t deliverable = me->sig_pending & ~me->sig_mask;
-            while (deliverable) {
-                // Find the lowest set bit (lowest signal number).
-                int sig = 1;
-                uint64_t d = deliverable;
-                while (!(d & 1)) { d >>= 1; ++sig; }
-                if (linux_deliver_signal(me, sig, frame)) {
-                    // Handler entered (frame built): consume the pending bit now.
-                    // Subsequent pending signals deliver after rt_sigreturn.
-                    sig_consume_pending(me, sig);
-                    return;
-                }
-                // Delivery returned false. Distinguish two cases -- the old code
-                // pre-cleared the bit and on SIGCHLD just continued, so a TRANSIENT
-                // frame-build failure (pr2_write_user couldn't fault in the user
-                // stack page under SMP) silently DROPPED SIGCHLD -> sshd never
-                // reaped the exited shell -> ssh logout hung. Only consume the bit
-                // for a genuine SIG_DFL/SIG_IGN; for an installed handler, leave it
-                // pending so it is redelivered on the next signal-check / return.
-                const uint64_t h = me->sig_handler[sig];
-                if (h != 0 /*SIG_DFL*/ && h != 1 /*SIG_IGN*/) {
-                    break; // installed handler, build failed transiently -> keep pending
-                }
-                sig_consume_pending(me, sig); // genuine default/ignore disposition
-                // A pending SIG_DFL signal just became deliverable on unblock. If
-                // its default action TERMINATES (SIGTERM/SIGINT/SIGABRT/... -- the
-                // musl raise()/abort() path lands here, since raise blocks app sigs
-                // around the tgkill then unblocks), kill the process. term_signal
-                // makes the parent see WIFSIGNALED/WTERMSIG instead of a normal exit
-                // with code 128+sig. Default-IGNORE/STOP signals (was only sparing
-                // SIGCHLD -- SIGURG/SIGWINCH/SIGCONT wrongly terminated) are dropped.
-                const int idx = esper_running_index();
-                if (idx >= 0 && sig_default_is_terminate(sig)) {
-                    me->term_signal = sig;
-                    linux_exit_running(idx, 128 + sig, frame);
-                    return;
-                }
-                deliverable = me->sig_pending & ~me->sig_mask;
-            }
-        }
-        frame[0] = 0;
+    case 129: case 130: case 131: // kill, tkill, tgkill
+    case 138: case 240:           // rt_sigqueueinfo, rt_tgsigqueueinfo
+    case 132: case 134: case 135: case 136: case 139: // sigaltstack, rt_sigaction, -procmask, -pending, -return
+        signal_call(nr, frame, me); // [CapacityDown]
         return;
-    }
-    case 136 /*rt_sigpending*/: {
-        // rt_sigpending(*set, sigsetsize): copy the bitmask of signals raised
-        // while blocked. We track 64; the wire-format sigset is 128 bytes so
-        // we write 8 bytes then zero the rest (already 0 from frame init).
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-22); return; }
-        const uint64_t set_va = frame[0];
-        const uint64_t sz = frame[1];
-        if (set_va != 0 && ensure_user(me, set_va, sz < 128 ? sz : 128)) {
-            uint8_t *p = reinterpret_cast<uint8_t *>(set_va);
-            const uint64_t pend = me->sig_pending;
-            for (uint32_t i = 0; i < (sz < 128 ? sz : 128); ++i) p[i] = 0;
-            *reinterpret_cast<uint64_t *>(p) = pend;
-        }
-        frame[0] = 0;
-        return;
-    }
-    case 139 /*rt_sigreturn*/: {
-        // Restore the EL0 context saved in the rt_sigframe at sp_el0. Layout:
-        // sp -> rt_sigframe{ siginfo(128); ucontext }. uc_sigmask is at
-        // sp+128+40 (which we restore to revert mask changes from delivery);
-        // uc_mcontext at sp+128+168 holds the saved regs/sp/pc/pstate.
-        uint64_t sp = 0;
-        asm volatile("mrs %0, sp_el0" : "=r"(sp));
-        const uint64_t uc = sp + 128;
-        const uint64_t mc = uc + 168;
-        if (!ensure_user(me, mc, 280)) {
-            frame[0] = static_cast<uint64_t>(-14);
-            return;
-        }
-        // Restore mask first, then registers. This way if a still-pending
-        // signal becomes deliverable post-restore the loop below can chain.
-        if (me != nullptr) {
-            const uint64_t saved_mask = *reinterpret_cast<const uint64_t *>(uc + 40);
-            me->sig_mask = saved_mask & ~kNonmaskable;
-        }
-        const uint64_t *m = reinterpret_cast<const uint64_t *>(mc);
-        // m[0] = fault_address; m[1..31] = x0..x30; m[32] = sp; m[33] = pc;
-        // m[34] = pstate.
-        for (uint32_t i = 0; i < 31; ++i) {
-            frame[i] = m[1 + i];
-        }
-        const uint64_t user_sp = m[32];
-        const uint64_t user_pc = m[33];
-        const uint64_t user_pstate = m[34];
-        // SECURITY: the rt_sigframe lives on the user stack and is fully
-        // attacker-controllable. Restoring spsr_el1 verbatim would let EL0 set the
-        // PSTATE mode bits to EL1 -- on the eret out of this syscall the CPU would
-        // then run the (also attacker-chosen) PC at EL1 = full EL0->EL1 privilege
-        // escalation (classic sigreturn / SROP). It would also let EL0 set DAIF to
-        // mask IRQs and run un-preemptibly (scheduler-starving DoS). Sanitize like
-        // Linux valid_user_regs(): keep only the user-owned condition flags (NZCV)
-        // and force every other bit to the canonical EL0 PSTATE (kSpsrEl0 = EL0t,
-        // IRQ-enabled/preemptible, AArch64). NZCV must survive so the interrupted
-        // code resumes with its arithmetic flags (POSIX).
-        constexpr uint64_t kNzcvMask = 0xF0000000ULL; // N,Z,C,V (bits 31..28)
-        const uint64_t safe_pstate = (user_pstate & kNzcvMask) |
-                                     (kSpsrEl0Handler & ~kNzcvMask); // 0x340 = EL0t, preemptible
-        asm volatile("msr sp_el0, %0" ::"r"(user_sp));
-        asm volatile("msr elr_el1, %0" ::"r"(user_pc));
-        asm volatile("msr spsr_el1, %0" ::"r"(safe_pstate));
-        // If the mask dropped enough that a pending signal is now deliverable,
-        // chain-deliver one -- otherwise the handler we just returned from
-        // could leave queued signals stranded forever.
-        if (me != nullptr) {
-            uint64_t deliverable = me->sig_pending & ~me->sig_mask;
-            if (deliverable) {
-                int sig = 1;
-                while (!(deliverable & 1)) { deliverable >>= 1; ++sig; }
-                if (linux_deliver_signal(me, sig, frame)) {
-                    sig_consume_pending(me, sig); // chained handler entered -> consume
-                } else if (me->sig_handler[sig] == 0 || me->sig_handler[sig] == 1) {
-                    sig_consume_pending(me, sig); // genuine SIG_DFL/SIG_IGN
-                }
-                // else: handler installed but frame build failed transiently ->
-                // keep pending so it is redelivered (never silently drop it).
-            }
-        }
-        // frame[0] (x0) was restored from the saved context above, so the
-        // interrupted code resumes with its original x0.
-        return;
-    }
-    case 132 /*sigaltstack*/: {
-        // sigaltstack(const stack_t *ss, stack_t *old_ss). stack_t on aarch64:
-        // { void *ss_sp@0; int ss_flags@8; size_t ss_size@16; } = 24 bytes.
-        // SS_ONSTACK=1, SS_DISABLE=2. We store per-task; SA_ONSTACK in signal
-        // delivery picks it up. MINSIGSTKSZ = 5 KiB on aarch64 (kernel value).
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-22); return; }
-        const uint64_t ss_va = frame[0];
-        const uint64_t old_va = frame[1];
-        constexpr uint64_t kSsDisable = 2;
-        constexpr uint64_t kMinSigStkSz = 5120;
-        if (old_va != 0) {
-            if (!ensure_user(me, old_va, 24)) { frame[0] = static_cast<uint64_t>(-14); return; }
-            uint64_t *o = reinterpret_cast<uint64_t *>(old_va);
-            o[0] = me->ss_sp;
-            // ss_flags (int@8) | upper 32 zero; report SS_DISABLE when unset.
-            reinterpret_cast<uint32_t *>(old_va)[2] = me->ss_flags;
-            reinterpret_cast<uint32_t *>(old_va)[3] = 0;
-            o[2] = me->ss_size;
-        }
-        if (ss_va != 0) {
-            if (!ensure_user(me, ss_va, 24)) { frame[0] = static_cast<uint64_t>(-14); return; }
-            const uint64_t new_sp = reinterpret_cast<const uint64_t *>(ss_va)[0];
-            const uint32_t new_flags = reinterpret_cast<const uint32_t *>(ss_va)[2];
-            const uint64_t new_size = reinterpret_cast<const uint64_t *>(ss_va)[2];
-            if (new_flags & kSsDisable) {
-                me->ss_sp = 0;
-                me->ss_size = 0;
-                me->ss_flags = static_cast<uint32_t>(kSsDisable);
-            } else if (new_flags != 0) {
-                frame[0] = static_cast<uint64_t>(-22); // -EINVAL: unknown flags
-                return;
-            } else {
-                if (new_size < kMinSigStkSz) { frame[0] = static_cast<uint64_t>(-12); return; } // -ENOMEM
-                me->ss_sp = new_sp;
-                me->ss_size = new_size;
-                me->ss_flags = 0;
-            }
-        }
-        frame[0] = 0;
-        return;
-    }
-    case 138 /*rt_sigqueueinfo*/:
-    case 240 /*rt_tgsigqueueinfo*/: {
-        // sigqueue()/pthread_sigqueue(): deliver `sig` carrying a value (si_value).
-        //   rt_sigqueueinfo(pid, sig, uinfo);  rt_tgsigqueueinfo(tgid, tid, sig, uinfo)
-        // Record the value on the target (coalesced per signal) + deliver the signal;
-        // the sigframe build then reports si_code=SI_QUEUE with that si_value instead
-        // of a bare SI_USER. (True multi-instance FIFO queuing is a separate item.)
-        const bool tg = (nr == 240);
-        const uint64_t tid = tg ? frame[1] : frame[0];
-        const uint64_t sig = tg ? frame[2] : frame[1];
-        const uint64_t uinfo = tg ? frame[3] : frame[2];
-        if (sig == 0 || sig >= 64) { frame[0] = static_cast<uint64_t>(-22); return; } // -EINVAL
-        int32_t sival = 0;
-        if (uinfo != 0 && ensure_user(me, uinfo + 24, 4)) {
-            sival = *reinterpret_cast<const int32_t *>(uinfo + 24); // siginfo.si_value.sival_int
-        }
-        // Self-signal: record + deliver on the live trap frame (like tgkill's self path).
-        if (me != nullptr && (me->pid == tid || (me->pid_ns > 0 && me->ns_pid == tid))) {
-            rt_sig_enqueue(me, static_cast<int>(sig), sival);
-            frame[0] = 0;
-            if (sig != 0 && !linux_deliver_signal(me, static_cast<int>(sig), frame)) {
-                me->term_signal = static_cast<int>(sig);
-                const int idx = esper_running_index();
-                if (idx >= 0) linux_exit_running(idx, 128 + static_cast<int64_t>(sig), frame);
-            }
-            return;
-        }
-        const bool ns_local = (me != nullptr && me->pid_ns > 0);
-        int target = -1;
-        for (uint32_t i = 0; i < kMaxEspers; ++i) {
-            Esper *c = esper_at(i);
-            if (c == nullptr || c->state == EsperState::free ||
-                c->state == EsperState::exited || c->state == EsperState::faulted) continue;
-            const bool match = ns_local ? (c->pid_ns == me->pid_ns && c->ns_pid == tid)
-                                        : (c->pid == tid);
-            if (match) { target = static_cast<int>(i); break; }
-        }
-        if (target < 0) { frame[0] = static_cast<uint64_t>(-3); return; } // -ESRCH
-        Esper *t = esper_at(static_cast<uint32_t>(target));
-        if (t != nullptr && me != nullptr && t->uid != me->uid && t->uid != me->euid &&
-            !(me->cap_eff & (1ull << 5))) { frame[0] = static_cast<uint64_t>(-1); return; } // -EPERM (CAP_KILL)
-        if (t != nullptr) rt_sig_enqueue(t, static_cast<int>(sig), sival);
-        frame[0] = fortis931_kill(target, static_cast<int>(sig)) ? 0 : static_cast<uint64_t>(-3);
-        return;
-    }
-    case 129 /*kill*/:    // kill(pid, sig) -- our model is one Esper per pid, so
-                          // routing it through the tkill path (tid=frame[0],
-                          // sig=frame[1]) targets the right process. (Was here
-                          // originally; the sigaltstack case-label insertion
-                          // accidentally orphaned it into sigaltstack -- which
-                          // silently broke kill(2) for one keeper. Restored.)
-    case 130 /*tkill*/:   // tkill(tid, sig)
-    case 131 /*tgkill*/: {// tgkill(tgid, tid, sig)
-        // Normalise to (tid, sig): tgkill has an extra leading tgid arg.
-        const uint64_t tid = (nr == 131) ? frame[1] : frame[0];
-        const uint64_t sig = (nr == 131) ? frame[2] : frame[1];
-        // Self-signal (e.g. raise()): the live trap frame is the interrupted
-        // context, so deliver directly with it -- the handler runs on eret. In a
-        // pid-ns the caller refers to itself by its ns-local pid.
-        if (me != nullptr && (me->pid == tid ||
-                              (me->pid_ns > 0 && me->ns_pid == tid))) {
-            frame[0] = 0; // tgkill "succeeds"; saved x0 in the sigframe is 0
-            if (sig != 0 && !linux_deliver_signal(me, static_cast<int>(sig), frame)) {
-                // No handler: default action. For most signals that's terminate.
-                // Record the terminating signal so the parent's wait sees
-                // WIFSIGNALED/WTERMSIG (raise()/abort() reach default death here,
-                // NOT through fortis931_kill -- that was why a raise(SIGKILL)
-                // child looked like a normal exit with code 128+sig).
-                me->term_signal = static_cast<int>(sig);
-                const int idx = esper_running_index();
-                if (idx >= 0) {
-                    linux_exit_running(idx, 128 + static_cast<int64_t>(sig), frame);
-                }
-            }
-            return;
-        }
-        // Resolve the target. A caller in a pid-ns names the victim by its
-        // ns-local pid (so `kill 2` inside a container hits the container's pid 2,
-        // not the host's); the initial namespace uses global pids.
-        const bool ns_local = (me != nullptr && me->pid_ns > 0);
-        int target = -1;
-        for (uint32_t i = 0; i < kMaxEspers; ++i) {
-            Esper *c = esper_at(i);
-            if (c == nullptr || c->state == EsperState::free ||
-                c->state == EsperState::exited || c->state == EsperState::faulted) continue;
-            const bool match = ns_local ? (c->pid_ns == me->pid_ns && c->ns_pid == tid)
-                                        : (c->pid == tid);
-            if (match) { target = static_cast<int>(i); break; }
-        }
-        // CAP_KILL(5): signalling a process whose real uid differs from the
-        // sender's real AND effective uid needs the capability. Same-uid
-        // signalling is always allowed, so every all-root service (apt/dpkg/sshd
-        // and their children) is unaffected -- only a process that dropped
-        // CAP_KILL is denied cross-uid signals (matches Linux's kill(2) rule).
-        if (target >= 0 && me != nullptr) {
-            Esper *t = esper_at(static_cast<uint32_t>(target));
-            if (t != nullptr && t->uid != me->uid && t->uid != me->euid &&
-                !(me->cap_eff & (1ull << 5))) {
-                frame[0] = static_cast<uint64_t>(-1); return; // -EPERM
-            }
-        }
-        if (sig == 0) {
-            // kill(pid, 0): a pure existence + permission probe -- POSIX requires
-            // it deliver NO signal. The CAP_KILL check above already ran, so just
-            // report whether the target exists. Falling through to fortis931_kill
-            // would reach kill_one_locked's fatal branch with sig 0 (no signal
-            // matches the SIGCONT/stop/handler cases) and wrongly terminate the
-            // target with exit code 128 -- silently killing every process that a
-            // liveness probe (`kill -0`, start-stop-daemon, PID-file checks) polls.
-            frame[0] = (target >= 0) ? 0 : static_cast<uint64_t>(-3); // 0=exists, -ESRCH
-            return;
-        }
-        frame[0] = (target >= 0 && fortis931_kill(target, static_cast<int>(sig)))
-                       ? 0 : static_cast<uint64_t>(-3); // -ESRCH
-        return;
-    }
+    // Each has the numbers of the caller's pid namespace; 0 is somebody who is not to be seen from there.
     case 172 /*getpid*/:
-        // In a pid-ns, report the ns-local pid (1 for the ns init).
-        frame[0] = me != nullptr ? (me->pid_ns > 0 ? me->ns_pid : me->pid) : 1;
+        frame[0] = me != nullptr ? number_seen(me->group->number, me) : 1;
         return;
-    case 173 /*getppid*/: {
-        if (me == nullptr) { frame[0] = 1; return; }
-        if (me->pid_ns > 0) {
-            // pid-ns init (ns_pid 1) sees no parent; otherwise the parent's
-            // ns-local pid if it shares the ns, else 0 (parent outside the ns).
-            if (me->ns_pid == 1 || me->parent < 0) { frame[0] = 0; return; }
-            Esper *pp = esper_at(static_cast<uint32_t>(me->parent));
-            frame[0] = (pp != nullptr && pp->pid_ns == me->pid_ns) ? pp->ns_pid : 0;
-            return;
-        }
-        frame[0] = (me->parent >= 0)
-                       ? esper_at(static_cast<uint32_t>(me->parent))->pid : 1;
+    case 173 /*getppid*/:
+        frame[0] = me != nullptr ? linux_getppid(me) : 1;
         return;
-    }
     case 178 /*gettid*/:
-        frame[0] = me != nullptr ? me->pid : 1;
+        frame[0] = me != nullptr ? number_seen(me->number, me) : 1;
         return;
     case 179 /*sysinfo*/: {
         // sysinfo(struct sysinfo *info). aarch64 layout: long uptime; ulong
@@ -4960,16 +7036,20 @@ void linux_syscall_dispatch(uint64_t *frame) {
         // freeswap; u16 procs; u16 pad; (4 bytes implicit pad to align);
         // ulong totalhigh/freehigh; u32 mem_unit; char _f[0]. Total 112 bytes.
         const uint64_t st_va = frame[0];
-        if (st_va == 0 || !ensure_user(me, st_va, 112)) {
+        if (st_va == 0 || !ensure_user_write(me, st_va, 112)) {
             frame[0] = static_cast<uint64_t>(-14); // -EFAULT
             return;
         }
         uint8_t *st = reinterpret_cast<uint8_t *>(st_va);
         for (uint32_t i = 0; i < 112; ++i) st[i] = 0;
-        // Uptime: LastOrder ticks (100 Hz) / 100.
-        const uint64_t up_seconds = last_order_ticks() / 100;
-        *reinterpret_cast<int64_t *>(st + 0) = static_cast<int64_t>(up_seconds);
-        // Loads: Index doesn't compute load averages; leave the three slots 0.
+        // (CLOCK_BOOTTIME, in whole seconds: one that has begun counts.)
+        const uint64_t up = linux_timerfd_now_ns(false);
+        *reinterpret_cast<int64_t *>(st + 0) = static_cast<int64_t>((up + 999999999) / 1000000000) + me->time_shift;
+        {
+            uint64_t average[3];
+            scan_load(average);
+            for (uint32_t i = 0; i < 3; ++i) *reinterpret_cast<uint64_t *>(st + 8 + 8 * i) = average[i] << 5; // in 1/65536
+        }
         // Memory: TreeDiagram bookkeeping is in 4 KiB units; mem_unit reports
         // that so userland can convert back to bytes.
         const uint64_t total_pages = tree_diagram_total_pages();
@@ -4977,728 +7057,351 @@ void linux_syscall_dispatch(uint64_t *frame) {
         const uint64_t free_pages = total_pages > used_pages ? total_pages - used_pages : 0;
         *reinterpret_cast<uint64_t *>(st + 32) = total_pages; // totalram
         *reinterpret_cast<uint64_t *>(st + 40) = free_pages;  // freeram
-        // sharedram (48), bufferram (56), totalswap (64), freeswap (72) stay 0.
-        // procs: non-free Esper slots.
-        uint16_t procs = 0;
-        for (uint32_t i = 0; i < kMaxEspers; ++i) {
-            Esper *e = esper_at(i);
-            if (e != nullptr && e->state != EsperState::free) ++procs;
-        }
-        *reinterpret_cast<uint16_t *>(st + 80) = procs;
+        uint64_t files = 0;
+        shahon_pages(&files, reinterpret_cast<uint64_t *>(st + 48)); // sharedram: what a tmpfs holds is in it
+        *reinterpret_cast<uint64_t *>(st + 56) = folios_state().pages; // bufferram
+        // totalswap (64), freeswap (72) stay 0.
+        *reinterpret_cast<uint16_t *>(st + 80) = static_cast<uint16_t>(esper_count()); // procs: every thread is one
         // pad (82), implicit pad (84-87), totalhigh (88), freehigh (96) all 0.
         *reinterpret_cast<uint32_t *>(st + 104) = static_cast<uint32_t>(kTreeDiagramPageSize);
         frame[0] = 0;
         return;
     }
-    case 174 /*getuid*/:
-        frame[0] = me != nullptr ? userns_map_uid(me, me->uid) : 0;
+    // [Metamorphose] who a task is, and whom it may become.
+    case 90 /*capget*/: case 91 /*capset*/: case 92 /*personality*/:
+    case 143 /*setregid*/: case 144 /*setgid*/: case 145 /*setreuid*/: case 146 /*setuid*/:
+    case 147 /*setresuid*/: case 148 /*getresuid*/: case 149 /*setresgid*/: case 150 /*getresgid*/:
+    case 151 /*setfsuid*/: case 152 /*setfsgid*/: case 158 /*getgroups*/: case 159 /*setgroups*/:
+    case 174 /*getuid*/: case 175 /*geteuid*/: case 176 /*getgid*/: case 177 /*getegid*/:
+        frame[0] = static_cast<uint64_t>(metamorphose_call(nr, frame, me));
         return;
-    case 175 /*geteuid*/:
-        frame[0] = me != nullptr ? userns_map_uid(me, me->euid) : 0;
-        return;
-    case 176 /*getgid*/:
-        frame[0] = me != nullptr ? userns_map_gid(me, me->gid) : 0;
-        return;
-    case 177 /*getegid*/:
-        frame[0] = me != nullptr ? userns_map_gid(me, me->egid) : 0;
-        return;
-    case 146 /*setuid*/: {
-        const uint32_t u = static_cast<uint32_t>(frame[0]);
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-1); return; }
-        // Privileged (euid 0 = crowley with CAP_SETUID) can set all three;
-        // otherwise only the effective uid, and only to the real or saved value.
-        // CAP_SETUID(7) gates the privileged path -- root keeps cap_eff=~0 so
-        // su/sshd still set arbitrary uids; a root process that dropped it falls
-        // to the unprivileged rule (can only return to its real/saved uid).
-        if (me->euid == 0 && (me->cap_eff & (1ull << 7))) {
-            me->uid = me->euid = me->suid = u;
-            me->fsuid = -1; // Linux resets fsuid to the new euid on set*uid; -1 = follow euid
-            frame[0] = 0;
-        } else if (u == me->uid || u == me->suid) {
-            me->euid = u;
-            me->fsuid = -1;
-            frame[0] = 0;
-        } else {
-            frame[0] = static_cast<uint64_t>(-1); // -EPERM
-        }
-        return;
-    }
-    case 144 /*setgid*/: {
-        const uint32_t g = static_cast<uint32_t>(frame[0]);
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-1); return; }
-        if (me->euid == 0 && (me->cap_eff & (1ull << 6))) { // CAP_SETGID(6)
-            me->gid = me->egid = me->sgid = g;
-            me->fsgid = -1; // Linux resets fsgid to the new egid on set*gid; -1 = follow egid
-            frame[0] = 0;
-        } else if (g == me->gid || g == me->sgid) {
-            me->egid = g;
-            me->fsgid = -1;
-            frame[0] = 0;
-        } else {
-            frame[0] = static_cast<uint64_t>(-1);
-        }
-        return;
-    }
-    case 147 /*setresuid*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-1); return; }
-        const uint32_t r = static_cast<uint32_t>(frame[0]);
-        const uint32_t e = static_cast<uint32_t>(frame[1]);
-        const uint32_t s = static_cast<uint32_t>(frame[2]);
-        // -1 (UINT32_MAX) preserves the current value of the corresponding id.
-        const uint32_t nr = (r == 0xffffffff) ? me->uid : r;
-        const uint32_t ne = (e == 0xffffffff) ? me->euid : e;
-        const uint32_t ns = (s == 0xffffffff) ? me->suid : s;
-        // CAP_SETUID(7) gates the privileged (set-anything) path; without it a
-        // root process is held to the same real/effective/saved-only rule as
-        // non-root. Default cap_eff=~0 keeps su/sshd unaffected.
-        if (me->euid != 0 || !(me->cap_eff & (1ull << 7))) {
-            auto allowed = [&](uint32_t v) {
-                return v == me->uid || v == me->euid || v == me->suid;
-            };
-            if (!allowed(nr) || !allowed(ne) || !allowed(ns)) {
-                frame[0] = static_cast<uint64_t>(-1);
-                return;
-            }
-        }
-        me->uid = nr; me->euid = ne; me->suid = ns;
-        me->fsuid = -1; // Linux sets fsuid = new euid at the end of setresuid; -1 = follow euid
-        frame[0] = 0;
-        return;
-    }
-    case 149 /*setresgid*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-1); return; }
-        const uint32_t r = static_cast<uint32_t>(frame[0]);
-        const uint32_t e = static_cast<uint32_t>(frame[1]);
-        const uint32_t s = static_cast<uint32_t>(frame[2]);
-        const uint32_t nr = (r == 0xffffffff) ? me->gid : r;
-        const uint32_t ne = (e == 0xffffffff) ? me->egid : e;
-        const uint32_t ns = (s == 0xffffffff) ? me->sgid : s;
-        if (me->euid != 0 || !(me->cap_eff & (1ull << 6))) { // CAP_SETGID(6) gates the privileged path
-            auto allowed = [&](uint32_t v) {
-                return v == me->gid || v == me->egid || v == me->sgid;
-            };
-            if (!allowed(nr) || !allowed(ne) || !allowed(ns)) {
-                frame[0] = static_cast<uint64_t>(-1);
-                return;
-            }
-        }
-        me->gid = nr; me->egid = ne; me->sgid = ns;
-        me->fsgid = -1; // Linux sets fsgid = new egid at the end of setresgid; -1 = follow egid
-        frame[0] = 0;
-        return;
-    }
-    case 148 /*getresuid*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-1); return; }
-        const uint64_t r_va = frame[0];
-        const uint64_t e_va = frame[1];
-        const uint64_t s_va = frame[2];
-        if (r_va && ensure_user(me, r_va, 4)) *reinterpret_cast<uint32_t *>(r_va) = me->uid;
-        if (e_va && ensure_user(me, e_va, 4)) *reinterpret_cast<uint32_t *>(e_va) = me->euid;
-        if (s_va && ensure_user(me, s_va, 4)) *reinterpret_cast<uint32_t *>(s_va) = me->suid;
-        frame[0] = 0;
-        return;
-    }
-    case 150 /*getresgid*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-1); return; }
-        const uint64_t r_va = frame[0];
-        const uint64_t e_va = frame[1];
-        const uint64_t s_va = frame[2];
-        if (r_va && ensure_user(me, r_va, 4)) *reinterpret_cast<uint32_t *>(r_va) = me->gid;
-        if (e_va && ensure_user(me, e_va, 4)) *reinterpret_cast<uint32_t *>(e_va) = me->egid;
-        if (s_va && ensure_user(me, s_va, 4)) *reinterpret_cast<uint32_t *>(s_va) = me->sgid;
-        frame[0] = 0;
-        return;
-    }
     case 43 /*statfs*/:
-    case 44 /*fstatfs*/: {
-        // statfs(path, *buf) or fstatfs(fd, *buf). aarch64 struct statfs is
-        // 120 bytes. We fill from the ext2 superblock; FAT/procfs synth.
-        const uint64_t buf_va = frame[1];
-        if (!ensure_user(me, buf_va, 120)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        Ext2FsStats st = {};
-        const bool have = ext2_fs_stats(&st);
-        if (!have) {
-            // Synthesise: 4K block, 256 MB capacity, 80% free.
-            st.block_size = 4096;
-            st.total_blocks = 65536;
-            st.free_blocks = 52428;
-            st.total_inodes = 16384;
-            st.free_inodes = 16000;
-            st.namelen_max = 255;
-        }
-        uint8_t *b = reinterpret_cast<uint8_t *>(buf_va);
-        for (uint32_t i = 0; i < 120; ++i) b[i] = 0;
-        auto p64 = [&](uint32_t off, uint64_t v) {
-            *reinterpret_cast<uint64_t *>(b + off) = v;
-        };
-        p64(0,  0xEF53);            // f_type (ext2 magic)
-        p64(8,  st.block_size);     // f_bsize
-        p64(16, st.total_blocks);
-        p64(24, st.free_blocks);
-        p64(32, st.free_blocks);    // f_bavail == f_bfree (no root reserve)
-        p64(40, st.total_inodes);
-        p64(48, st.free_inodes);
-        p64(64, st.namelen_max);
-        p64(72, st.block_size);     // f_frsize
-        p64(80, 0);                 // f_flags
-        frame[0] = 0;
+    case 44 /*fstatfs*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_statfs(me, frame[0], nr == 43, frame[1]));
         return;
-    }
-    case 166 /*umask*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-1); return; }
-        const uint32_t old = me->umask;
-        me->umask = static_cast<uint32_t>(frame[0]) & 0777;
-        frame[0] = old;
+    case 166 /*umask*/:
+        if (me != nullptr) frame[0] = __atomic_exchange_n(&esper_fs(me).umask, static_cast<uint32_t>(frame[0]) & 0777u, __ATOMIC_ACQ_REL);
         return;
-    }
-    case 40 /*mount*/: {
-        // mount(source, target, fstype, flags, data). "tmpfs" creates a real
-        // in-memory (Testament) mount at the resolved target. Other fstypes
-        // (proc/sysfs/9p) are already visible via Lateran, so accept silently
-        // (busybox `mount -a` / alpine init expect 0, not ENOSYS).
-        // CAP_SYS_ADMIN(21): mounting needs the capability (cap_eff defaults ~0 so
-        // the root boot path / `mount -a` / bind-mount setup is unaffected).
-        if (me != nullptr && !(me->cap_eff & (1ull << 21))) { frame[0] = static_cast<uint64_t>(-1); return; } // -EPERM
-        if (me != nullptr) {
-            const uint64_t mflags = frame[3];
-            char fstype[16] = {};
-            copy_user_cstr(me, frame[2], fstype, sizeof(fstype));
-            const bool is_tmpfs = fstype[0] == 't' && fstype[1] == 'm' &&
-                                  fstype[2] == 'p' && fstype[3] == 'f' &&
-                                  fstype[4] == 's' && fstype[5] == 0;
-            char abs[kCwdCap];
-            if ((mflags & 0x1000u /*MS_BIND*/) && frame[0] != 0 && frame[1] != 0) {
-                // mount --bind: make `source` (frame[0]) visible at `target` (frame[1]).
-                char src[kCwdCap];
-                if (resolve_at(me, -100, reinterpret_cast<const char *>(frame[0]), src, kCwdCap) &&
-                    resolve_at(me, -100, reinterpret_cast<const char *>(frame[1]), abs, kCwdCap)) {
-                    bind_mount_add(me, abs, src);
-                }
-            } else if (is_tmpfs && frame[1] != 0 &&
-                resolve_at(me, -100 /*AT_FDCWD*/,
-                           reinterpret_cast<const char *>(frame[1]), abs, kCwdCap)) {
-                lateran_tmpfs_mount(abs);
-            } else if (fstype[0]=='o'&&fstype[1]=='v'&&fstype[2]=='e'&&fstype[3]=='r'&&
-                       fstype[4]=='l'&&fstype[5]=='a'&&fstype[6]=='y'&&fstype[7]==0 &&
-                       frame[1] != 0 && frame[4] != 0 &&
-                       resolve_at(me, -100, reinterpret_cast<const char *>(frame[1]), abs, kCwdCap)) {
-                // mount -t overlay -o lowerdir=/a:/b[,upperdir=/u,workdir=/w] <target>:
-                // read-only merge (M1/M2) + writable copy-up top layer (M3).
-                char data[512];
-                if (copy_user_cstr(me, frame[4], data, sizeof data)) {
-                    const char *ld = nullptr, *ud = nullptr;
-                    for (uint32_t k = 0; data[k]; ++k) {
-                        // Match a key only at the string start or just after a ',' so
-                        // "upperdir" isn't found inside "lowerdir"'s value etc.
-                        if (k != 0 && data[k - 1] != ',') continue;
-                        if (str_prefix(data + k, "lowerdir=")) ld = data + k + 9;
-                        else if (str_prefix(data + k, "upperdir=")) ud = data + k + 9;
-                    }
-                    if (ld != nullptr) overlay_add(me, abs, ld, ud);
-                }
-            }
-        }
-        frame[0] = 0;
+    case 40 /*mount*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -1 : linux_mount(me, frame));
         return;
-    }
-    case 39 /*umount2*/: {
-        // umount2(target, flags). If `target` is a tmpfs mount, tear it down;
-        // otherwise accept silently (nothing to unmount for the baked layout).
-        if (me != nullptr && frame[0] != 0) {
-            // Remove a bind mount at this target. Resolve WITHOUT the bind rewrite
-            // (resolve_path, not resolve_at) so we match the literal target path.
-            char kp[kCwdCap], raw[kCwdCap];
-            if (copy_user_cstr(me, frame[0], kp, sizeof(kp)) &&
-                resolve_path(me, nullptr, kp, raw, kCwdCap)) {
-                bind_mount_remove(me, raw);
-            }
-            char abs[kCwdCap];
-            if (resolve_at(me, -100 /*AT_FDCWD*/,
-                           reinterpret_cast<const char *>(frame[0]), abs, kCwdCap)) {
-                lateran_tmpfs_umount(abs);
-            }
-        }
-        frame[0] = 0;
+    case 39 /*umount2*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -1 : linux_umount(me, frame[0], frame[1]));
         return;
-    }
     case 154 /*setpgid*/: {
-        // setpgid(pid, pgid). pid=0 means self; pgid=0 means "make pgid==pid"
-        // (start a new group led by self). Real POSIX requires same session,
-        // not yet exec'd, etc.; we accept any caller and just store.
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-1); return; }
-        const uint32_t pid = static_cast<uint32_t>(frame[0]);
-        const uint32_t newpgid = static_cast<uint32_t>(frame[1]);
-        Esper *target = me;
-        if (pid != 0 && pid != me->pid) {
-            target = nullptr;
-            for (uint32_t i = 0; i < kMaxEspers; ++i) {
-                Esper *e = esper_at(i);
-                if (e != nullptr && e->pid == pid) { target = e; break; }
-            }
-            if (target == nullptr) { frame[0] = static_cast<uint64_t>(-3); return; } // -ESRCH
-        }
-        target->pgrp = (newpgid != 0) ? newpgid : target->pid;
-        frame[0] = 0;
+        frame[0] = static_cast<uint64_t>(linux_setpgid(me, static_cast<int32_t>(frame[0]), static_cast<int32_t>(frame[1])));
         return;
     }
-    case 155 /*getpgid*/: {
-        if (me == nullptr) { frame[0] = 1; return; }
-        const uint64_t pid = frame[0];
-        if (pid == 0 || pid == me->pid) { frame[0] = me->pgrp; return; }
-        for (uint32_t i = 0; i < kMaxEspers; ++i) {
-            Esper *e = esper_at(i);
-            if (e != nullptr && e->pid == pid) { frame[0] = e->pgrp; return; }
-        }
-        frame[0] = static_cast<uint64_t>(-3); // -ESRCH
-        return;
-    }
-    case 157 /*setsid*/:
-        // setsid: caller becomes session leader of a new session (and a new
-        // pgrp). Real Linux refuses if caller is already a pgrp leader; we
-        // skip that check. (aarch64 __NR_setsid = 157, NOT 156 -- 156 is
-        // getsid; they were previously swapped, so apt's setsid() landed in
-        // getsid and returned ESRCH = "Starting a new session for child failed".)
-        if (me == nullptr) { frame[0] = 1; return; }
-        me->sid = me->pid;
-        me->pgrp = me->pid;
-        frame[0] = me->pid;
-        return;
+    case 155 /*getpgid*/:
     case 156 /*getsid*/:
-        if (me != nullptr) {
-            const uint64_t pid = frame[0];
-            if (pid == 0 || pid == me->pid) { frame[0] = me->sid; return; }
-            for (uint32_t i = 0; i < kMaxEspers; ++i) {
-                Esper *e = esper_at(i);
-                if (e != nullptr && e->pid == pid) { frame[0] = e->sid; return; }
-            }
-            frame[0] = static_cast<uint64_t>(-3); // -ESRCH
-            return;
-        }
-        frame[0] = 1;
+        frame[0] = me != nullptr ? static_cast<uint64_t>(linux_group_of(me, static_cast<int32_t>(frame[0]), nr == 156)) : 1;
         return;
-    case 137 /*rt_sigtimedwait*/: {
-        // rt_sigtimedwait(set, info, timeout, sigsetsize): synchronously accept a
-        // signal in `set` -- consume it (return its number, clear the pending bit)
-        // WITHOUT running the handler; the standard sigwait/signalfd-style pattern
-        // (caller blocks the signals, then drains them here). Implemented like
-        // ppoll: re-checked on the 100 Hz PollWait re-kick + a poll_deadline
-        // timeout, parking as PollWait in between. park_sig_mask = ~set so a
-        // signal IN the set aborts the park immediately (re-check, don't sleep
-        // through it); signals outside the set don't wake us.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-22); return; }
-        const uint64_t set_va  = frame[0];
-        const uint64_t info_va = frame[1];
-        const uint64_t tmo_va  = frame[2];
-        uint64_t set = 0;
-        if (set_va == 0 || !pr2_read_user(me, set_va, &set, 8)) {
-            frame[0] = static_cast<uint64_t>(-22); return; // -EINVAL
-        }
-        set &= ~kNonmaskable; // SIGKILL/SIGSTOP can't be synchronously accepted
-        const int pidx = esper_running_index();
-        for (;;) {
-            const uint64_t hit = me->sig_pending & set;
-            if (hit != 0) {
-                const int sig = __builtin_ctzll(hit) + 1;
-                sig_consume_pending(me, sig); // consume; no handler runs
-                if (info_va != 0 && ensure_user(me, info_va, 128)) {
-                    uint8_t *si = reinterpret_cast<uint8_t *>(info_va);
-                    for (uint32_t i = 0; i < 128; ++i) si[i] = 0;
-                    *reinterpret_cast<int32_t *>(si + 0) = sig; // si_signo
-                    // si_code at offset 8 left 0 (SI_USER).
-                }
-                me->poll_armed = false;
-                frame[0] = static_cast<uint64_t>(sig); // returns the signal number
-                return;
-            }
-            if (!me->poll_armed) {
-                me->poll_armed = true;
-                if (tmo_va == 0 || !ensure_user(me, tmo_va, 16)) {
-                    me->poll_deadline = 0; // NULL timeout = block indefinitely
-                } else {
-                    const uint64_t sec  = *reinterpret_cast<const uint64_t *>(tmo_va);
-                    const uint64_t nsec = *reinterpret_cast<const uint64_t *>(tmo_va + 8);
-                    if (sec == 0 && nsec == 0) { // zero timeout = poll, don't block
-                        me->poll_armed = false;
-                        frame[0] = static_cast<uint64_t>(-11); return; // -EAGAIN
-                    }
-                    me->poll_deadline = last_order_ticks() + sec * 100 + nsec / 10000000 + 1;
-                }
-            }
-            if (me->poll_deadline != 0 && last_order_ticks() >= me->poll_deadline) {
-                me->poll_armed = false;
-                frame[0] = static_cast<uint64_t>(-11); return; // -EAGAIN: timed out
-            }
-            if (pidx < 0) { me->poll_armed = false; frame[0] = static_cast<uint64_t>(-11); return; }
-            if (ipc_park_unless_ready(pidx, Esper::IpcWaitKind::PollWait, 0, frame,
-                                      nullptr, ~set)) {
-                return; // parked; the svc replays rt_sigtimedwait on the next wake
-            }
-            // a set-signal arrived in the park window -> loop, consume it
-        }
-    }
-    case 103 /*setitimer*/: {
-        // setitimer(which, *new, *old). Only ITIMER_REAL(0) is real (wall-clock ->
-        // SIGALRM, via the 100 Hz fortis931_itimer_tick + nanosleep_park delivery);
-        // ITIMER_VIRTUAL/PROF accept silently (no per-process CPU clock). struct
-        // itimerval = { timeval it_interval; timeval it_value; }, timeval = {i64
-        // tv_sec; i64 tv_usec} -> 32 bytes, fields at 0/8/16/24.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-22); return; }
-        const uint64_t which = frame[0];
-        const uint64_t new_va = frame[1];
-        const uint64_t old_va = frame[2];
-        if (which != 0) { frame[0] = 0; return; } // VIRTUAL/PROF: accept
-        uint64_t freq = 1; asm volatile("mrs %0, cntfrq_el0" : "=r"(freq)); if (freq == 0) freq = 62500000;
-        const uint64_t now = read_cntpct();
-        if (old_va != 0 && ensure_user(me, old_va, 32)) {
-            uint64_t *o = reinterpret_cast<uint64_t *>(old_va);
-            const uint64_t iv = me->itimer_real_interval;
-            const uint64_t rem = (me->itimer_real_deadline > now) ? (me->itimer_real_deadline - now) : 0;
-            o[0] = iv / freq;  o[1] = (iv % freq) * 1000000ULL / freq;
-            o[2] = rem / freq; o[3] = (rem % freq) * 1000000ULL / freq;
-        }
-        if (new_va != 0 && ensure_user(me, new_va, 32)) {
-            const uint64_t *n = reinterpret_cast<const uint64_t *>(new_va);
-            const uint64_t interval = n[0] * freq + n[1] * freq / 1000000ULL;
-            const uint64_t value    = n[2] * freq + n[3] * freq / 1000000ULL;
-            me->itimer_real_interval = interval;
-            me->itimer_real_deadline = (value != 0) ? (now + value) : 0; // it_value 0 disarms
-        }
-        frame[0] = 0;
+    case 157 /*setsid*/:
+        frame[0] = me != nullptr ? static_cast<uint64_t>(linux_setsid(me)) : 1;
         return;
-    }
+    // (nanosleep(101), clock_nanosleep(115), restart_syscall(128), rt_sigsuspend(133) and rt_sigtimedwait(137):
+    // way_out.cpp. exit(93), exit_group(94), waitid(95), futex(98), ptrace(117), clone(220) and wait4(260):
+    // linux_call() in usermode.cpp.)
+    case 103 /*setitimer*/:
     case 102 /*getitimer*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-22); return; }
-        const uint64_t which = frame[0];
-        const uint64_t cur_va = frame[1];
-        if (which != 0 || cur_va == 0 || !ensure_user(me, cur_va, 32)) { frame[0] = 0; return; }
-        uint64_t freq = 1; asm volatile("mrs %0, cntfrq_el0" : "=r"(freq)); if (freq == 0) freq = 62500000;
-        const uint64_t now = read_cntpct();
-        uint64_t *c = reinterpret_cast<uint64_t *>(cur_va);
-        const uint64_t iv = me->itimer_real_interval;
-        const uint64_t rem = (me->itimer_real_deadline > now) ? (me->itimer_real_deadline - now) : 0;
-        c[0] = iv / freq;  c[1] = (iv % freq) * 1000000ULL / freq;
-        c[2] = rem / freq; c[3] = (rem % freq) * 1000000ULL / freq;
-        frame[0] = 0;
+        // setitimer(which, new, old), getitimer(which, old). ITIMER_REAL goes by the clock on
+        // the wall, ITIMER_VIRTUAL by the time the process's programs have run, ITIMER_PROF by
+        // all its CPU time. struct itimerval: the interval, then the value, in s and us.
+        const bool set = nr == 103;
+        const uint64_t which = frame[0], new_va = set ? frame[1] : 0, old_va = frame[set ? 2 : 1];
+        if (me == nullptr || which > 2) { frame[0] = static_cast<uint64_t>(-22); return; }
+        int64_t want[4] = {};
+        if (new_va != 0 && !pr2_copy_from_user(me, new_va, want, sizeof(want))) { frame[0] = static_cast<uint64_t>(-14); return; }
+        if (want[0] < 0 || want[1] < 0 || want[1] >= 1000000 || want[2] < 0 || want[3] < 0 || want[3] >= 1000000) {
+            frame[0] = static_cast<uint64_t>(-22); return;
+        }
+        const uint64_t every = sleep_counter_deadline(0, static_cast<uint64_t>(want[0]), static_cast<uint64_t>(want[1]) * 1000);
+        const uint64_t ahead = sleep_counter_deadline(0, static_cast<uint64_t>(want[2]), static_cast<uint64_t>(want[3]) * 1000);
+        IntervalTimer was;
+        uint64_t left = 0;
+        const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+        Group &g = *me->group;
+        IntervalTimer &t = g.itimers[which];
+        uint64_t now = read_cntpct();
+        if (which != 0) {
+            const Usage u = scan_process_locked(g);
+            now = which == 1 ? u.user : u.time();
+        }
+        was = t;
+        // (It is about to go off: 1. While its last signal waits to be taken it rests: nothing is left.)
+        if (t.at != 0 && !(which == 0 && g.alarm.at == 0)) left = t.at > now ? t.at - now : 1;
+        if (set) {
+            t = ahead != 0 ? IntervalTimer{now + ahead < now ? ~0ULL : now + ahead, every} : IntervalTimer{};
+            if (which == 0) group_alarm_set_locked(g);
+            else group_measured_locked(g);
+        }
+        anti_skill_unlock_irqrestore(g_esper_lock, flags);
+        const uint64_t f = sleep_frequency();
+        const uint64_t interval = was.at != 0 ? was.every : 0;
+        const uint64_t old[4] = {interval / f, interval % f * 1000000u / f, left / f, left % f * 1000000u / f};
+        const bool copied = (set && old_va == 0) || pr2_copy_to_user(me, old_va, old, sizeof(old));
+        frame[0] = copied ? 0 : static_cast<uint64_t>(-14);
         return;
     }
+    // ---- [Jikanwari] POSIX timers (Linux kernel/time/posix-timers.c) ----------
+    // They were ENOSYS. A timer counts on the machine's counter whatever its
+    // clock: an absolute time is converted here, once, when it is set (a later
+    // step of the real-time clock does not move it).
+    case 107 /*timer_create*/: {
+        // timer_create(clockid, struct sigevent *, timer_t *id). The kernel's
+        // sigevent: sigev_value @0 (8 bytes), sigev_signo @8, sigev_notify
+        // @12, the thread id for SIGEV_THREAD_ID @16.
+        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-22); return; }
+        const int32_t clk = static_cast<int32_t>(frame[0]);
+        CpuClock cpu;
+        const uint64_t sev_va = frame[1];
+        const uint64_t id_va = frame[2];
+        if (clk >= 4 && clk <= 6) { frame[0] = static_cast<uint64_t>(-95); return; } // -EOPNOTSUPP: for reading only
+        if (is_cpu_clock(clk) ? !cpu_clock(me, clk, false, &cpu) : clk == 10 || clk > 11) {
+            frame[0] = static_cast<uint64_t>(-22); return; // -EINVAL: no such clock
+        }
+        if (!ensure_user_write(me, id_va, 4)) { frame[0] = static_cast<uint64_t>(-14); return; }
+        JikanwariNotify notify = JikanwariNotify::Signal;
+        int signo = 14; // SIGALRM, and the timer's id as the value: what "no sigevent" means
+        int32_t target = 0;
+        int64_t value = 0;
+        bool value_is_id = true;
+        if (sev_va != 0) {
+            if (!ensure_user(me, sev_va, 24)) { frame[0] = static_cast<uint64_t>(-14); return; }
+            const uint8_t *sev = reinterpret_cast<const uint8_t *>(sev_va);
+            value = *reinterpret_cast<const int64_t *>(sev);
+            value_is_id = false;
+            const int32_t sev_signo = *reinterpret_cast<const int32_t *>(sev + 8);
+            const int32_t how = *reinterpret_cast<const int32_t *>(sev + 12);
+            const int32_t tid = *reinterpret_cast<const int32_t *>(sev + 16);
+            if (how == 1 /*SIGEV_NONE*/) {
+                notify = JikanwariNotify::None;
+            } else if (how == 0 /*SIGEV_SIGNAL*/ || how == 4 /*SIGEV_THREAD_ID*/) {
+                if (sev_signo <= 0 || sev_signo > static_cast<int32_t>(kSignals)) { frame[0] = static_cast<uint64_t>(-22); return; }
+                signo = sev_signo;
+                if (how == 4) { // (it has to be one of the caller's own process)
+                    notify = JikanwariNotify::Thread;
+                    target = tid;
+                }
+            } else {
+                frame[0] = static_cast<uint64_t>(-22); return; // (SIGEV_THREAD is libc's business)
+            }
+        }
+        const int64_t id = jikanwari_create(me, static_cast<uint8_t>(is_cpu_clock(clk) ? 2 : clk), notify, signo,
+                                            target, value, value_is_id, is_cpu_clock(clk) ? &cpu : nullptr);
+        const int32_t number = static_cast<int32_t>(id);
+        if (id >= 0 && !pr2_copy_to_user(me, id_va, &number, sizeof(number))) {
+            (void)jikanwari_delete(*me->group, number);
+            frame[0] = static_cast<uint64_t>(-14); return;
+        }
+        frame[0] = id < 0 ? static_cast<uint64_t>(id) : 0; // -EAGAIN: the user has too many
+        return;
+    }
+    case 110 /*timer_settime*/: {
+        // timer_settime(id, flags, const struct itimerspec *new, struct itimerspec *old);
+        // itimerspec = { timespec it_interval; timespec it_value; }.
+        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-22); return; }
+        const int id = static_cast<int32_t>(frame[0]);
+        const bool absolute = (frame[1] & 0x1u /*TIMER_ABSTIME*/) != 0;
+        const uint64_t new_va = frame[2];
+        const uint64_t old_va = frame[3];
+        if (new_va == 0) { frame[0] = static_cast<uint64_t>(-22); return; }
+        if (!ensure_user(me, new_va, 32)) { frame[0] = static_cast<uint64_t>(-14); return; }
+        if (old_va != 0 && !ensure_user_write(me, old_va, 32)) { frame[0] = static_cast<uint64_t>(-14); return; }
+        const int64_t *n = reinterpret_cast<const int64_t *>(new_va);
+        const int64_t iv_sec = n[0], iv_nsec = n[1], v_sec = n[2], v_nsec = n[3];
+        if (iv_sec < 0 || v_sec < 0 || iv_nsec < 0 || iv_nsec >= 1000000000LL ||
+            v_nsec < 0 || v_nsec >= 1000000000LL) {
+            frame[0] = static_cast<uint64_t>(-22); return;
+        }
+        const int64_t clock = jikanwari_clock(*me->group, id);
+        if (clock < 0) { frame[0] = static_cast<uint64_t>(clock); return; } // -EINVAL: no such timer
+        const uint64_t freq = sleep_frequency();
+        const uint64_t now = read_cntpct();
+        uint64_t deadline = 0;
+        if (v_sec != 0 || v_nsec != 0) {
+            if (clock == 2) { // CPU time: a value of that clock, or so much from now on
+                deadline = sleep_counter_deadline(0, static_cast<uint64_t>(v_sec), static_cast<uint64_t>(v_nsec));
+            } else if (absolute) {
+                // "At this time on the timer's clock": how far away is that?
+                int64_t c_sec = 0, c_nsec = 0;
+                if (clock == 0 || clock == 8 || clock == 11) {
+                    uint64_t sec = 0, nsec = 0;
+                    idol_theory_epoch_nanos(&sec, &nsec);
+                    c_sec = static_cast<int64_t>(sec) + wall_offset_seconds();
+                    c_nsec = static_cast<int64_t>(nsec);
+                } else {
+                    c_sec = static_cast<int64_t>(now / freq);
+                    c_nsec = static_cast<int64_t>(((now % freq) * 1000000000ULL) / freq);
+                    c_sec += me->time_shift;
+                }
+                int64_t d_sec = v_sec - c_sec, d_nsec = v_nsec - c_nsec;
+                if (d_nsec < 0) { d_nsec += 1000000000LL; --d_sec; }
+                deadline = d_sec < 0 ? now // already past: at the next tick
+                                     : sleep_counter_deadline(now, static_cast<uint64_t>(d_sec), static_cast<uint64_t>(d_nsec));
+            } else {
+                deadline = sleep_counter_deadline(now, static_cast<uint64_t>(v_sec), static_cast<uint64_t>(v_nsec));
+            }
+            if (deadline == 0) deadline = 1;
+        }
+        uint64_t interval = sleep_counter_deadline(0, static_cast<uint64_t>(iv_sec), static_cast<uint64_t>(iv_nsec));
+        if ((iv_sec != 0 || iv_nsec != 0) && interval == 0) interval = 1;
+        uint64_t old_left = 0, old_interval = 0;
+        const int64_t r = jikanwari_settime(*me->group, id, now, deadline, interval, &old_left, &old_interval, !absolute);
+        if (r == 0 && old_va != 0) {
+            int64_t *o = reinterpret_cast<int64_t *>(old_va);
+            o[0] = static_cast<int64_t>(old_interval / freq);
+            o[1] = static_cast<int64_t>(((old_interval % freq) * 1000000000ULL) / freq);
+            o[2] = static_cast<int64_t>(old_left / freq);
+            o[3] = static_cast<int64_t>(((old_left % freq) * 1000000000ULL) / freq);
+        }
+        frame[0] = static_cast<uint64_t>(r);
+        return;
+    }
+    case 108 /*timer_gettime*/: {
+        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-22); return; }
+        const int id = static_cast<int32_t>(frame[0]);
+        const uint64_t cur_va = frame[1];
+        if (!ensure_user_write(me, cur_va, 32)) { frame[0] = static_cast<uint64_t>(-14); return; }
+        const uint64_t freq = sleep_frequency();
+        uint64_t left = 0, interval = 0;
+        const int64_t r = jikanwari_gettime(*me->group, id, read_cntpct(), &left, &interval);
+        if (r == 0) {
+            int64_t *c = reinterpret_cast<int64_t *>(cur_va);
+            c[0] = static_cast<int64_t>(interval / freq);
+            c[1] = static_cast<int64_t>(((interval % freq) * 1000000000ULL) / freq);
+            c[2] = static_cast<int64_t>(left / freq);
+            c[3] = static_cast<int64_t>(((left % freq) * 1000000000ULL) / freq);
+        }
+        frame[0] = static_cast<uint64_t>(r);
+        return;
+    }
+    case 109 /*timer_getoverrun*/:
+        frame[0] = me == nullptr ? static_cast<uint64_t>(-22)
+                                 : static_cast<uint64_t>(jikanwari_overrun(*me->group, static_cast<int32_t>(frame[0])));
+        return;
+    case 111 /*timer_delete*/:
+        frame[0] = me == nullptr ? static_cast<uint64_t>(-22)
+                                 : static_cast<uint64_t>(jikanwari_delete(*me->group, static_cast<int32_t>(frame[0])));
+        return;
     case 142 /*reboot*/:
-        // CAP_SYS_BOOT(22): rebooting/powering off needs the capability. cap_eff
-        // defaults to ~0 so busybox halt/reboot (run as root) work -- only a
-        // process that dropped CAP_SYS_BOOT is denied (-EPERM).
-        if (me != nullptr && !(me->cap_eff & (1ull << 22))) { frame[0] = static_cast<uint64_t>(-1); return; }
-        // Clean shutdown (busybox halt/poweroff/reboot): flush the ext2 clean bit
-        // so the next mount sees a cleanly-unmounted FS. Index doesn't reset the
-        // machine here (the VM stops); this is just the clean-unmount marker --
-        // a power-off WITHOUT reboot() leaves the FS dirty (detected next boot).
-        if (ext2_mounted()) ext2_mark_clean();
-        frame[0] = 0;
+        frame[0] = static_cast<uint64_t>(linux_reboot(me, static_cast<uint32_t>(frame[0]), static_cast<uint32_t>(frame[1]), static_cast<uint32_t>(frame[2]), frame[3]));
         return;
     case 140 /*setpriority*/: {
-        // setpriority(which, who, prio). PRIO_PROCESS(0) + who 0/own-pid -> self.
-        // Store the nice (clamped -20..19); it is tracked + inherited but does not
-        // yet weight the round-robin pick (full CFS is the deferred XL piece).
-        const uint64_t which = frame[0], who = frame[1];
-        int32_t prio = static_cast<int32_t>(static_cast<int64_t>(frame[2]));
-        if (which != 0 /*PRIO_PROCESS*/ || me == nullptr) { frame[0] = 0; return; }
-        if (who != 0 && me->pid != static_cast<uint32_t>(who)) { frame[0] = 0; return; }
-        if (prio < -20) prio = -20; if (prio > 19) prio = 19;
-        // CAP_SYS_NICE(23): raising priority (a negative nice) needs the capability.
-        // cap_eff defaults ~0 so this only bites a process that dropped it; positive
-        // nice (lowering one's own priority) is always allowed.
-        if (prio < 0 && !(me->cap_eff & (1ull << 23))) { frame[0] = static_cast<uint64_t>(-1); return; } // -EPERM
-        me->nice_val = static_cast<int8_t>(prio);
-        frame[0] = 0;
+        // setpriority(which, who, prio): a process, a process group or a user's
+        // processes. Nobody's but one's own without CAP_SYS_NICE, and never upwards.
+        int32_t nice = static_cast<int32_t>(frame[2]);
+        nice = nice < -20 ? -20 : nice > 19 ? 19 : nice;
+        frame[0] = static_cast<uint64_t>(linux_priority(me, static_cast<uint32_t>(frame[0]), static_cast<uint32_t>(frame[1]),
+                                                        &nice));
         return;
     }
-    case 141 /*getpriority*/: {
-        // Returns 20 - nice so the raw value is non-negative (musl unwraps it back
-        // to the signed nice). Default nice 0 -> 20 -> getpriority() == 0.
-        const uint64_t which = frame[0], who = frame[1];
-        if (which != 0 || me == nullptr) { frame[0] = 20; return; }
-        if (who != 0 && me->pid != static_cast<uint32_t>(who)) { frame[0] = 20; return; }
-        frame[0] = static_cast<uint64_t>(20 - me->nice_val);
+    case 141 /*getpriority*/:
+        // 20 - nice, so that the answer is not negative (the C library turns it back); the
+        // highest priority among them.
+        frame[0] = static_cast<uint64_t>(linux_priority(me, static_cast<uint32_t>(frame[0]), static_cast<uint32_t>(frame[1]),
+                                                        nullptr));
         return;
-    }
-    case 120 /*sched_getscheduler*/:
-        // Report SCHED_OTHER(0) -- Index runs everything at the normal policy.
-        // (Was the shared stub which returned 0 too, but be explicit: a getter
-        // must report the policy, not just "succeed".)
-        frame[0] = 0;
+    case 118: case 119: case 120: case 121: case 122: case 123: case 125: case 126: case 127: case 274: case 275: // sched_*: [MeasureHeart]
+        frame[0] = static_cast<uint64_t>(esper_turn_call(me, frame[8], frame));
         return;
-    case 121 /*sched_getparam*/: {
-        // sched_getparam(pid, *param): param = { int sched_priority }. SCHED_OTHER
-        // has a static priority of 0. Write it so callers (thread pools querying
-        // their scheduling params) read a valid struct instead of garbage.
-        const uint64_t pv = frame[1];
-        if (pv != 0 && ensure_user(me, pv, 4)) {
-            *reinterpret_cast<int32_t *>(pv) = 0; // sched_priority = 0
-        }
-        frame[0] = 0;
+    case 436 /*close_range*/:
+        frame[0] = static_cast<uint64_t>(linux_close_range(me, static_cast<uint32_t>(frame[0]), static_cast<uint32_t>(frame[1]), static_cast<uint32_t>(frame[2])));
         return;
-    }
-    case 118 /*sched_setparam*/:
-    case 119 /*sched_setscheduler*/:
-    case 122 /*sched_setaffinity*/:
-    case 125 /*sched_get_priority_max*/:
-    case 126 /*sched_get_priority_min*/:
-        // Stubs: accept silently / return 0.  busybox getty/login probe these
-        // and don't actually rely on real behaviour at our scale. setaffinity
-        // is accepted (we don't pin EL0 threads to cores). SCHED_OTHER's
-        // priority range is [0,0], so get_priority_max/min = 0 is also correct.
-        frame[0] = 0;
-        return;
-    case 436 /*close_range*/: {
-        // close_range(first, last, flags): close every open fd in [first,last].
-        // glibc/musl closefrom() and modern runtimes use it to drop inherited
-        // fds in one call. flags (CLOSE_RANGE_CLOEXEC=4) -> mark cloexec instead
-        // of closing; CLOSE_RANGE_UNSHARE=2 is a no-op here (no fd-table sharing
-        // semantics to unshare). Was -ENOSYS.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        uint64_t first = frame[0];
-        uint64_t last = frame[1];
-        const uint64_t flags = frame[2];
-        if (first > last) { frame[0] = static_cast<uint64_t>(-22); return; } // -EINVAL
-        if (last >= kMaxFds) last = kMaxFds - 1;
-        const bool cloexec_only = (flags & 4u) != 0; // CLOSE_RANGE_CLOEXEC
-        for (uint64_t fd = first; fd <= last; ++fd) {
-            if (me->fds[fd].kind == FdKind::closed) continue;
-            if (cloexec_only) me->fds[fd].cloexec = true;
-            else linux_fd_close(me, static_cast<uint32_t>(fd));
-        }
-        frame[0] = 0;
-        return;
-    }
-    case 123 /*sched_getaffinity*/: {
-        // sched_getaffinity(pid, cpusetsize, mask): OpenSSL/sshd probe this for
-        // the online CPU count (musl's sysconf(_SC_NPROCESSORS_ONLN) too).
-        // Report the REAL booted core count -- the same source /proc/cpuinfo,
-        // /proc/stat and /sys/devices/system/cpu/online use -- so every surface
-        // a program can ask agrees. (Was a hardcoded 4-core mask.)
-        const uint64_t cpusetsize = frame[1];
-        const uint64_t mask_va = frame[2];
-        const uint64_t n = cpusetsize < 8 ? cpusetsize : 8;
-        if (mask_va != 0 && ensure_user(me, mask_va, n)) {
-            uint8_t *m = reinterpret_cast<uint8_t *>(mask_va);
-            uint32_t cores = misaka_network_online_cpus();
-            if (cores == 0) cores = 1;
-            if (cores > n * 8) cores = static_cast<uint32_t>(n * 8);
-            for (uint64_t i = 0; i < n; ++i) m[i] = 0;
-            for (uint32_t c = 0; c < cores; ++c) m[c / 8] |= static_cast<uint8_t>(1u << (c % 8));
-        }
-        frame[0] = static_cast<uint64_t>(n);
-        return;
-    }
-    case 158 /*getgroups*/:
-        // We don't track supplementary groups (just the primary gid). Report
-        // an empty supplementary group set, which is legal.
-        frame[0] = 0;
-        return;
-    case 159 /*setgroups*/:
-        // Privileged stub: accept (no enforcement); reject for non-crowley so
-        // glibc/musl don't get a false sense of having set anything.
-        if (me != nullptr && me->euid != 0) {
-            frame[0] = static_cast<uint64_t>(-1);
-        } else {
-            frame[0] = 0;
-        }
-        return;
-
     // ---- misc ---------------------------------------------------------
-    case 278 /*getrandom*/: {
-        const uint64_t buf = frame[0];
-        const uint64_t len = frame[1];
-        if (!ensure_user(me, buf, len)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        uint8_t *p = reinterpret_cast<uint8_t *>(buf);
-        // Fill from hw RNG in <=4 GiB chunks: random_vector_read takes a uint32
-        // count, so a single call with (uint32_t)len truncated a >=4 GiB request
-        // (leaving most of a huge buffer to the weak PRNG). Loop on a uint64 cursor.
-        uint64_t hw = 0;
-        while (hw < len) {
-            const uint64_t rem = len - hw;
-            const uint32_t chunk = rem > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(rem);
-            const uint32_t got = drivers::random_vector_read(p + hw, chunk);
-            hw += got;
-            if (got < chunk) break; // rng absent / short read -> PRNG fills the rest
-        }
-        if (hw == len) { frame[0] = len; return; }
-        // Fallback PRNG for the unfilled tail (virtio-rng absent or short read).
-        uint64_t s = read_cntpct();
-        for (uint64_t i = hw; i < len; ++i) {
-            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
-            p[i] = static_cast<uint8_t>(s >> 33);
-        }
-        frame[0] = len;
+    case 278 /*getrandom*/: { // (GRND_NONBLOCK 1, GRND_RANDOM 2, GRND_INSECURE 4: there is always enough, so they make no difference)
+        const uint32_t flags = static_cast<uint32_t>(frame[2]);
+        const Buffers to = one_buffer(frame[0], frame[1]);
+        const int64_t r = flags > 5 ? -22 : out_of_bounds(frame[0], to.total) ? -14 : give_random(me, to);
+        if (r != kFdParked) frame[0] = static_cast<uint64_t>(r);
         return;
     }
-    case 151 /*setfsuid*/: {
-        // setfsuid(uid): set the filesystem uid, return the PREVIOUS one (never
-        // fails -- an impermissible change is silently ignored). dpkg/apt drop fs
-        // privilege with this during install so extracted files get the right owner.
-        if (me == nullptr) { frame[0] = 0; return; }
-        const uint32_t old = me->fsuid_eff();
-        const uint32_t nv = static_cast<uint32_t>(frame[0]);
-        if (me->euid == 0 || nv == me->uid || nv == me->euid || nv == me->suid || nv == old)
-            me->fsuid = static_cast<int64_t>(nv);
-        frame[0] = old;
-        return;
-    }
-    case 152 /*setfsgid*/: {
-        if (me == nullptr) { frame[0] = 0; return; }
-        const uint32_t old = me->fsgid_eff();
-        const uint32_t nv = static_cast<uint32_t>(frame[0]);
-        if (me->euid == 0 || nv == me->gid || nv == me->egid || nv == me->sgid || nv == old)
-            me->fsgid = static_cast<int64_t>(nv);
-        frame[0] = old;
-        return;
-    }
-    case 90 /*capget*/: {
-        // capget(hdrp, datap). header {u32 version; int pid}; data is
-        // __user_cap_data_struct[2] -> {effective,permitted,inheritable} u32 each,
-        // [0]=low 32 bits, [1]=high 32 bits. A NULL data is a version probe.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t hdr = frame[0], data = frame[1];
-        if (hdr != 0 && ensure_user(me, hdr, 8)) {
-            uint32_t *h = reinterpret_cast<uint32_t *>(hdr);
-            if (h[0] == 0) h[0] = 0x20080522; // _LINUX_CAPABILITY_VERSION_3 (probe reply)
-        }
-        if (data != 0 && ensure_user(me, data, 24)) {
-            uint32_t *d = reinterpret_cast<uint32_t *>(data);
-            d[0] = static_cast<uint32_t>(me->cap_eff);  d[3] = static_cast<uint32_t>(me->cap_eff >> 32);
-            d[1] = static_cast<uint32_t>(me->cap_perm); d[4] = static_cast<uint32_t>(me->cap_perm >> 32);
-            d[2] = static_cast<uint32_t>(me->cap_inh);  d[5] = static_cast<uint32_t>(me->cap_inh >> 32);
-        }
-        frame[0] = 0;
-        return;
-    }
-    case 91 /*capset*/: {
-        // capset(hdrp, datap). Enforces Linux monotonic-narrowing so a dropped
-        // capability CANNOT be re-raised -- otherwise the cap_eff gates throughout
-        // this file are trivially bypassable (drop a cap -> gate denies -> capset it
-        // back, since cap_bnd stays ~0). Adding any permitted bit not already held,
-        // or any inheritable bit beyond old-permitted|inheritable, requires
-        // CAP_SETPCAP(8). Root/apt/sshd keep cap_eff ~0 (so they hold CAP_SETPCAP and
-        // are unaffected); only a process that narrowed its own set is held to it.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t data = frame[1];
-        if (data != 0 && ensure_user(me, data, 24)) {
-            const uint32_t *d = reinterpret_cast<const uint32_t *>(data);
-            const uint64_t neff  = static_cast<uint64_t>(d[0]) | (static_cast<uint64_t>(d[3]) << 32);
-            const uint64_t nperm = static_cast<uint64_t>(d[1]) | (static_cast<uint64_t>(d[4]) << 32);
-            const uint64_t ninh  = static_cast<uint64_t>(d[2]) | (static_cast<uint64_t>(d[5]) << 32);
-            const uint64_t old_perm = me->cap_perm;
-            const bool has_setpcap = (me->cap_eff & (1ull << 8)) != 0; // CAP_SETPCAP
-            if (((nperm & ~old_perm) != 0 || (ninh & ~(old_perm | me->cap_inh)) != 0) && !has_setpcap) {
-                frame[0] = static_cast<uint64_t>(-1); return; // -EPERM: can't widen without CAP_SETPCAP
+    case 116 /*syslog*/: {
+        // syslog(what, buffer, size): the kernel's messages, for dmesg.
+        const int32_t what = static_cast<int32_t>(frame[0]), size = static_cast<int32_t>(frame[2]);
+        const uint64_t to = frame[1];
+        const bool may = me != nullptr && ((me->cap_eff >> kCapSyslog | me->cap_eff >> kCapSysAdmin) & 1u) != 0;
+        if (what != 3 && what != 10 && !may) { frame[0] = static_cast<uint64_t>(-1); return; } // -EPERM
+        switch (what) {
+        case 0: case 1: frame[0] = 0; return; // (closed, opened)
+        case 3: case 4: {                      // the last `size` bytes since it was cleared; and clear it
+            if (to == 0 || size < 0) { frame[0] = static_cast<uint64_t>(-22); return; }
+            const uint64_t end = district::kmsg_total();
+            uint64_t at = end - district::kmsg_size();
+            const uint64_t cleared = __atomic_load_n(&g_kmsg_cleared, __ATOMIC_RELAXED);
+            if (at < cleared) at = cleared;
+            if (end - at > static_cast<uint64_t>(size)) at = end - static_cast<uint64_t>(size);
+            uint64_t done = 0;
+            while (at + done < end) {
+                char piece[256];
+                const uint64_t left = end - at - done, first = district::kmsg_total() - district::kmsg_size();
+                if (at + done < first) break; // (it was written over meanwhile)
+                const uint32_t n = district::kmsg_read(piece, left < sizeof(piece) ? static_cast<uint32_t>(left) : sizeof(piece), static_cast<uint32_t>(at + done - first));
+                if (n == 0) break;
+                if (!pr2_copy_to_user(me, to + done, piece, n)) { frame[0] = static_cast<uint64_t>(-14); return; }
+                done += n;
             }
-            me->cap_perm = nperm & me->cap_bnd;
-            me->cap_eff  = neff & me->cap_perm; // effective must be a subset of permitted
-            me->cap_inh  = ninh & me->cap_bnd;
+            if (what == 4) __atomic_store_n(&g_kmsg_cleared, end, __ATOMIC_RELAXED);
+            frame[0] = done;
+            return;
         }
-        frame[0] = 0;
-        return;
-    }
-    case 194 /*shmget*/: {
-        // shmget(key, size, shmflg) -> a shm segment id. IPC_CREAT(0x200) makes a
-        // new one; key 0 (IPC_PRIVATE) is always new. The returned id is used by
-        // shmat to map the segment. Backed by the shm pool (pr2_shm_*).
-        const int key = static_cast<int>(static_cast<int32_t>(frame[0]));
-        const uint64_t size = frame[1];
-        const uint64_t shmflg = frame[2];
-        const bool create = (shmflg & 0x200 /*IPC_CREAT*/) != 0 || key == 0;
-        const int seg = pr2_shm_get(key, size, create, me != nullptr ? me->ipc_ns : 0);
-        frame[0] = (seg >= 0) ? static_cast<uint64_t>(seg) : static_cast<uint64_t>(-2); // -ENOENT
-        return;
-    }
-    case 196 /*shmat*/: {
-        // shmat(shmid, shmaddr, shmflg) -> map the segment into the address space
-        // as a Shared VMA (writable + shared with every other attacher). Returns
-        // the mapped address. SHM_RDONLY(0x1000) maps read-only.
-        if (me == nullptr || me->mm == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int seg = static_cast<int>(static_cast<int32_t>(frame[0]));
-        const uint64_t shmaddr = frame[1];
-        const uint64_t shmflg = frame[2];
-        const uint64_t base_pa = pr2_shm_base_pa(seg);
-        const uint64_t size = pr2_shm_size(seg);
-        if (base_pa == 0 || size == 0) { frame[0] = static_cast<uint64_t>(-22); return; } // -EINVAL
-        const uint64_t at = (shmaddr != 0) ? (shmaddr & ~uint64_t(0xFFF)) : me->mm->mmap_next;
-        uint8_t vprot = kVmaProtR;
-        if (!(shmflg & 0x1000 /*SHM_RDONLY*/)) vprot |= kVmaProtW;
-        if (!pr2_add_vma(me, at, at + size, vprot, static_cast<uint8_t>(VmaKind::Shared), nullptr, base_pa, 0, 0)) {
-            frame[0] = static_cast<uint64_t>(-12); return; // -ENOMEM
+        case 5:
+            __atomic_store_n(&g_kmsg_cleared, district::kmsg_total(), __ATOMIC_RELAXED);
+            frame[0] = 0;
+            return;
+        case 9: frame[0] = district::kmsg_size(); return;
+        case 10: frame[0] = district::kKmsgSize; return;
+        default: // (2, waiting for more, and what the console shows: there is no such thing here)
+            frame[0] = static_cast<uint64_t>(-22);
+            return;
         }
-        pr2_shm_attach(seg);
-        if (at + size > me->mm->mmap_next) me->mm->mmap_next = at + size;
-        frame[0] = at;
+    }
+    // [Exterior] System V: shared memory, and semaphores and messages.
+    case 194 /*shmget*/: case 195 /*shmctl*/: case 196 /*shmat*/: case 197 /*shmdt*/:
+        exterior_shm(me, frame);
         return;
-    }
-    case 197 /*shmdt*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        pr2_shm_detach_at(me, frame[0]); // detach the segment + remove the VMA at addr
-        frame[0] = 0;
+    case 186 /*msgget*/: case 187 /*msgctl*/: case 188 /*msgrcv*/: case 189 /*msgsnd*/:
+    case 190 /*semget*/: case 191 /*semctl*/: case 192 /*semtimedop*/: case 193 /*semop*/:
+        exterior_ipc(esper_running_index(), me, frame);
         return;
-    }
-    case 195 /*shmctl*/: {
-        const int seg = static_cast<int>(static_cast<int32_t>(frame[0]));
-        const uint64_t cmd = frame[1];
-        const uint64_t buf = frame[2];
-        if (cmd == 0 /*IPC_RMID*/) { pr2_shm_rmid(seg); frame[0] = 0; return; }
-        if (cmd == 2 /*IPC_STAT*/) {
-            const uint64_t size = pr2_shm_size(seg);
-            if (size == 0) { frame[0] = static_cast<uint64_t>(-22); return; } // -EINVAL
-            if (buf != 0 && ensure_user(me, buf, 56)) {
-                uint8_t *b = reinterpret_cast<uint8_t *>(buf);
-                for (uint32_t i = 0; i < 56; ++i) b[i] = 0;
-                *reinterpret_cast<uint64_t *>(b + 48) = size; // shm_segsz (after ipc_perm)
-            }
-            frame[0] = 0; return;
-        }
-        frame[0] = 0; return; // IPC_SET / others: accept (no per-seg metadata tracked)
-    }
-    case 279 /*memfd_create*/: {
-        // memfd_create(name, flags) -> an fd to an anonymous file. Index backs it
-        // with a uniquely-named tmpfs file under /tmp: the program uses the fd
-        // (read/write/ftruncate/mmap all work via the tmpfs path), and only
-        // /proc/<pid>/fd shows the name. MFD_CLOEXEC/MFD_ALLOW_SEALING flags are
-        // accepted but sealing is not enforced. (NOTE: true MAP_SHARED cross-
-        // process sharing of the mapping is a separate gap; fd-passing works.)
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        char nm[48] = {};
-        copy_user_cstr(me, frame[0], nm, sizeof(nm));
-        static uint64_t s_memfd_ctr = 0;
-        const uint64_t id = ++s_memfd_ctr;
-        char path[96]; uint32_t o = 0;
-        for (const char *c = "/tmp/memfd:"; *c; ++c) path[o++] = *c;
-        for (const char *c = nm; *c && o < 70; ++c) path[o++] = (*c == '/') ? '_' : *c;
-        path[o++] = '.';
-        char dg[20]; uint32_t n = 0; uint64_t v = id;
-        if (v == 0) dg[n++] = '0'; else while (v) { dg[n++] = static_cast<char>('0' + (v % 10)); v /= 10; }
-        while (n--) path[o++] = dg[n];
-        path[o] = 0;
-        const int fd = linux_file_open_ex(me, path, /*create=*/true, /*trunc=*/true, /*writable=*/true);
-        frame[0] = (fd >= 0) ? static_cast<uint64_t>(fd) : static_cast<uint64_t>(-24);
+    case 279 /*memfd_create*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_memfd(me, frame[0], static_cast<uint32_t>(frame[1])));
         return;
-    }
     case 113 /*clock_gettime*/: {
-        const uint64_t clk_id = frame[0];
+        const int32_t clk_id = static_cast<int32_t>(frame[0]);
         const uint64_t ts_va = frame[1];
-        if (!ensure_user(me, ts_va, 16)) { frame[0] = static_cast<uint64_t>(-14); return; }
+        CpuClock cpu;
+        if (me == nullptr || (is_cpu_clock(clk_id) ? !cpu_clock(me, clk_id, true, &cpu) : clk_id == 10 || clk_id > 11)) {
+            frame[0] = static_cast<uint64_t>(-22); return; // -EINVAL: no such clock
+        }
+        if (!ensure_user_write(me, ts_va, 16)) { frame[0] = static_cast<uint64_t>(-14); return; }
         int64_t *ts = reinterpret_cast<int64_t *>(ts_va);
-        if (clk_id == 0 /*CLOCK_REALTIME*/ || clk_id == 5 /*CLOCK_REALTIME_COARSE*/) {
+        if (is_cpu_clock(clk_id)) { // [SystemScan]
+            uint64_t used = 0;
+            const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+            const bool there = scan_clock_locked(cpu, &used);
+            anti_skill_unlock_irqrestore(g_esper_lock, flags);
+            if (!there) { frame[0] = static_cast<uint64_t>(-22); return; }
+            const uint64_t ns = scan_ns(used);
+            ts[0] = static_cast<int64_t>(ns / 1000000000u);
+            ts[1] = static_cast<int64_t>(ns % 1000000000u);
+        } else if (clk_id == 0 /*CLOCK_REALTIME*/ || clk_id == 5 /*CLOCK_REALTIME_COARSE*/ ||
+                   clk_id == 8 /*CLOCK_REALTIME_ALARM*/ || clk_id == 11 /*CLOCK_TAI*/) {
             uint64_t sec = 0, nsec = 0;
             idol_theory_epoch_nanos(&sec, &nsec);
-            ts[0] = static_cast<int64_t>(sec) + g_wall_offset_sec; // settimeofday offset
+            ts[0] = static_cast<int64_t>(sec) + wall_offset_seconds(); // settimeofday offset
             ts[1] = static_cast<int64_t>(nsec);
         } else {
-            // CLOCK_MONOTONIC / MONOTONIC_COARSE / RAW: CNTPCT derived seconds.
+            // CLOCK_MONOTONIC / MONOTONIC_COARSE / RAW: CNTVCT derived seconds.
             const uint64_t cnt = read_cntpct();
             uint64_t freq = 1;
             asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
             if (freq == 0) freq = 62500000;
             ts[0] = static_cast<int64_t>(cnt / freq);
             ts[1] = static_cast<int64_t>(((cnt % freq) * 1000000000ULL) / freq);
-            // Time namespace (CLONE_NEWTIME): MONOTONIC(1)/BOOTTIME(7) are offset.
-            if ((clk_id == 1 || clk_id == 7) && me != nullptr && me->time_ns > 0 && me->time_ns < 64)
-                ts[0] += g_timens_mono_sec[me->time_ns];
+            // Time namespace: monotonic, boottime and boottime alarm share the offset.
+            if ((clk_id == 1 || clk_id == 7 || clk_id == 9) && me != nullptr) ts[0] += me->time_shift;
         }
         frame[0] = 0;
         return;
@@ -5707,15 +7410,21 @@ void linux_syscall_dispatch(uint64_t *frame) {
         // Resolution probe. HotSpot's os::Linux::clock_init() calls this for
         // CLOCK_MONOTONIC; an ENOSYS made it warn "No monotonic clock available"
         // and fall back to gettimeofday. Report the real granularity: ~1 ns for
-        // the RTC-derived realtime clock, the CNTPCT period (~16 ns @ 62.5 MHz)
+        // the RTC-derived realtime clock, the CNTVCT period (~16 ns @ 62.5 MHz)
         // for the monotonic clock.
-        const uint64_t clk_id = frame[0];
+        const int32_t clk_id = static_cast<int32_t>(frame[0]);
         const uint64_t ts_va = frame[1];
+        CpuClock cpu;
+        if (me == nullptr || (is_cpu_clock(clk_id) ? !cpu_clock(me, clk_id, false, &cpu) : clk_id == 10 || clk_id > 11)) {
+            frame[0] = static_cast<uint64_t>(-22); return; // -EINVAL: no such clock
+        }
         if (ts_va != 0) {
-            if (!ensure_user(me, ts_va, 16)) { frame[0] = static_cast<uint64_t>(-14); return; }
+            if (!ensure_user_write(me, ts_va, 16)) { frame[0] = static_cast<uint64_t>(-14); return; }
             int64_t *ts = reinterpret_cast<int64_t *>(ts_va);
             ts[0] = 0;
-            if (clk_id == 0 /*REALTIME*/ || clk_id == 5 /*REALTIME_COARSE*/) {
+            if (is_cpu_clock(clk_id)) { // (Linux posix_cpu_clock_getres())
+                ts[1] = clk_id >= 0 || (clk_id & 3) == 2 ? 1 : 10000000;
+            } else if (clk_id == 0 /*REALTIME*/ || clk_id == 5 /*REALTIME_COARSE*/) {
                 ts[1] = 1; // 1 ns
             } else {
                 uint64_t freq = 0; asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
@@ -5729,11 +7438,12 @@ void linux_syscall_dispatch(uint64_t *frame) {
     }
     case 169 /*gettimeofday*/: {
         const uint64_t tv_va = frame[0];
-        if (tv_va != 0 && ensure_user(me, tv_va, 16)) {
+        if (tv_va != 0) {
+            if (!ensure_user_write(me, tv_va, 16)) { frame[0] = static_cast<uint64_t>(-14); return; }
             uint64_t sec = 0, nsec = 0;
             idol_theory_epoch_nanos(&sec, &nsec);
             int64_t *tv = reinterpret_cast<int64_t *>(tv_va);
-            tv[0] = static_cast<int64_t>(sec) + g_wall_offset_sec; // settimeofday offset
+            tv[0] = static_cast<int64_t>(sec) + wall_offset_seconds(); // settimeofday offset
             tv[1] = static_cast<int64_t>(nsec / 1000); // tv_usec
         }
         frame[0] = 0;
@@ -5744,14 +7454,34 @@ void linux_syscall_dispatch(uint64_t *frame) {
         // CAP_SYS_TIME(25): adjust the wall clock by storing an offset so a later
         // gettimeofday/clock_gettime(REALTIME) reads back the requested time. Second
         // granularity. clock_settime ignores non-REALTIME clocks (MONOTONIC is fixed).
+        if (nr == 112 && frame[0] != 0) { // only CLOCK_REALTIME can be set
+            CpuClock cpu;
+            const int32_t clk_id = static_cast<int32_t>(frame[0]);
+            const bool known = me != nullptr && is_cpu_clock(clk_id) && cpu_clock(me, clk_id, false, &cpu);
+            frame[0] = static_cast<uint64_t>(known ? -1 : -22);
+            return;
+        }
         if (me != nullptr && !(me->cap_eff & (1ull << 25))) { frame[0] = static_cast<uint64_t>(-1); return; } // -EPERM
         const uint64_t tv_va = (nr == 112) ? frame[1] : frame[0]; // clock_settime(clk, ts) vs settimeofday(tv, tz)
-        if (nr == 112 && frame[0] != 0 /*CLOCK_REALTIME*/) { frame[0] = 0; return; } // only REALTIME is settable
         if (tv_va != 0 && ensure_user(me, tv_va, 16)) {
             const int64_t want_sec = reinterpret_cast<const int64_t *>(tv_va)[0];
             uint64_t sec = 0, nsec = 0;
             idol_theory_epoch_nanos(&sec, &nsec);
-            g_wall_offset_sec = want_sec - static_cast<int64_t>(sec); // so the clock now reads want_sec
+            // (One after the other with whoever sets a timer at this moment. It tells those whose
+            // timers this is about.)
+            timerfd_set_wall_offset(g_wall_offset_sec, static_cast<int64_t>(
+                static_cast<uint64_t>(want_sec) - sec));
+            const uint64_t lock_flags = anti_skill_lock_irqsave(g_esper_lock);
+            // Whoever sleeps, or waits at a futex, until this clock shows a certain time follows it, also
+            // into the past. (Whoever is awake at the moment, or has been stopped, works it out again
+            // before lying down.) A sleep of a certain length is not touched.
+            for (Esper *e = esper_next_locked(0); e != nullptr; e = esper_next_locked(e->slot + 1)) {
+                if (e->state != EsperState::waiting || !e->svc.wall.on) continue;
+                if (e->ipc_wait_kind != Esper::IpcWaitKind::Sleep && e->ipc_wait_kind != Esper::IpcWaitKind::Futex) continue;
+                esper_sleep_until_locked(*e, linux_absolute_counter_deadline(e, 0, e->svc.wall.sec, e->svc.wall.nsec));
+                esper_deadline_armed_locked(e->wake_cntpct);
+            }
+            anti_skill_unlock_irqrestore(g_esper_lock, lock_flags);
         }
         frame[0] = 0;
         return;
@@ -5760,7 +7490,7 @@ void linux_syscall_dispatch(uint64_t *frame) {
         // struct utsname has 6 fields of 65 bytes: sysname, nodename, release,
         // version, machine, domainname.
         const uint64_t va = frame[0];
-        if (!ensure_user(me, va, 6 * 65)) { frame[0] = static_cast<uint64_t>(-14); return; }
+        if (!ensure_user_write(me, va, 6 * 65)) { frame[0] = static_cast<uint64_t>(-14); return; }
         char *u = reinterpret_cast<char *>(va);
         for (uint32_t i = 0; i < 6 * 65; ++i) u[i] = 0;
         // This is the LINUX-ABI uname; anything that reaches it is a Linux binary,
@@ -5772,7 +7502,8 @@ void linux_syscall_dispatch(uint64_t *frame) {
         // nodename/domainname come from the caller's UTS namespace (settable via
         // sethostname + isolated by unshare(CLONE_NEWUTS)); the rest are constant.
         const UtsNs *ns = uts_of(me);
-        const char *fields[6] = {"Linux", ns->nodename, "5.0.0-Index", "#1", "aarch64", ns->domainname};
+        const char *const release = (me->persona & kUname26) != 0 ? "2.6.60-Index" : "5.0.0-Index";
+        const char *fields[6] = {"Linux", ns->nodename, release, "#1", "aarch64", ns->domainname};
         for (uint32_t f = 0; f < 6; ++f) {
             const char *s = fields[f];
             char *d = u + f * 65;
@@ -5790,534 +7521,155 @@ void linux_syscall_dispatch(uint64_t *frame) {
         // cap_eff defaults ~0 so the boot path / container setup is unaffected.
         if (!(me->cap_eff & (1ull << 21))) { frame[0] = static_cast<uint64_t>(-1); return; } // -EPERM
         const uint64_t name_va = frame[0];
-        uint64_t len = frame[1];
-        if (len > 64) len = 64;
-        if (name_va == 0 || !ensure_user(me, name_va, len)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        UtsNs *ns = uts_of(me);
-        char *dst = (nr == 161) ? ns->nodename : ns->domainname;
-        const char *src = reinterpret_cast<const char *>(name_va);
-        uint32_t i = 0; for (; i < len; ++i) dst[i] = src[i]; dst[i] = 0;
+        const uint64_t len = frame[1];
+        char name[64];
+        if (len > sizeof(name)) { frame[0] = static_cast<uint64_t>(-22); return; } // -EINVAL (it used to be cut)
+        if (len != 0 && !pr2_copy_from_user(me, name_va, name, len)) { frame[0] = static_cast<uint64_t>(-14); return; }
+        linux_uts_rename(me->uts_ns, nr == 162, name, static_cast<uint32_t>(len));
         frame[0] = 0;
         return;
     }
     case 97 /*unshare*/: {
-        // unshare(flags): detach the caller from shared namespaces. CLONE_NEWUTS
-        // (0x04000000) -> a private hostname/domainname namespace. Other namespace
-        // flags (NEWNS/NEWPID/NEWNET/...) are accepted as no-ops for now (Index has
-        // no mount/pid/net namespaces yet) so callers that unshare a set don't fail.
+        // unshare(flags): namespaces of the caller's own (linux_new_namespaces), and what it
+        // has shared with others so far: the working directory and the root, what is open. A
+        // new cgroup namespace is taken and not done.
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-22); return; }
         const uint64_t flags = frame[0];
-        if (flags & 0x04000000u /*CLONE_NEWUTS*/) {
-            if (!uts_unshare(me)) { frame[0] = static_cast<uint64_t>(-12); return; } // -ENOMEM
+        if ((flags & ~0x7E070F80ull) != 0) { frame[0] = static_cast<uint64_t>(-22); return; } // -EINVAL
+        // SECURITY: creating a namespace is privileged on Linux (CAP_SYS_ADMIN)
+        // for every kind EXCEPT CLONE_NEWUSER, which is deliberately allowed
+        // unprivileged (that is what makes rootless containers possible, and
+        // metamorphose_apart() grants no real privilege). Without this gate a
+        // process that had dropped all capabilities could still mint fresh
+        // net/pid/mount/ipc namespaces.
+        {
+            constexpr uint64_t kPrivNsFlags =
+                0x04000000u /*NEWUTS*/ | 0x08000000u /*NEWIPC*/ |
+                0x20000000u /*NEWPID*/ | 0x40000000u /*NEWNET*/ |
+                0x00020000u /*NEWNS*/  | 0x00000080u /*NEWTIME*/ | 0x02000000u /*NEWCGROUP*/;
+            if ((flags & kPrivNsFlags) != 0 && !(me->cap_eff & (1ull << 21))) {
+                frame[0] = static_cast<uint64_t>(-1); return; // -EPERM
+            }
         }
-        if (flags & 0x10000000u /*CLONE_NEWUSER*/) {
-            if (!userns_unshare(me)) { frame[0] = static_cast<uint64_t>(-12); return; } // -ENOMEM
-        }
-        if (flags & 0x00020000u /*CLONE_NEWNS*/) {
-            // New mount namespace: a unique id. Copy the caller's current mounts
-            // into it (sharing the tmpfs roots) so the new ns starts with the
-            // parent's view, then diverges -- subsequent mount/umount in the new ns
-            // are private to it (invisible to the parent and vice versa).
-            static int g_next_mount_ns = 0;
-            const int new_ns = ++g_next_mount_ns;
-            testament_clone_ns(me->mount_ns, new_ns);
-            me->mount_ns = new_ns;
-        }
-        if (flags & 0x20000000u /*CLONE_NEWPID*/) {
-            // unshare(CLONE_NEWPID) doesn't move the caller; the caller's NEXT
-            // fork becomes pid 1 of a fresh pid-ns (consumed in assign_pid_ns).
-            me->pid_ns_pending = true;
-        }
-        if (flags & 0x08000000u /*CLONE_NEWIPC*/) {
-            // New IPC namespace: SysV shm/sem/msg are scoped to it. The same shm
-            // key in the new ns is a distinct segment (pr2_shm_get filters by ipc_ns).
-            static int g_next_ipc_ns = 0;
-            me->ipc_ns = ++g_next_ipc_ns;
-        }
-        if (flags & 0x40000000u /*CLONE_NEWNET*/) {
-            // New network namespace: the caller's NEW sockets are tagged with it and
-            // are isolated (external/SLIRP traffic is net_ns 0 only). A fresh netns
-            // has no connectivity until veth is configured -- correct container behaviour.
-            static int g_next_net_ns = 0;
-            me->net_ns = ++g_next_net_ns;
-        }
-        if (flags & 0x00000080u /*CLONE_NEWTIME*/) {
-            // New time namespace: CLOCK_MONOTONIC/BOOTTIME are offset by what the
-            // caller then writes to /proc/self/timens_offsets (default 0).
-            static int g_next_time_ns = 0;
-            const int nn = ++g_next_time_ns;
-            if (nn < 64) me->time_ns = nn;
-        }
-        frame[0] = 0;
+        // (Nobody shares the working directory and the root across mount namespaces.)
+        int64_t no = (flags & (0x200u /*CLONE_FS*/ | 0x00020000u /*CLONE_NEWNS*/)) != 0 ? esper_fs_unshare(me) : 0;
+        if (no == 0 && (flags & 0x400u /*CLONE_FILES*/) != 0) no = esper_files_unshare(me);
+        if (no == 0) no = linux_new_namespaces(me, flags);
+        frame[0] = static_cast<uint64_t>(no);
         return;
     }
     case 268 /*setns*/: {
         // setns(fd, nstype): join the namespace referenced by an nsfd (from
-        // open("/proc/<pid>/ns/{uts,net}")). The nsfd's pipe_idx records which kind
-        // it is (0=uts, 1=net); nstype must be 0 ("any") or match that kind. This +
+        // open("/proc/<pid>/ns/<kind>")). The nsfd's pipe_idx records which kind
+        // it is (NsKind); nstype must be 0 ("any") or match that kind. This +
         // the /proc/<pid>/ns/* handle are the "enter an existing namespace" mechanism
         // (nsenter / docker exec), and the netns handle is what a veth's RTM_SETLINK
         // netns move will reference.
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        const uint64_t nstype = frame[1];
-        if (fd >= kMaxFds || me->fds[fd].kind != FdKind::nsfd) {
-            frame[0] = static_cast<uint64_t>(-22); return; // -EINVAL: not a namespace fd
+        // SECURITY (CRITICAL): joining an existing namespace is privileged --
+        // Linux requires CAP_SYS_ADMIN in the target ns's user namespace. With
+        // NO check at all, a process confined to its own netns could simply do
+        // open("/proc/1/ns/net") + setns() and step straight back out to the
+        // host namespace: full external connectivity and the host port space,
+        // i.e. the confinement is decorative. It worked for any uid and even
+        // after capset() dropped everything. The sibling privileged operations
+        // in this file already gate on CAP_SYS_ADMIN(21) -- mount and
+        // sethostname -- so match them. root keeps cap_eff=~0, so nothing that
+        // legitimately runs privileged is affected.
+        if (!(me->cap_eff & (1ull << 21))) { frame[0] = static_cast<uint64_t>(-1); return; } // -EPERM
+        const Genten *const file = file_of(me, frame);
+        if (file == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; } // -EBADF
+        const Genten &f = *file;
+        const uint32_t type = static_cast<uint32_t>(frame[1]);
+        static constexpr uint32_t kFlag[kNsKinds] = {0x04000000, 0x40000000, 0x10000000, 0x00020000, 0x20000000,
+                                                     0x08000000, 0x00000080, 0x02000000, 0x20000000, 0x00000080};
+        if (f.kind != FdKind::nsfd || (type != 0 && type != kFlag[f.pipe_idx])) {
+            frame[0] = static_cast<uint64_t>(-22); return; // -EINVAL
         }
-        const int ns_kind = me->fds[fd].pipe_idx; // 0=uts, 1=net
-        if (ns_kind == 1) { // net namespace
-            if (nstype != 0 && (nstype & 0x40000000u /*CLONE_NEWNET*/) == 0) {
-                frame[0] = static_cast<uint64_t>(-22); return; // -EINVAL
-            }
-            me->net_ns = me->fds[fd].sock_idx;
-        } else { // uts namespace (kind 0, and legacy nsfds)
-            if (nstype != 0 && (nstype & 0x04000000u /*CLONE_NEWUTS*/) == 0) {
-                frame[0] = static_cast<uint64_t>(-22); return; // -EINVAL
-            }
-            me->uts_ns = me->fds[fd].sock_idx;
+        if (f.pipe_idx == kNsNet) {
+            me->net_ns = f.sock_idx;
+        } else if (f.pipe_idx == kNsUts) {
+            me->uts_ns = f.sock_idx;
+        } else if (f.pipe_idx == kNsUser || linux_ns_of(*me, static_cast<uint32_t>(f.pipe_idx)) != f.sock_idx) {
+            // Nobody goes into one of the others here, unless they are in it already. (It used
+            // to be taken for a uts namespace of that number.)
+            frame[0] = static_cast<uint64_t>(-22); return;
         }
         frame[0] = 0;
         return;
     }
-    case 32 /*flock*/: {
-        // flock(fd, op): advisory whole-file lock. Index serializes all FS
-        // access under FsGuard (single-threaded disk path), so advisory locks
-        // are always uncontended -- accept as a no-op. openjdk's hsperfdata
-        // (perf data file) uses it; without it -version warned + skipped perf.
-        frame[0] = 0;
-        return;
-    }
+    case 32 /*flock*/:
     case 25 /*fcntl*/: {
-        // F_GETFD/F_SETFD track FD_CLOEXEC (sshd marks its listener/monitor/pty
-        // fds close-on-exec; execve drops them). F_GETFL/F_SETFL and the rest
-        // accept silently as before (we don't model the open-flag set).
-        const uint64_t fd = frame[0];
-        const uint64_t cmd = frame[1];
-        const uint64_t arg = frame[2];
-        if (me != nullptr && fd < kMaxFds && me->fds[fd].kind != FdKind::closed) {
-            if (cmd == 1 /*F_GETFD*/) {
-                frame[0] = me->fds[fd].cloexec ? 1u /*FD_CLOEXEC*/ : 0u;
-                return;
-            }
-            if (cmd == 2 /*F_SETFD*/) {
-                me->fds[fd].cloexec = (arg & 1u /*FD_CLOEXEC*/) != 0;
-                frame[0] = 0;
-                return;
-            }
-            if (cmd == 3 /*F_GETFL*/) {
-                // Report the access mode + O_NONBLOCK so a program that GETFLs,
-                // ORs O_NONBLOCK, and SETFLs (apt's method does exactly this on
-                // its pipes) round-trips correctly.
-                uint64_t fl = me->fds[fd].writable ? 2u /*O_RDWR*/ : 0u /*O_RDONLY*/;
-                if (me->fds[fd].nonblock) fl |= 0x800u; // O_NONBLOCK
-                frame[0] = fl;
-                return;
-            }
-            if (cmd == 4 /*F_SETFL*/) {
-                // Track O_NONBLOCK (was a silent no-op). Pipe read/write honour it
-                // -> -EAGAIN instead of parking, so a non-blocking select loop
-                // works (apt-get update's http method was stuck parked in read()
-                // on its command pipe because O_NONBLOCK was ignored).
-                me->fds[fd].nonblock = (arg & 0x800u /*O_NONBLOCK*/) != 0;
-                frame[0] = 0;
-                return;
-            }
-        }
-        if (cmd == 0 /*F_DUPFD*/ || cmd == 1030 /*F_DUPFD_CLOEXEC*/) {
-            // Real dup to the lowest free fd >= arg. The old stub returned 0,
-            // which made busybox ash (which relocates its script fd to a high
-            // number via F_DUPFD, then closes the original) read its script from
-            // fd 0 = the console -> interactive ppoll loop -> `sh file.sh` hung.
-            const int nfd = linux_dup_fd_from(me, static_cast<int>(fd), static_cast<int>(arg));
-            if (nfd >= 0) me->fds[nfd].cloexec = (cmd == 1030);
-            frame[0] = static_cast<uint64_t>(nfd);
-            return;
-        }
-        if (cmd == 5 /*F_GETLK*/ || cmd == 36 /*F_OFD_GETLK*/) {
-            // Index has no multi-holder file locks (single address space; F_SETLK
-            // always "succeeds"), so a GETLK query must report NO conflicting lock
-            // -- i.e. set l_type = F_UNLCK. The old fall-through left the caller's
-            // struct flock untouched, so a probe that passed F_WRLCK read it back
-            // and wrongly concluded the region was locked. struct flock on aarch64
-            // begins with a 16-bit l_type at offset 0.
-            const uint64_t lk = frame[2];
-            if (lk != 0 && ensure_user(me, lk, 2)) {
-                *reinterpret_cast<int16_t *>(lk) = 2; // F_UNLCK
-            }
-            frame[0] = 0;
-            return;
-        }
-        // NOTE: a closed/out-of-range fd here would ideally be -EBADF, but apt's
-        // SetCloseExec() calls fcntl(F_SETFD) defensively and treats EBADF as
-        // FATAL ("Could not set close on exec") -- so returning EBADF broke
-        // `apt update`. Keep the legacy silent-success for the fd cmds too until
-        // apt's fd handling is sorted (separate task). F_SETLK/F_SETLKW (6/7) and
-        // the OFD set variants land here and succeed -- correct for single-holder.
-        frame[0] = 0; // legacy silent success
+        const int64_t r = nr == 32 ? linux_flock(me, frame) : linux_fcntl(me, frame);
+        if (r != kFdParked) frame[0] = static_cast<uint64_t>(r);
         return;
     }
     case 261 /*prlimit64*/: {
-        // prlimit64(pid, resource, new_limit, old_limit). pid 0 = self. We
-        // only support self (multi-process rlimit lookup is a Phase H+ thing).
-        const uint64_t pid = frame[0];
-        const uint64_t res = frame[1];
-        const uint64_t new_va = frame[2];
-        const uint64_t old_va = frame[3];
-        Esper *target = me;
-        if (pid != 0 && (me == nullptr || me->pid != pid)) {
-            // Resolve by pid for other processes.
-            target = nullptr;
-            for (uint32_t i = 0; i < kMaxEspers; ++i) {
-                Esper *e = esper_at(i);
-                if (e != nullptr && e->pid == pid &&
-                    e->state != EsperState::free) { target = e; break; }
-            }
+        // prlimit64(pid, resource, new_limit, old_limit)
+        const uint64_t want_va = frame[2], had_va = frame[3];
+        Rlim want = {}, had = {};
+        if (want_va != 0 && !pr2_copy_from_user(me, want_va, &want, sizeof(want))) {
+            frame[0] = static_cast<uint64_t>(-14); return;
         }
-        if (target == nullptr || res >= 16) {
-            frame[0] = static_cast<uint64_t>(-3); // -ESRCH / -EINVAL
-            return;
-        }
-        if (old_va != 0 && ensure_user(me, old_va, 16)) {
-            uint64_t *o = reinterpret_cast<uint64_t *>(old_va);
-            o[0] = target->rlimits[res].cur;
-            o[1] = target->rlimits[res].max;
-        }
-        if (new_va != 0 && ensure_user(me, new_va, 16)) {
-            const uint64_t *n = reinterpret_cast<const uint64_t *>(new_va);
-            // Soft moves freely up to hard; raising the HARD limit needs
-            // CAP_SYS_RESOURCE(24) (POSIX -- an unprivileged process may only lower
-            // rlim_max). cap_eff defaults ~0 so root raises work; a dropped-cap
-            // process can only lower the ceiling. (The previous check here was
-            // inverted: it rejected *lowering* the hard limit for non-root.)
-            if (me != nullptr && n[1] > target->rlimits[res].max &&
-                !(me->cap_eff & (1ull << 24))) {
-                frame[0] = static_cast<uint64_t>(-1); // -EPERM
-                return;
-            }
-            target->rlimits[res].cur = n[0];
-            target->rlimits[res].max = n[1];
-        }
-        frame[0] = 0;
+        int64_t r = linux_rlimit(me, static_cast<uint32_t>(frame[0]), static_cast<uint32_t>(frame[1]), want_va != 0, want, &had);
+        if (r == 0 && had_va != 0 && !pr2_copy_to_user(me, had_va, &had, sizeof(had))) r = -14;
+        frame[0] = static_cast<uint64_t>(r);
         return;
     }
-    case 163 /*getrlimit*/: {
-        const uint64_t res = frame[0];
-        const uint64_t va = frame[1];
-        if (me == nullptr || res >= 16 || !ensure_user(me, va, 16)) {
-            frame[0] = static_cast<uint64_t>(-22);
-            return;
-        }
-        uint64_t *r = reinterpret_cast<uint64_t *>(va);
-        r[0] = me->rlimits[res].cur;
-        r[1] = me->rlimits[res].max;
-        frame[0] = 0;
-        return;
-    }
+    case 163 /*getrlimit*/:
     case 164 /*setrlimit*/: {
-        const uint64_t res = frame[0];
-        const uint64_t va = frame[1];
-        if (me == nullptr || res >= 16 || !ensure_user(me, va, 16)) {
-            frame[0] = static_cast<uint64_t>(-22);
-            return;
-        }
-        const uint64_t *r = reinterpret_cast<const uint64_t *>(va);
-        // CAP_SYS_RESOURCE(24): raising the HARD limit above its current value needs
-        // the capability (POSIX: an unprivileged process may only lower rlim_max).
-        // cap_eff defaults ~0 so normal raises by root work; a process that dropped
-        // CAP_SYS_RESOURCE can only lower the ceiling. cur is always settable <= max.
-        if (r[1] > me->rlimits[res].max && !(me->cap_eff & (1ull << 24))) {
-            frame[0] = static_cast<uint64_t>(-1); return; // -EPERM
-        }
-        me->rlimits[res].cur = r[0];
-        me->rlimits[res].max = r[1];
-        frame[0] = 0;
+        const bool set = frame[8] == 164;
+        Rlim limit = {}, had = {};
+        if (set && !pr2_copy_from_user(me, frame[1], &limit, sizeof(limit))) { frame[0] = static_cast<uint64_t>(-14); return; }
+        int64_t r = linux_rlimit(me, 0, static_cast<uint32_t>(frame[0]), set, limit, &had);
+        if (r == 0 && !set && !pr2_copy_to_user(me, frame[1], &had, sizeof(had))) r = -14;
+        frame[0] = static_cast<uint64_t>(r);
         return;
     }
     case 283 /*membarrier*/:
-        frame[0] = 0; // memory ordering is already strong enough on our model
+        frame[0] = static_cast<uint64_t>(linux_membarrier(me, static_cast<uint32_t>(frame[0]), static_cast<uint32_t>(frame[1])));
         return;
-    case 233 /*madvise*/:
-        frame[0] = 0; // advisory only; safe to ignore
+    case 73 /*ppoll*/: case 72 /*pselect6*/:
+    case 20 /*epoll_create1*/: case 21 /*epoll_ctl*/: case 22 /*epoll_pwait*/: case 441 /*epoll_pwait2*/:
+        if (me != nullptr) poll_call(me, frame); // [Kinuhata]
+        else frame[0] = static_cast<uint64_t>(-14);
         return;
-    case 73 /*ppoll*/: {
-        // Real poll: per-fd readiness; if nothing is ready, park until a producer
-        // wakes us. We never drain the NIC here -- doing so re-enters deliver_tcp
-        // on the poller's stack and races KEX byte assembly; the 100 Hz
-        // network_tick is the single RX drain site. pollfd = {int fd; short ev;
-        // short re}.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t ufds = frame[0];
-        const uint64_t nfds = frame[1];
-        const uint64_t tmo_va = frame[2];
-        if (nfds > 256) { frame[0] = static_cast<uint64_t>(-22); return; }
-        const int pidx = esper_running_index();
-        // ppoll's 4th arg is a sigmask applied for the wait's duration (Linux
-        // swaps it in atomically). A signal deliverable under THAT mask must
-        // interrupt the wait with -EINTR (checked each iteration below).
-        //
-        // Read the sigset ONCE, on the first entry of this ppoll (poll_armed is
-        // still false), and cache it; every park-replay then reuses the cache
-        // instead of re-prefaulting the user pointer. This mirrors Linux's
-        // set_user_sigmask (swap the mask in once for the syscall's lifetime).
-        // The old code re-read frame[3] on every replay: if a single prefault of
-        // the sigset pointer failed (SMP / demand-paging timing), eff_mask fell
-        // back to the process mask -- which BLOCKS SIGCHLD (sshd blocks it and
-        // relies on ppoll's sigset to unblock it) -- so that replay treated the
-        // pending SIGCHLD as masked, the reaper never ran, and logout hung. This
-        // was the Heisenbug: any extra console latency widened the window and
-        // hid it. Reading once, when sshd has just written the sigset and the
-        // stack page is definitely resident, removes the per-replay race.
-        uint64_t eff_mask;
-        if (me->poll_armed) {
-            eff_mask = me->poll_eff_mask; // replay: reuse the first-entry value
-        } else {
-            eff_mask = me->sig_mask;
-            if (frame[3] != 0 && ensure_user(me, frame[3], 8)) {
-                eff_mask = *reinterpret_cast<const uint64_t *>(frame[3]);
-            }
-            me->poll_eff_mask = eff_mask;
-        }
-        for (;;) {
-            // Snapshot the poll generation BEFORE scanning. Any producer that
-            // makes one of our fds ready after this point bumps g_poll_gen under
-            // g_esper_lock; the under-lock recheck below (poll_gen_changed) then
-            // catches it and we re-scan instead of sleeping through the wake.
-            // This closes the check-then-park lost-wakeup window that hung the
-            // SMP pty relay -- sshd polling {pty-master, TCP} while the shell
-            // wrote the prompt on another core, whose PtyMasterRead wake landed
-            // in the gap before sshd parked and was lost (the 100 Hz fallback
-            // only re-kicks PollWait from CPU0, so a poller parked on another
-            // core could sleep until the next NIC packet). All without the
-            // O(nfds) under-lock fd rescan that was tried and reverted for
-            // regressing KEX timing -- the recheck here is a single counter load.
-            const uint32_t gen0 = linux_poll_gen();
-            // A deliverable signal (unmasked by the ppoll sigmask) interrupts the
-            // wait with -EINTR and runs its handler -- this is how sshd's SIGCHLD
-            // reaper fires at logout. CHECK IT BEFORE the fd scan: an fd that is
-            // perpetually POLLHUP/POLLERR (e.g. the pty master once the shell's
-            // slave side closed -- 0x18 is always reported) keeps count>0 and
-            // would starve this check forever, so the SIGCHLD that should reap the
-            // exited shell never gets delivered and the ssh client hangs after
-            // `exit`. Mirrors deliver_sigint: set -EINTR, then enter the handler.
-            {
-                const uint64_t deliverable = me->sig_pending & ~eff_mask;
-                if (deliverable != 0) {
-                    const int sig = __builtin_ctzll(deliverable) + 1;
-                    frame[0] = static_cast<uint64_t>(-4); // -EINTR (saved in sigframe if delivered)
-                    if (linux_deliver_signal(me, sig, frame)) {
-                        me->poll_armed = false;
-                        return; // handler entered; ppoll yields -EINTR via sigreturn
-                    }
-                    // Delivery returned false. Restore the pollfd-array arg (we
-                    // tentatively set frame[0]=-EINTR). Only CONSUME the pending
-                    // bit for a genuine SIG_DFL/SIG_IGN; for an installed handler a
-                    // false means a TRANSIENT frame-build failure (pr2_write_user
-                    // could not fault in the user stack page under SMP) -- dropping
-                    // it here silently lost SIGCHLD and hung the ssh logout, so we
-                    // leave it pending to be redelivered on the next iteration.
-                    frame[0] = ufds;
-                    const uint64_t h = me->sig_handler[sig];
-                    if (h == 0 /*SIG_DFL*/ || h == 1 /*SIG_IGN*/) {
-                        sig_consume_pending(me, sig);
-                    }
-                }
-            }
-            uint64_t count = 0;
-            // ufds must be a real user pointer. Reject a wild/kernel value (>= the
-            // 39-bit user ceiling) so a corrupt arg skips the scan -- and the
-            // signal check above still runs -- instead of dereferencing it (the
-            // ufds=0xfffffffffffffffc EL1 data abort seen at logout).
-            if (ufds != 0 && nfds > 0 && nfds <= 4096 && ufds < 0x8000000000ULL &&
-                ensure_user(me, ufds, nfds * 8)) { // nfds bound: keep nfds*8 from overflowing
-                for (uint64_t i = 0; i < nfds; ++i) {
-                    const int fd = *reinterpret_cast<const int32_t *>(ufds + i*8);
-                    const int16_t ev = *reinterpret_cast<const int16_t *>(ufds + i*8 + 4);
-                    uint32_t re = linux_fd_revents(me, fd);
-                    re &= static_cast<uint32_t>(static_cast<uint16_t>(ev)) | 0x18u;
-                    *reinterpret_cast<int16_t *>(ufds + i*8 + 6) = static_cast<int16_t>(re);
-                    if (re != 0) ++count;
-                }
-            }
-            if (count > 0) { me->poll_armed = false; frame[0] = count; return; }
-            // Arm the timeout once; it must survive park-replays (each wake re-runs
-            // this syscall from the top, so a local deadline would reset every tick).
-            if (!me->poll_armed) {
-                me->poll_armed = true;
-                if (tmo_va == 0 || !ensure_user(me, tmo_va, 16)) {
-                    me->poll_deadline = 0; // infinite
-                } else {
-                    const uint64_t sec  = *reinterpret_cast<const uint64_t *>(tmo_va);
-                    const uint64_t nsec = *reinterpret_cast<const uint64_t *>(tmo_va + 8);
-                    me->poll_deadline = last_order_ticks() + sec * 100 + nsec / 10000000 + 1;
-                }
-            }
-            if (me->poll_deadline != 0 && last_order_ticks() >= me->poll_deadline) {
-                me->poll_armed = false; frame[0] = 0; return; // timed out
-            }
-            if (pidx < 0) { me->poll_armed = false; frame[0] = 0; return; } // no one else runnable
-            // Park ONLY if no producer fired since gen0 AND no signal deliverable
-            // under eff_mask is pending (both re-checked under the same
-            // g_esper_lock every waker / signal sender takes -> park-vs-wake and
-            // park-vs-signal are atomic). If a producer fired or a signal arrived
-            // in the check-then-park window, ipc_park_unless_ready returns false
-            // and we loop to re-scan / re-run the signal-check, never sleeping
-            // through it. Passing eff_mask (not the process mask) is essential:
-            // sshd blocks SIGCHLD in its process mask but ppoll's sigset unblocks
-            // it, so only eff_mask correctly says "SIGCHLD must abort this park".
-            if (ipc_park_unless_ready(pidx, Esper::IpcWaitKind::PollWait,
-                                      static_cast<int>(gen0), frame,
-                                      poll_gen_changed, eff_mask)) {
-                return; // parked; svc replays the ppoll on wake
-            }
-            // gen changed in the park window -> re-scan (loop).
-        }
-    }
-    case 72 /*pselect6*/: {
-        // Real select, mirroring ppoll's per-fd readiness + park. The old stub
-        // returned nfds claiming EVERY fd ready without checking or blocking;
-        // apt's method IPC (apt-get <-> /usr/lib/apt/methods/http over pipes)
-        // then read an empty pipe and blocked forever -> apt-get update hung
-        // (deadlock). select<->poll mapping (Linux do_select): readable =
-        // POLLIN|POLLHUP|POLLERR, writable = POLLOUT|POLLERR, except = POLLPRI.
-        // Args: nfds, readfds, writefds, exceptfds, timeout(timespec), sigmask
-        // {const sigset_t*, size_t}.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t a0_nfds = frame[0];
-        const uint64_t nfds = a0_nfds;
-        const uint64_t rfds_va = frame[1];
-        const uint64_t wfds_va = frame[2];
-        const uint64_t efds_va = frame[3];
-        const uint64_t tmo_va = frame[4];
-        const uint64_t sigarg_va = frame[5];
-        if (nfds > 1024) { frame[0] = static_cast<uint64_t>(-22); return; } // FD_SETSIZE
-        const uint64_t words = (nfds + 63) / 64; // <= 16
-        const int pidx = esper_running_index();
-        constexpr uint32_t kPIN = 0x1, kPRI = 0x2, kPOUT = 0x4, kPERR = 0x8, kPHUP = 0x10;
-        // sigmask once on first entry (see ppoll's rationale); 6th arg is a
-        // {sigset_t *ss; size_t} struct, not the sigset directly.
-        uint64_t eff_mask;
-        if (me->poll_armed) {
-            eff_mask = me->poll_eff_mask;
-        } else {
-            eff_mask = me->sig_mask;
-            if (sigarg_va != 0 && ensure_user(me, sigarg_va, 8)) {
-                const uint64_t ss = *reinterpret_cast<const uint64_t *>(sigarg_va);
-                if (ss != 0 && ensure_user(me, ss, 8)) eff_mask = *reinterpret_cast<const uint64_t *>(ss);
-            }
-            me->poll_eff_mask = eff_mask;
-        }
-        auto fdset_ok = [&](uint64_t va) -> bool {
-            return va == 0 || (va < 0x8000000000ULL && ensure_user(me, va, words * 8));
-        };
-        const bool ptrs_ok = fdset_ok(rfds_va) && fdset_ok(wfds_va) && fdset_ok(efds_va);
-        for (;;) {
-            const uint32_t gen0 = linux_poll_gen();
-            { // deliverable signal interrupts the wait (mirror ppoll)
-                const uint64_t deliverable = me->sig_pending & ~eff_mask;
-                if (deliverable != 0) {
-                    const int sig = __builtin_ctzll(deliverable) + 1;
-                    frame[0] = static_cast<uint64_t>(-4); // -EINTR
-                    if (linux_deliver_signal(me, sig, frame)) { me->poll_armed = false; return; }
-                    frame[0] = a0_nfds; // restore the arg for replay
-                    const uint64_t h = me->sig_handler[sig];
-                    if (h == 0 || h == 1) sig_consume_pending(me, sig);
-                }
-            }
-            uint64_t rout[16] = {0}, wout[16] = {0}, eout[16] = {0};
-            uint64_t count = 0;
-            if (ptrs_ok) {
-                for (uint64_t fd = 0; fd < nfds; ++fd) {
-                    const uint64_t w = fd >> 6, b = 1ULL << (fd & 63);
-                    const bool wr = rfds_va != 0 && (reinterpret_cast<const uint64_t *>(rfds_va)[w] & b);
-                    const bool ww = wfds_va != 0 && (reinterpret_cast<const uint64_t *>(wfds_va)[w] & b);
-                    const bool we = efds_va != 0 && (reinterpret_cast<const uint64_t *>(efds_va)[w] & b);
-                    if (!wr && !ww && !we) continue;
-                    const uint32_t re = linux_fd_revents(me, static_cast<int>(fd));
-                    if (wr && (re & (kPIN | kPHUP | kPERR))) { rout[w] |= b; ++count; }
-                    if (ww && (re & (kPOUT | kPERR)))        { wout[w] |= b; ++count; }
-                    if (we && (re & kPRI))                   { eout[w] |= b; ++count; }
-                }
-            }
-            if (count > 0) {
-                for (uint64_t w = 0; w < words; ++w) {
-                    if (rfds_va) reinterpret_cast<uint64_t *>(rfds_va)[w] = rout[w];
-                    if (wfds_va) reinterpret_cast<uint64_t *>(wfds_va)[w] = wout[w];
-                    if (efds_va) reinterpret_cast<uint64_t *>(efds_va)[w] = eout[w];
-                }
-                me->poll_armed = false; frame[0] = count; return;
-            }
-            if (!me->poll_armed) {
-                me->poll_armed = true;
-                if (tmo_va == 0 || !ensure_user(me, tmo_va, 16)) {
-                    me->poll_deadline = 0; // infinite
-                } else {
-                    const uint64_t sec  = *reinterpret_cast<const uint64_t *>(tmo_va);
-                    const uint64_t nsec = *reinterpret_cast<const uint64_t *>(tmo_va + 8);
-                    me->poll_deadline = last_order_ticks() + sec * 100 + nsec / 10000000 + 1;
-                }
-            }
-            if (me->poll_deadline != 0 && last_order_ticks() >= me->poll_deadline) {
-                for (uint64_t w = 0; w < words; ++w) { // timeout: zero the sets
-                    if (rfds_va) reinterpret_cast<uint64_t *>(rfds_va)[w] = 0;
-                    if (wfds_va) reinterpret_cast<uint64_t *>(wfds_va)[w] = 0;
-                    if (efds_va) reinterpret_cast<uint64_t *>(efds_va)[w] = 0;
-                }
-                me->poll_armed = false; frame[0] = 0; return;
-            }
-            if (pidx < 0) { me->poll_armed = false; frame[0] = 0; return; }
-            if (ipc_park_unless_ready(pidx, Esper::IpcWaitKind::PollWait,
-                                      static_cast<int>(gen0), frame,
-                                      poll_gen_changed, eff_mask)) {
-                return; // parked; svc replays pselect6 on wake
-            }
-        }
-    }
     case 71 /*sendfile*/: {
-        // No fast-path: tell the caller it's not supported so musl falls
-        // through to its read/write copy. busybox cat tries sendfile first.
-        frame[0] = static_cast<uint64_t>(-38); // -ENOSYS, but quiet
+        bool hit_limit = false;
+        const int64_t r = linux_sendfile(me, frame, &hit_limit);
+        if (r == kFdParked) return;
+        frame[0] = static_cast<uint64_t>(r);
+        if (r == -27 && hit_limit) linux_raise_sigxfsz(me);
         return;
     }
     case 124 /*sched_yield*/:
-        // Cooperative yield. The 100 Hz timer tick does the real preemption
-        // (esper_preempt); a plain YIELD lets this core re-pick if another Esper
-        // is ready. Always succeeds (Linux sched_yield returns 0). java's VM
-        // threads call this during spin/shutdown; returning -ENOSYS spammed the
-        // log -- returning 0 is both correct and quiet.
-        asm volatile("yield");
+        // Always succeeds (Linux sched_yield returns 0). The actual hand-over
+        // to another ready Esper happens at the end of the syscall return path
+        // (el0_sync_dispatch, esper_yield_and_pick), after the ptrace and
+        // job-control hooks have run on this task's own frame.
         frame[0] = 0;
         return;
     case 153 /*times*/: {
-        // times(struct tms*): zero the 4 clock_t fields (per-process CPU
-        // accounting is a separate roadmap item), return monotonic ticks at
-        // CLK_TCK=100Hz from the architected counter. shell `times`, time(1),
-        // and make's timing read this; was -ENOSYS.
+        // times(struct tms *): user and system time of the process and of the children it has
+        // waited for, in 1/100 s; the answer is a clock in the same unit.
         const uint64_t buf_va = frame[0];
         if (buf_va != 0 && me != nullptr) {
-            // tms_utime = consumed CPU ticks (tick-sampled), tms_stime/c* = 0.
-            uint64_t z[4] = {me->cpu_ticks, 0, 0, 0};
-            pr2_write_user(me, buf_va, z, sizeof(z));
+            const Usage own = linux_usage(me, Whose::process), children = linux_usage(me, Whose::children);
+            const uint64_t t[4] = {scan_ticks(own.user), scan_ticks(own.system), scan_ticks(children.user), scan_ticks(children.system)};
+            if (!pr2_copy_to_user(me, buf_va, t, sizeof(t))) {
+                frame[0] = static_cast<uint64_t>(-14); // -EFAULT
+                return;
+            }
         }
-        uint64_t frq = 0;
-        asm volatile("mrs %0, cntfrq_el0" : "=r"(frq));
-        frame[0] = frq ? (read_cntpct() * 100ull / frq) : 0;
+        frame[0] = scan_ticks(read_cntpct());
         return;
     }
     case 165 /*getrusage*/: {
-        // getrusage(who, struct rusage*): zero the 144-byte struct and return 0.
-        // ru_utime/ru_stime stay zero until per-process CPU accounting lands;
-        // programs degrade gracefully. Was -ENOSYS.
-        const uint64_t usage_va = frame[1];
-        if (usage_va != 0 && me != nullptr) {
-            uint8_t z[144];
-            for (uint32_t i = 0; i < sizeof(z); ++i) z[i] = 0;
-            // ru_utime = consumed CPU time (tick-sampled): tv_sec@0, tv_usec@8.
-            const uint64_t t = me->cpu_ticks;
-            *reinterpret_cast<uint64_t *>(&z[0]) = t / 100;            // tv_sec
-            *reinterpret_cast<uint64_t *>(&z[8]) = (t % 100) * 10000;  // tv_usec
-            pr2_write_user(me, usage_va, z, sizeof(z));
-        }
-        frame[0] = 0;
+        const int32_t who = static_cast<int32_t>(frame[0]);
+        if (me == nullptr || who < -1 || who > 1) { frame[0] = static_cast<uint64_t>(-22); return; }
+        uint64_t r[18];
+        scan_rusage(linux_usage(me, who == 0 ? Whose::process : who < 0 ? Whose::children : Whose::thread), r);
+        frame[0] = pr2_copy_to_user(me, frame[1], r, sizeof(r)) ? 0 : static_cast<uint64_t>(-14);
         return;
     }
         // utimensat(88) and faccessat(48) moved up to real implementations.
@@ -6329,884 +7681,156 @@ void linux_syscall_dispatch(uint64_t *frame) {
         return;
 
     // ---- cwd / chdir / getcwd -----------------------------------------
-    case 17 /*getcwd*/: {
-        // getcwd(buf, size): copy the Esper's cwd into a user buffer; returns
-        // the buf VA on success or -ERANGE if the cwd is longer than size.
+    case 17 /*getcwd*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_getcwd(me, frame[0], frame[1]));
+        return;
+    case 49 /*chdir*/:
+    case 51 /*chroot*/: { // (sshd's child in /var/empty; `chroot /apt-debian apt ...`)
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t buf_va = frame[0];
-        const uint64_t size = frame[1];
-        // Report cwd RELATIVE to the chroot root (strip the root_dir prefix); a
-        // chrooted process must never see its real path above the jail root.
-        const char *vis = me->cwd;
-        if (me->root_dir[0] != 0) {
-            uint32_t rl = 0; while (me->root_dir[rl] != 0) ++rl;
-            vis = me->cwd + rl;        // cwd is always root_dir or below it
-            if (vis[0] == 0) vis = "/";
-        }
-        uint32_t n = 0;
-        while (vis[n] != 0 && n + 1 < kCwdCap) ++n;
-        if (size < n + 1) { frame[0] = static_cast<uint64_t>(-34); return; } // -ERANGE
-        if (!ensure_user(me, buf_va, n + 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        char *dst = reinterpret_cast<char *>(buf_va);
-        for (uint32_t i = 0; i < n; ++i) dst[i] = vis[i];
-        dst[n] = 0;
-        frame[0] = buf_va;
+        Route way(me, kAtFdCwd, frame[0]);
+        frame[0] = static_cast<uint64_t>(go_to(me, way, nr == 51));
         return;
     }
-    case 49 /*chdir*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t path_va = frame[0];
-        if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        char abs[kCwdCap];
-        if (!resolve_path(me, nullptr, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        // Must exist and be a directory. "/" always exists.
-        const bool is_root = (abs[0] == '/' && abs[1] == 0);
-        if (!is_root && !lateran_is_dir(abs)) {
-            frame[0] = static_cast<uint64_t>(-20); return; // -ENOTDIR / -ENOENT
-        }
-        uint32_t i = 0;
-        for (; i + 1 < kCwdCap && abs[i] != 0; ++i) me->cwd[i] = abs[i];
-        me->cwd[i] = 0;
-        frame[0] = 0;
-        return;
-    }
-    case 50 /*fchdir*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        if (fd >= kMaxFds || me->fds[fd].kind != FdKind::file) {
-            frame[0] = static_cast<uint64_t>(-9); return; // -EBADF
-        }
-        const char *fp = me->fds[fd].path;
-        if (fp[0] == 0 || !lateran_is_dir(fp)) {
-            frame[0] = static_cast<uint64_t>(-20); return; // -ENOTDIR
-        }
-        char abs[kCwdCap];
-        if (!resolve_path(me, nullptr, fp, abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-14); return;
-        }
-        uint32_t i = 0;
-        for (; i + 1 < kCwdCap && abs[i] != 0; ++i) me->cwd[i] = abs[i];
-        me->cwd[i] = 0;
-        frame[0] = 0;
+    case 50 /*fchdir*/: { // (a name for a directory will do, O_PATH)
+        const Genten *const f = linux_file(me, static_cast<uint32_t>(frame[0]));
+        if (f == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }                          // -EBADF
+        if (f->kind != FdKind::file || !f->is_dir) { frame[0] = static_cast<uint64_t>(-20); return; } // -ENOTDIR
+        Route way(me, ".");
+        way.from = f->place;
+        way.placed = true;
+        frame[0] = static_cast<uint64_t>(go_to(me, way, false));
         return;
     }
 
     // ---- dup / dup3 / pipe2 -------------------------------------------
-    case 23 /*dup*/: {
-        const int r = linux_dup_fd(me, static_cast<int>(frame[0]));
-        frame[0] = (r >= 0) ? static_cast<uint64_t>(r) : static_cast<uint64_t>(static_cast<int64_t>(r));
+    case 23 /*dup*/:
+        frame[0] = static_cast<uint64_t>(static_cast<int64_t>(linux_dup_fd(me, static_cast<uint32_t>(frame[0]), 0, false)));
         return;
-    }
-    case 24 /*dup3*/: {
-        const int oldfd = static_cast<int>(frame[0]);
-        const int newfd = static_cast<int>(frame[1]);
-        const uint64_t flags = frame[2];
-        const int r = linux_dup3_fd(me, oldfd, newfd, flags);
-        frame[0] = (r >= 0) ? static_cast<uint64_t>(r) : static_cast<uint64_t>(static_cast<int64_t>(r));
+    case 24 /*dup3*/:
+        frame[0] = static_cast<uint64_t>(static_cast<int64_t>(linux_dup3_fd(me, static_cast<uint32_t>(frame[0]), static_cast<uint32_t>(frame[1]), static_cast<uint32_t>(frame[2]))));
         return;
-    }
-    case 59 /*pipe2*/: {
-        const uint64_t va = frame[0];
-        if (!ensure_user(me, va, 8)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        int fds[2] = {-1, -1};
-        const int r = linux_pipe2(me, fds, frame[1]);
-        if (r < 0) {
-            frame[0] = static_cast<uint64_t>(static_cast<int64_t>(r));
-            return;
-        }
-        int *out = reinterpret_cast<int *>(va);
-        out[0] = fds[0];
-        out[1] = fds[1];
-        frame[0] = 0;
+    case 59 /*pipe2*/:
+        frame[0] = static_cast<uint64_t>(linux_pipe2(me, frame[0], static_cast<uint32_t>(frame[1])));
         return;
-    }
-
-    // ---- sleep --------------------------------------------------------
-    case 101 /*nanosleep*/:
-    case 115 /*clock_nanosleep*/: {
-        // nanosleep(req, rem) / clock_nanosleep(clk, flags, req, rem). req is a
-        // struct timespec {tv_sec, tv_nsec}. We park the Esper until cntpct
-        // reaches the deadline; the scheduler wakes it. Doesn't honour rem
-        // (always returns 0).
-        const uint64_t req_va = (nr == 101) ? frame[0] : frame[2];
-        if (!ensure_user(me, req_va, 16)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int64_t *req = reinterpret_cast<const int64_t *>(req_va);
-        const uint64_t sec = static_cast<uint64_t>(req[0] < 0 ? 0 : req[0]);
-        const uint64_t nsec = static_cast<uint64_t>(req[1] < 0 ? 0 : req[1]);
-        uint64_t freq = 1;
-        asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-        if (freq == 0) freq = 62500000;
-        const uint64_t now = read_cntpct();
-        const uint64_t ticks = sec * freq + (nsec * freq) / 1000000000ULL;
-        if (ticks == 0) { frame[0] = 0; return; }
-        const int idx = esper_running_index();
-        if (idx < 0) { frame[0] = 0; return; }
-        linux_nanosleep_park(idx, now + ticks, frame);
-        return;
-    }
 
     // ---- execve -------------------------------------------------------
     case 221 /*execve*/: {
-        // execve(path, argv, envp): replace this Esper's image with the ELF at
-        // `path`, then resume at the new entry with a SysV initial stack built
-        // from argv/envp. Resolves the path against cwd.
+        // execve(path, argv, envp): this program is replaced by the one at `path`.
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t path_va = frame[0];
-        const uint64_t argv_va = frame[1];
-        const uint64_t envp_va = frame[2];
-        if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        char abs[kCwdCap];
-        if (!resolve_path(me, nullptr, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
+        char called[4096];
+        Route way(me, kAtFdCwd, frame[0]);
+        for (uint32_t k = 0; way.no == 0; ++k) if ((called[k] = way.rest[k]) == 0) break;
+        const int64_t no = way.no != 0 ? way.no
+            : linux_exec(esper_running_index(), {&way, nullptr, called, false, frame[1], frame[2], false}, frame);
+        if (no != 0) frame[0] = static_cast<uint64_t>(no);
+        return;
+    }
+    case 281 /*execveat*/: {
+        // execveat(dirfd, path, argv, envp, flags). With an empty path and AT_EMPTY_PATH the
+        // program is the file the descriptor has open: fexecve(). A script is found again by
+        // its interpreter as /dev/fd/<N>, unless that descriptor is close-on-exec.
+        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
+        const int32_t dirfd = static_cast<int32_t>(frame[0]);
+        const uint32_t flags = static_cast<uint32_t>(frame[4]);
+        if ((flags & ~0x1100u) != 0) { frame[0] = static_cast<uint64_t>(-22); return; }
+        const bool itself = names_itself(me, frame[1], flags) && dirfd != kAtFdCwd;
+        ScopedFdLease lease;
+        Route way(me, dirfd, frame[1]);
+        if (way.no != 0 && !itself) { frame[0] = static_cast<uint64_t>(way.no); return; }
+        const bool below = dirfd != kAtFdCwd && (itself || way.rest[0] != '/');
+        if (below && !lease.acquire(me, static_cast<uint32_t>(dirfd))) { frame[0] = static_cast<uint64_t>(-9); return; } // -EBADF
+        char called[4096 + 16];
+        uint32_t n = 0;
+        const auto put = [&](const char *s) { while (*s != 0 && n + 1 < sizeof(called)) called[n++] = *s++; };
+        if (below) {
+            char digits[12] = {};
+            uint32_t at = sizeof(digits) - 1, v = static_cast<uint32_t>(dirfd);
+            do digits[--at] = static_cast<char>('0' + v % 10); while ((v /= 10) != 0);
+            put("/dev/fd/");
+            put(digits + at);
+            if (!itself) put("/");
         }
-        const char *const *user_argv = reinterpret_cast<const char *const *>(argv_va);
-        uint32_t argc = 0;
-        if (argv_va != 0) {
-            ensure_user(me, argv_va, kExecArgvCap * 8);
-            while (argc < kExecArgvCap && user_argv[argc] != nullptr) {
-                ensure_user(me, reinterpret_cast<uint64_t>(user_argv[argc]), 1);
-                ++argc;
-            }
-        }
-        const char *const *user_envp = reinterpret_cast<const char *const *>(envp_va);
-        uint32_t envc = 0;
-        if (envp_va != 0) {
-            ensure_user(me, envp_va, kExecEnvpCap * 8);
-            while (envc < kExecEnvpCap && user_envp[envc] != nullptr) {
-                ensure_user(me, reinterpret_cast<uint64_t>(user_envp[envc]), 1);
-                ++envc;
-            }
-        }
-        const int idx = esper_running_index();
-        if (!linux_execve_replace(idx, abs, user_argv, argc, user_envp, envc, frame)) {
-            frame[0] = static_cast<uint64_t>(-2); // -ENOENT (old image intact)
-            return;
-        }
-        // linux_execve_replace already switched contexts via load_ctx; eret resumes new image.
+        if (!itself) put(way.rest);
+        called[n] = 0;
+        const bool shut = below && mokuroku_shut(*me->files, static_cast<uint32_t>(dirfd)) == 1;
+        const int64_t no = linux_exec(esper_running_index(),
+                                      {itself ? nullptr : &way, itself ? lease.file : nullptr, called, shut,
+                                       frame[2], frame[3], (flags & 0x100u) != 0}, frame);
+        if (no != 0) frame[0] = static_cast<uint64_t>(no);
         return;
     }
 
-    // ---- sockets (Antenna): IPv4 UDP only for now ---------------------
-    // struct sockaddr_in is 16 bytes on Linux aarch64:
-    //   u16 sin_family (=2 AF_INET), u16 sin_port (big-endian),
-    //   u32 sin_addr (big-endian), u8 sin_zero[8].
+    // ---- sockets -------------------------------------------------------
     case 198 /*socket*/: {
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
         const uint64_t domain = frame[0];
-        const uint64_t type = frame[1] & 0x7f; // strip SOCK_NONBLOCK/CLOEXEC
+        const uint64_t type = frame[1] & 0xf; // without SOCK_NONBLOCK, SOCK_CLOEXEC
         const uint64_t proto = frame[2];
-        // Raw/datagram ICMP socket (userspace ping): AF_INET + IPPROTO_ICMP +
-        // SOCK_RAW(3)/SOCK_DGRAM(2). No Antenna -- the misaka ICMP backends drive
-        // it. sock_idx records the type so recvfrom returns IP+ICMP (RAW) vs ICMP
-        // only (DGRAM). Index runs as root, so SOCK_RAW is permitted.
-        if (domain == 2 && proto == 1 /*IPPROTO_ICMP*/ && (type == 2 || type == 3)) {
-            // CAP_NET_RAW(13) enforcement: a raw/ICMP socket needs the capability.
-            // cap_eff defaults to ~0 (every process has it), so apt/SSH/ping are
-            // unaffected -- only a process that has explicitly capset/PR_CAPBSET-
-            // dropped CAP_NET_RAW is denied. Real capability semantics, no regression.
-            if (!(me->cap_eff & (1ull << 13))) { frame[0] = static_cast<uint64_t>(-1); return; } // -EPERM
-            const uint32_t slim = me->rlimits[7].cur < kMaxFds
-                                      ? static_cast<uint32_t>(me->rlimits[7].cur) : kMaxFds;
-            int ifd = -1;
-            for (uint32_t i = 0; i < slim; ++i) {
-                if (me->fds[i].kind == FdKind::closed) { ifd = static_cast<int>(i); break; }
-            }
-            if (ifd < 0) { frame[0] = static_cast<uint64_t>(-24); return; } // -EMFILE
-            me->fds[ifd] = Fd{};
-            me->fds[ifd].kind = FdKind::icmp_sock;
-            me->fds[ifd].sock_idx = static_cast<int>(type); // 2=DGRAM, 3=RAW
-            me->fds[ifd].nonblock = (frame[1] & 0x800u) != 0;
-            frame[0] = static_cast<uint64_t>(ifd);
-            return;
-        }
-        // ICMPv6 socket (ping6): AF_INET6 + IPPROTO_ICMPV6(58) + SOCK_RAW/DGRAM.
-        // is_v6 marks it so sendto/recvfrom route to the ICMPv6 loopback echo.
-        if (domain == 10 && proto == 58 /*IPPROTO_ICMPV6*/ && (type == 2 || type == 3)) {
-            if (!(me->cap_eff & (1ull << 13))) { frame[0] = static_cast<uint64_t>(-1); return; } // CAP_NET_RAW
-            int ifd = -1;
-            for (uint32_t i = 0; i < kMaxFds; ++i) if (me->fds[i].kind == FdKind::closed) { ifd = static_cast<int>(i); break; }
-            if (ifd < 0) { frame[0] = static_cast<uint64_t>(-24); return; }
-            me->fds[ifd] = Fd{};
-            me->fds[ifd].kind = FdKind::icmp_sock;
-            me->fds[ifd].sock_idx = static_cast<int>(type);
-            me->fds[ifd].is_v6 = true;
-            me->fds[ifd].nonblock = (frame[1] & 0x800u) != 0;
-            frame[0] = static_cast<uint64_t>(ifd);
-            return;
-        }
-        const bool stream = (type == 1);
-        const bool dgram  = (type == 2);
-        if (domain != 16 /*AF_NETLINK uses SOCK_RAW/DGRAM*/ && !stream && !dgram) {
-            frame[0] = static_cast<uint64_t>(-93); // -EPROTONOSUPPORT
-            return;
-        }
-        int idx = -1;
+        if ((frame[1] & 0xfff7f7f0u) != 0 || type > 10) { frame[0] = static_cast<uint64_t>(-22); return; }
+        int64_t idx = -97; // -EAFNOSUPPORT
         FdKind kind = FdKind::socket;
-        bool v6 = false;
-        if (domain == 2 /*AF_INET*/ || domain == 10 /*AF_INET6*/) {
-            // AF_INET6 reuses the v4 Antenna: addresses are carried as sockaddr_in6
-            // and routed over the v4 SLIRP network via IPv4-mapped (::ffff:a.b.c.d)
-            // addresses (DNS stays v4-only, so dual-stack getaddrinfo still resolves
-            // v4 -- no regression to the clean v4 fallback). Native fec0::/SLIRP-v6
-            // is the next piece.
-            idx = stream ? antenna_socket_tcp() : antenna_socket_udp();
-            if (idx >= 0 && me != nullptr) antenna_set_net_ns(idx, me->net_ns); // CLONE_NEWNET isolation
-            kind = FdKind::socket;
-            v6 = (domain == 10);
+        const bool v6 = domain == 10;
+        if (domain == 2 /*AF_INET*/ || v6) {
+            idx = network_socket(me, v6, type, proto);
         } else if (domain == 1 /*AF_UNIX*/) {
-            idx = inc_socket(static_cast<uint8_t>(type));
             kind = FdKind::unix_sock;
+            if (proto > 1) idx = -93; // -EPROTONOSUPPORT
+            else if (type != 1 && type != 2 && type != 3 && type != 5) idx = -94; // -ESOCKTNOSUPPORT
+            else idx = inc_socket(type == 3 ? 2 : static_cast<uint8_t>(type), me->net_ns); // (SOCK_RAW is SOCK_DGRAM here)
         } else if (domain == 16 /*AF_NETLINK*/) {
-            idx = netlink_alloc();
             kind = FdKind::netlink;
-        } else {
-            frame[0] = static_cast<uint64_t>(-97); // -EAFNOSUPPORT
-            return;
+            idx = keeper_socket(static_cast<uint8_t>(type), static_cast<int32_t>(proto), me->net_ns);
         }
-        if (idx < 0) { frame[0] = static_cast<uint64_t>(-23); return; }
-        int fd = -1;
-        const uint32_t slim = me->rlimits[7 /*RLIMIT_NOFILE*/].cur < kMaxFds
-                                  ? static_cast<uint32_t>(me->rlimits[7].cur) : kMaxFds;
-        for (uint32_t i = 0; i < slim; ++i) {
-            if (me->fds[i].kind == FdKind::closed) { fd = static_cast<int>(i); break; }
-        }
-        if (fd < 0) {
-            if (kind == FdKind::socket) antenna_close(idx);
-            else if (kind == FdKind::netlink) netlink_free(idx);
-            else inc_close(idx);
-            frame[0] = static_cast<uint64_t>(-24); return;
-        }
-        me->fds[fd] = Fd{};
-        me->fds[fd].kind = kind;
-        me->fds[fd].sock_idx = idx;
-        me->fds[fd].nonblock = (frame[1] & 0x800u) != 0;  // SOCK_NONBLOCK (musl DNS uses it)
-        me->fds[fd].cloexec  = (frame[1] & 0x80000u) != 0; // SOCK_CLOEXEC
-        me->fds[fd].is_v6 = v6;
-        frame[0] = static_cast<uint64_t>(fd);
+        if (idx < 0) { frame[0] = static_cast<uint64_t>(idx); return; }
+        Genten opened;
+        opened.kind = kind;
+        opened.sock_idx = static_cast<int>(idx);
+        opened.flags = static_cast<uint32_t>(frame[1]) & kOpenNonblock; // (SOCK_NONBLOCK)
+        opened.is_v6 = v6;
+        frame[0] = static_cast<uint64_t>(static_cast<int64_t>(linux_install_fd(me, opened, (frame[1] & kOpenCloexec) != 0)));
         return;
     }
     case 200 /*bind*/:
-    case 203 /*connect*/: {
+    case 202 /*accept*/:
+    case 203 /*connect*/:
+    case 204 /*getsockname*/:
+    case 205 /*getpeername*/:
+    case 242 /*accept4*/: { // [MagicName]
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        const uint64_t sa_va = frame[1];
-        const uint64_t sa_len = frame[2];
-        if (fd >= kMaxFds) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const FdKind k = me->fds[fd].kind;
-        if (k != FdKind::socket && k != FdKind::unix_sock) {
-            frame[0] = static_cast<uint64_t>(-9); return;
-        }
-        if (sa_len < 2 || !ensure_user(me, sa_va, sa_len < 110 ? sa_len : 110)) {
-            frame[0] = static_cast<uint64_t>(-22); return;
-        }
-        const uint8_t *sa = reinterpret_cast<const uint8_t *>(sa_va);
-        const uint16_t family = static_cast<uint16_t>(sa[0] | (sa[1] << 8));
-        // Only min(sa_len,110) bytes were validated above. Reject a sockaddr too
-        // short for the bytes its family reads (AF_INET reads sa[2..7]=8; AF_INET6
-        // reads sin6_addr through sa[23], needs 28) -- else a short address near a
-        // page boundary OOB-reads past the mapped region.
-        if (family == 2 /*AF_INET*/ && sa_len < 8) { frame[0] = static_cast<uint64_t>(-22); return; }
-        if (family == 10 /*AF_INET6*/ && sa_len < 28) { frame[0] = static_cast<uint64_t>(-22); return; }
-        const int s = me->fds[fd].sock_idx;
-        if (family == 2 /*AF_INET*/) {
-            if (k != FdKind::socket) { frame[0] = static_cast<uint64_t>(-97); return; }
-            const uint16_t port = static_cast<uint16_t>((sa[2] << 8) | sa[3]);
-            const uint8_t *ip = sa + 4;
-            // CAP_NET_BIND_SERVICE(10): binding a privileged port (<1024) needs the
-            // capability. cap_eff defaults to ~0, so sshd(:22)/root services are
-            // unaffected -- only a process that dropped the cap is denied (-EACCES).
-            if (nr == 200 && port != 0 && port < 1024 && !(me->cap_eff & (1ull << 10))) {
-                frame[0] = static_cast<uint64_t>(-13); return;
-            }
-            const bool ok = (nr == 200) ? antenna_bind(s, port) : antenna_connect(s, ip, port);
-            frame[0] = ok ? 0 : static_cast<uint64_t>(nr == 200 ? -98 : -22);
-            return;
-        }
-        if (family == 10 /*AF_INET6*/) {
-            // sockaddr_in6: port at 2..3, 16-byte sin6_addr at 8..23. Map to a v4
-            // address (::1 -> 127.0.0.1, ::ffff:a.b.c.d / low-32 otherwise) and use
-            // the v4 Antenna -- so AF_INET6 clients work over the v4 SLIRP net.
-            if (k != FdKind::socket || sa_len < 24) { frame[0] = static_cast<uint64_t>(-22); return; }
-            const uint16_t port = static_cast<uint16_t>((sa[2] << 8) | sa[3]);
-            const uint8_t *a6 = sa + 8;
-            // Native v6 (fe80::/fec0::/fd00::) TCP connect: if a native-v6 socket is
-            // listening at this full address, splice a loopback stream pair and turn
-            // this fd into a v6_stream -- keeping the full 16-byte peer address (the
-            // v4-mapped path below would collapse it). No listener -> fall through to
-            // the v4-mapped path (M1 behaviour). Only TCP sockets (not UDP).
-            if (nr == 203 && v6_is_native(a6) && !antenna_is_udp(s)) {
-                const int L = v6_find_listening(a6, port);
-                if (L >= 0) {
-                    uint8_t caddr[16]; uint16_t cport = 0;
-                    const int ce = v6_entry_for_slot(s);      // client's bound src (if any)
-                    if (ce >= 0) { for (int i = 0; i < 16; ++i) caddr[i] = g_v6socks[ce].addr[i]; cport = g_v6socks[ce].port; }
-                    else { for (int i = 0; i < 16; ++i) caddr[i] = 0; caddr[15] = 1; } // ::1 default src
-                    const int cs = v6stream_alloc();
-                    const int ss = v6stream_alloc();
-                    if (cs < 0 || ss < 0) { if (cs >= 0) g_v6streams[cs].used = false; if (ss >= 0) g_v6streams[ss].used = false; frame[0] = static_cast<uint64_t>(-105); return; }
-                    g_v6streams[cs].peer = ss;
-                    for (int i = 0; i < 16; ++i) g_v6streams[cs].laddr[i] = caddr[i];
-                    g_v6streams[cs].lport = cport;
-                    g_v6streams[ss].peer = cs;
-                    for (int i = 0; i < 16; ++i) g_v6streams[ss].laddr[i] = g_v6socks[L].addr[i];
-                    g_v6streams[ss].lport = g_v6socks[L].port;
-                    if (g_v6socks[L].nback < 8) g_v6socks[L].backlog[g_v6socks[L].nback++] = ss;
-                    antenna_close(s);       // free the v4 antenna slot; v6_stream never uses it
-                    v6_release_slot(s);     // drop the UDP bind entry (src now in cs.laddr)
-                    me->fds[fd].kind = FdKind::v6_stream;
-                    me->fds[fd].sock_idx = cs;
-                    me->fds[fd].is_v6 = true;
-                    linux_ipc_wake(Esper::IpcWaitKind::AntennaAccept, g_v6socks[L].sock_slot);
-                    frame[0] = 0; return;
-                }
-            }
-            uint8_t ip[4];
-            bool loop = true; for (int i = 0; i < 15; ++i) if (a6[i] != 0) { loop = false; break; }
-            if (loop && a6[15] == 1) { ip[0]=127; ip[1]=0; ip[2]=0; ip[3]=1; }
-            else { ip[0]=a6[12]; ip[1]=a6[13]; ip[2]=a6[14]; ip[3]=a6[15]; } // ::ffff:a.b.c.d
-            const bool ok = (nr == 200) ? antenna_bind(s, port) : antenna_connect(s, ip, port);
-            // Native v6 (fe80::/fec0::/fd00::) bind: also register the FULL address
-            // so a native-v6 loopback send reaches this socket by its true 16-byte
-            // addr (and its sends carry this as the source).
-            if (ok && nr == 200 && v6_is_native(a6)) v6_bind(s, a6, port);
-            frame[0] = ok ? 0 : static_cast<uint64_t>(nr == 200 ? -98 : -22);
-            return;
-        }
-        if (family == 1 /*AF_UNIX*/) {
-            if (k != FdKind::unix_sock) { frame[0] = static_cast<uint64_t>(-97); return; }
-            // sun_path is the rest of the struct. Compute length: caller's
-            // addrlen minus the 2-byte family. Cap at sun_path size.
-            uint32_t plen = (sa_len > 2) ? sa_len - 2 : 0;
-            if (plen > 108) plen = 108;
-            // Many libcs pass a NUL-terminated path with addrlen = offsetof+
-            // strlen(path)+1; strip a trailing NUL so the path matches the
-            // bind name exactly.
-            const char *raw = reinterpret_cast<const char *>(sa + 2);
-            while (plen > 0 && raw[plen - 1] == 0) --plen;
-            const bool ok = (nr == 200) ? inc_bind(s, raw, plen)
-                                         : inc_connect(s, raw, plen, 100);
-            frame[0] = ok ? 0 : static_cast<uint64_t>(nr == 200 ? -98 : -111);
-            return;
-        }
-        frame[0] = static_cast<uint64_t>(-97); // -EAFNOSUPPORT
+        const int64_t r = nr == 200 ? linux_bind(me, frame)
+                        : nr == 203 ? linux_connect(me, frame)
+                        : nr == 204 || nr == 205 ? linux_socket_name(me, frame, nr == 205)
+                                                 : linux_accept(me, frame);
+        if (r != kFdParked) frame[0] = static_cast<uint64_t>(r);
         return;
     }
-    case 204 /*getsockname*/: {
+    case 206 /*sendto*/:
+    case 207 /*recvfrom*/:
+    case 211 /*sendmsg*/:
+    case 212 /*recvmsg*/:
+    case 243 /*recvmmsg*/:
+    case 269 /*sendmmsg*/: { // [Telepath]
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        const uint64_t sa_va = frame[1];
-        const uint64_t len_va = frame[2];
-        if (fd < kMaxFds && me->fds[fd].kind == FdKind::unix_sock) {
-            // AF_UNIX socketpair / unnamed socket: report an unnamed address
-            // (sa_family=AF_UNIX(1), addrlen=2) + success, instead of -EBADF.
-            // sshd's privsep sockets are AF_UNIX socketpairs.
-            if (!ensure_user(me, sa_va, 2) || !ensure_user(me, len_va, 4)) {
-                frame[0] = static_cast<uint64_t>(-14); return;
-            }
-            uint8_t *sa = reinterpret_cast<uint8_t *>(sa_va);
-            sa[0] = 1; sa[1] = 0; // AF_UNIX
-            *reinterpret_cast<uint32_t *>(len_va) = 2;
-            frame[0] = 0;
-            return;
-        }
-        if (fd >= kMaxFds || me->fds[fd].kind != FdKind::socket) {
-            frame[0] = static_cast<uint64_t>(-9); return;
-        }
-        if (!ensure_user(me, sa_va, 16) || !ensure_user(me, len_va, 4)) {
-            frame[0] = static_cast<uint64_t>(-14); return;
-        }
-        uint8_t local_ip[4] = {};
-        uint16_t local_port = 0;
-        if (!antenna_get_local(me->fds[fd].sock_idx, local_ip, &local_port)) {
-            frame[0] = static_cast<uint64_t>(-9); return;
-        }
-        uint8_t *sa = reinterpret_cast<uint8_t *>(sa_va);
-        sa[0] = 2; sa[1] = 0;
-        sa[2] = static_cast<uint8_t>(local_port >> 8);
-        sa[3] = static_cast<uint8_t>(local_port & 0xff);
-        for (uint32_t i = 0; i < 4; ++i) sa[4 + i] = local_ip[i];
-        for (uint32_t i = 0; i < 8; ++i) sa[8 + i] = 0;
-        *reinterpret_cast<uint32_t *>(len_va) = 16;
-        frame[0] = 0;
-        return;
-    }
-    case 205 /*getpeername*/: {
-        // Remote endpoint of a connected/accepted socket. sshd calls this to
-        // log "Connection from <ip> port <n>". Mirrors getsockname(204) but
-        // fills the peer address from the Antenna's remote_ip/remote_port.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        const uint64_t sa_va = frame[1];
-        const uint64_t len_va = frame[2];
-        if (fd < kMaxFds && me->fds[fd].kind == FdKind::unix_sock) {
-            // AF_UNIX socketpair peer: unnamed (sa_family=AF_UNIX(1), len=2) + ok.
-            if (!ensure_user(me, sa_va, 2) || !ensure_user(me, len_va, 4)) {
-                frame[0] = static_cast<uint64_t>(-14); return;
-            }
-            uint8_t *sa = reinterpret_cast<uint8_t *>(sa_va);
-            sa[0] = 1; sa[1] = 0; // AF_UNIX
-            *reinterpret_cast<uint32_t *>(len_va) = 2;
-            frame[0] = 0;
-            return;
-        }
-        if (fd >= kMaxFds || me->fds[fd].kind != FdKind::socket) {
-            frame[0] = static_cast<uint64_t>(-9); return; // -EBADF / -ENOTSOCK
-        }
-        if (!ensure_user(me, sa_va, 16) || !ensure_user(me, len_va, 4)) {
-            frame[0] = static_cast<uint64_t>(-14); return;
-        }
-        uint8_t peer_ip[4] = {};
-        uint16_t peer_port = 0;
-        if (!antenna_get_remote(me->fds[fd].sock_idx, peer_ip, &peer_port)) {
-            frame[0] = static_cast<uint64_t>(-107); return; // -ENOTCONN
-        }
-        uint8_t *sa = reinterpret_cast<uint8_t *>(sa_va);
-        sa[0] = 2; sa[1] = 0;                              // AF_INET
-        sa[2] = static_cast<uint8_t>(peer_port >> 8);      // port (network order)
-        sa[3] = static_cast<uint8_t>(peer_port & 0xff);
-        for (uint32_t i = 0; i < 4; ++i) sa[4 + i] = peer_ip[i];
-        for (uint32_t i = 0; i < 8; ++i) sa[8 + i] = 0;
-        *reinterpret_cast<uint32_t *>(len_va) = 16;
-        frame[0] = 0;
-        return;
-    }
-    case 206 /*sendto*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        const uint64_t buf = frame[1];
-        const uint64_t len = frame[2];
-        const uint64_t dst_va = frame[4];
-        const uint64_t dst_len = frame[5];
-        if (fd >= kMaxFds) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const FdKind k = me->fds[fd].kind;
-        if (k == FdKind::netlink) { // sendto a netlink request -> generate the dump
-            const uint64_t nbuf = frame[1], nlen = frame[2];
-            if (!ensure_user(me, nbuf, nlen)) { frame[0] = static_cast<uint64_t>(-14); return; }
-            frame[0] = static_cast<uint64_t>(netlink_send(me->fds[fd].sock_idx, reinterpret_cast<const uint8_t *>(nbuf), static_cast<uint32_t>(nlen)));
-            return;
-        }
-        if (k != FdKind::socket && k != FdKind::unix_sock && k != FdKind::icmp_sock) {
-            frame[0] = static_cast<uint64_t>(-9); return;
-        }
-        if (buf != 0 && !ensure_user(me, buf, len)) {
-            frame[0] = static_cast<uint64_t>(-14); return;
-        }
-        if (k == FdKind::icmp_sock && me->fds[fd].is_v6) {
-            // ping6: an ICMPv6 Echo Request to a v6 addr gets a locally-generated
-            // Echo Reply (loopback ping6). dst from sockaddr_in6.
-            if (len < 8) { frame[0] = static_cast<uint64_t>(-22); return; }
-            uint8_t dst6[16] = {};
-            if (dst_va != 0 && dst_len >= 24 && ensure_user(me, dst_va, 24)) {
-                const uint8_t *sa = reinterpret_cast<const uint8_t *>(dst_va);
-                if ((sa[0] | (sa[1] << 8)) == 10 /*AF_INET6*/) for (int i = 0; i < 16; ++i) dst6[i] = sa[8 + i];
-            }
-            const bool ok = icmp6_echo(me, static_cast<int>(fd), dst6,
-                                       reinterpret_cast<const uint8_t *>(buf), static_cast<uint32_t>(len));
-            frame[0] = ok ? len : static_cast<uint64_t>(-22);
-            return;
-        }
-        if (k == FdKind::icmp_sock) {
-            // Userspace ping: read dst from the sockaddr_in and the app's ICMP echo
-            // header (id@4, seq@6, payload@8) and queue it via the ICMP backend.
-            if (len < 8) { frame[0] = static_cast<uint64_t>(-22); return; } // -EINVAL
-            uint8_t dst_ip[4] = {0, 0, 0, 0};
-            if (dst_va != 0 && dst_len >= 8 && ensure_user(me, dst_va, 8)) {
-                const uint8_t *sa = reinterpret_cast<const uint8_t *>(dst_va);
-                if ((sa[0] | (sa[1] << 8)) == 2 /*AF_INET*/) for (int i = 0; i < 4; ++i) dst_ip[i] = sa[4 + i];
-            }
-            const uint8_t *p = reinterpret_cast<const uint8_t *>(buf);
-            const uint16_t id  = static_cast<uint16_t>((p[4] << 8) | p[5]);
-            const uint16_t seq = static_cast<uint16_t>((p[6] << 8) | p[7]);
-            const bool ok = drivers::misaka_mail_send_icmp(dst_ip, id, seq, p + 8,
-                                                           static_cast<uint32_t>(len - 8));
-            frame[0] = ok ? len : static_cast<uint64_t>(-101); // -ENETUNREACH (ARP/NIC fail)
-            return;
-        }
-        if (k == FdKind::socket) {
-            const uint8_t *dst_ip = nullptr;
-            uint16_t dst_port = 0;
-            uint8_t v6map[4];
-            if (dst_va != 0 && dst_len >= 8 && ensure_user(me, dst_va, dst_len < 28 ? dst_len : 28)) {
-                const uint8_t *sa = reinterpret_cast<const uint8_t *>(dst_va);
-                const uint16_t family = static_cast<uint16_t>(sa[0] | (sa[1] << 8));
-                if (family == 2 /*AF_INET*/) {
-                    dst_port = static_cast<uint16_t>((sa[2] << 8) | sa[3]);
-                    dst_ip = sa + 4;
-                } else if (family == 10 /*AF_INET6*/ && dst_len >= 24) {
-                    dst_port = static_cast<uint16_t>((sa[2] << 8) | sa[3]);
-                    const uint8_t *a6 = sa + 8; // sin6_addr -> v4-mapped / ::1
-                    // Native v6 destination: deliver locally by FULL address if a
-                    // socket is bound to it (source = this socket's own bound v6
-                    // addr, or :: if it never bound one). Falls through to the v4
-                    // path only when no native-v6 socket matches.
-                    if (v6_is_native(a6)) {
-                        uint8_t src[16] = {};
-                        const int se = v6_entry_for_slot(me->fds[fd].sock_idx);
-                        uint16_t sport = 0;
-                        if (se >= 0) { for (int i = 0; i < 16; ++i) src[i] = g_v6socks[se].addr[i]; sport = g_v6socks[se].port; }
-                        // M2: encode a real IPv6+UDP frame and decode it back
-                        // (checksum-verified) before delivering the DECODED fields --
-                        // the native v6 packet wire-format stack, exercised on every
-                        // datagram. Falls back to a direct deliver only for oversized
-                        // payloads (>1024) the single-frame path can't carry.
-                        uint8_t dsrc[16], ddst[16], dpay[1024]; uint16_t dsport, ddport; uint32_t dplen;
-                        bool ok6;
-                        if (len <= 1024 &&
-                            v6_udp_roundtrip(src, a6, sport, dst_port,
-                                             reinterpret_cast<const uint8_t *>(buf), static_cast<uint32_t>(len),
-                                             dsrc, ddst, &dsport, &ddport, dpay, &dplen)) {
-                            ok6 = v6_deliver(ddst, ddport, dsrc, dsport, dpay, dplen);
-                        } else {
-                            ok6 = v6_deliver(a6, dst_port, src, sport,
-                                             reinterpret_cast<const uint8_t *>(buf), static_cast<uint32_t>(len));
-                        }
-                        if (ok6) { frame[0] = static_cast<uint64_t>(len); return; }
-                        frame[0] = static_cast<uint64_t>(-101); return; // -ENETUNREACH: no native v6 route
-                    }
-                    bool loop = true; for (int i = 0; i < 15; ++i) if (a6[i] != 0) { loop = false; break; }
-                    if (loop && a6[15] == 1) { v6map[0]=127;v6map[1]=0;v6map[2]=0;v6map[3]=1; }
-                    else { v6map[0]=a6[12];v6map[1]=a6[13];v6map[2]=a6[14];v6map[3]=a6[15]; }
-                    dst_ip = v6map;
-                } else { frame[0] = static_cast<uint64_t>(-97); return; }
-            }
-            frame[0] = static_cast<uint64_t>(
-                antenna_sendto(me->fds[fd].sock_idx, dst_ip, dst_port,
-                               reinterpret_cast<const uint8_t *>(buf),
-                               static_cast<uint32_t>(len)));
-            return;
-        }
-        // AF_UNIX dgram.
-        if (dst_va == 0 || dst_len < 2 ||
-            !ensure_user(me, dst_va, dst_len < 110 ? dst_len : 110)) {
-            frame[0] = static_cast<uint64_t>(-22); return;
-        }
-        const uint8_t *sa = reinterpret_cast<const uint8_t *>(dst_va);
-        const uint16_t family = static_cast<uint16_t>(sa[0] | (sa[1] << 8));
-        if (family != 1) { frame[0] = static_cast<uint64_t>(-97); return; }
-        uint32_t plen = (dst_len > 2) ? dst_len - 2 : 0;
-        if (plen > 108) plen = 108;
-        const char *path = reinterpret_cast<const char *>(sa + 2);
-        while (plen > 0 && path[plen - 1] == 0) --plen;
-        frame[0] = static_cast<uint64_t>(
-            inc_sendto(me->fds[fd].sock_idx, path, plen,
-                       reinterpret_cast<const uint8_t *>(buf),
-                       static_cast<uint32_t>(len)));
-        return;
-    }
-    case 207 /*recvfrom*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        const uint64_t buf = frame[1];
-        const uint64_t len = frame[2];
-        const uint64_t src_va = frame[4];
-        const uint64_t srclen_va = frame[5];
-        if (fd >= kMaxFds) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const FdKind k = me->fds[fd].kind;
-        if (k == FdKind::netlink) { // recvfrom the generated netlink dump
-            if (!ensure_user(me, buf, len)) { frame[0] = static_cast<uint64_t>(-14); return; }
-            frame[0] = static_cast<uint64_t>(netlink_recv(me->fds[fd].sock_idx, reinterpret_cast<uint8_t *>(buf), static_cast<uint32_t>(len)));
-            return;
-        }
-        if (k != FdKind::socket && k != FdKind::unix_sock && k != FdKind::icmp_sock) {
-            frame[0] = static_cast<uint64_t>(-9); return;
-        }
-        if (!ensure_user(me, buf, len)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        if (k == FdKind::icmp_sock && me->fds[fd].is_v6) {
-            // ping6: return the locally-generated ICMPv6 Echo Reply, source = the
-            // pinged v6 address, in a sockaddr_in6.
-            uint8_t v6src[16];
-            const int64_t vr = icmp6_recv(me, static_cast<int>(fd), v6src,
-                                          reinterpret_cast<uint8_t *>(buf), static_cast<uint32_t>(len));
-            if (vr < 0) { frame[0] = static_cast<uint64_t>(-11); return; } // -EAGAIN (no reply queued)
-            if (src_va != 0 && ensure_user(me, src_va, 28)) {
-                uint8_t *sa = reinterpret_cast<uint8_t *>(src_va);
-                for (uint32_t i = 0; i < 28; ++i) sa[i] = 0;
-                sa[0] = 10; sa[1] = 0; // AF_INET6
-                for (int i = 0; i < 16; ++i) sa[8 + i] = v6src[i];
-                if (srclen_va != 0 && ensure_user(me, srclen_va, 4)) *reinterpret_cast<uint32_t *>(srclen_va) = 28;
-            }
-            frame[0] = static_cast<uint64_t>(vr);
-            return;
-        }
-        if (k == FdKind::icmp_sock) {
-            // Userspace ping: poll for an echo reply. RAW returns IP+ICMP; DGRAM
-            // returns ICMP only (strip the IP header). nonblock -> a short poll.
-            uint8_t reply[1600]; uint8_t src_ip[4] = {0, 0, 0, 0};
-            const uint32_t tries = me->fds[fd].nonblock ? 1 : 200;
-            int32_t n = drivers::misaka_mail_recv_icmp(reply, sizeof(reply), src_ip, tries);
-            if (n <= 0) { frame[0] = static_cast<uint64_t>(me->fds[fd].nonblock ? -11 : -11); return; } // -EAGAIN
-            uint32_t off = 0;
-            if (me->fds[fd].sock_idx == 2 /*SOCK_DGRAM*/) off = (reply[0] & 0x0f) * 4; // skip IP header
-            uint32_t avail = static_cast<uint32_t>(n) - off;
-            const uint32_t w = avail < len ? avail : static_cast<uint32_t>(len);
-            uint8_t *ub = reinterpret_cast<uint8_t *>(buf);
-            for (uint32_t i = 0; i < w; ++i) ub[i] = reply[off + i];
-            if (src_va != 0 && ensure_user(me, src_va, 16)) {
-                uint8_t *sa = reinterpret_cast<uint8_t *>(src_va);
-                for (uint32_t i = 0; i < 16; ++i) sa[i] = 0;
-                sa[0] = 2; // AF_INET
-                for (uint32_t i = 0; i < 4; ++i) sa[4 + i] = src_ip[i];
-                if (srclen_va != 0 && ensure_user(me, srclen_va, 4)) *reinterpret_cast<uint32_t *>(srclen_va) = 16;
-            }
-            frame[0] = static_cast<uint64_t>(w);
-            return;
-        }
-        // Honour non-blocking recv: the fd's O_NONBLOCK (socket()/fcntl) OR a
-        // per-call MSG_DONTWAIT (0x40). musl getaddrinfo relies on -EAGAIN here.
-        const bool nb = me->fds[fd].nonblock || (frame[3] & 0x40u /*MSG_DONTWAIT*/) != 0;
-        int64_t r = 0;
-        if (k == FdKind::socket) {
-            uint8_t src_ip[4] = {};
-            uint16_t src_port = 0;
-            const int s = me->fds[fd].sock_idx;
-            // Native v6 loopback: a socket bound to a real v6 address serves ONLY
-            // from the v6 queue (never the v4 ring), reporting the TRUE 16-byte
-            // source. Blocking recv parks on AntennaRecv/sock_slot and is woken by
-            // v6_deliver -- so a cross-process / blocking native-v6 recv works.
-            if (me->fds[fd].is_v6 && v6_entry_for_slot(s) >= 0) {
-                const int idx = esper_running_index();
-                for (;;) {
-                    uint8_t v6src[16]; uint16_t v6sport = 0;
-                    const int64_t vr = v6_recv(s, v6src, &v6sport,
-                                               reinterpret_cast<uint8_t *>(buf), static_cast<uint32_t>(len));
-                    if (vr >= 0) {
-                        if (src_va != 0 && ensure_user(me, src_va, 28)) {
-                            uint8_t *sa = reinterpret_cast<uint8_t *>(src_va);
-                            for (uint32_t i = 0; i < 28; ++i) sa[i] = 0;
-                            sa[0] = 10; sa[1] = 0; // AF_INET6
-                            sa[2] = static_cast<uint8_t>(v6sport >> 8);
-                            sa[3] = static_cast<uint8_t>(v6sport & 0xff);
-                            for (int i = 0; i < 16; ++i) sa[8 + i] = v6src[i]; // full sin6_addr
-                            if (srclen_va != 0 && ensure_user(me, srclen_va, 4))
-                                *reinterpret_cast<uint32_t *>(srclen_va) = 28;
-                        }
-                        frame[0] = static_cast<uint64_t>(vr);
-                        return;
-                    }
-                    if (nb) { frame[0] = static_cast<uint64_t>(-11); return; } // -EAGAIN
-                    if (idx >= 0 && ipc_park_unless_ready(idx, Esper::IpcWaitKind::AntennaRecv, s, frame, v6_readable))
-                        return; // parked: svc replays recvfrom on wake
-                    if (idx < 0) { frame[0] = static_cast<uint64_t>(-11); return; }
-                    // became ready in the check-then-park window -- loop and re-pop
-                }
-            }
-            if (antenna_is_udp(s)) {
-                // ★ UDP recvfrom: gate the virtio RX drain on CPU0 and PARK
-                // off-CPU0. misaka_mail_drain() (inside antenna_recvfrom's
-                // blocking path) is the lock-free virtio RX consumer that
-                // network_tick OWNS and drives at 100 Hz, and network_tick is
-                // CPU0-gated; draining it from a non-CPU0 core races CPU0's tick
-                // over the used-ring index -> ring corruption. This mirrors the
-                // TCP read() path (fd_read_dispatch): CPU0 drains inline; off
-                // CPU0 we park on AntennaRecv and rely on CPU0's tick to deliver
-                // the datagram (antenna_deliver_udp now wakes AntennaRecv) and
-                // wake us. EL1 syscalls run IRQs-masked so network_tick cannot
-                // re-enter us here on our own core -- the only hazard is a
-                // cross-core drain, which the CPU0 gate removes.
-                const int idx = esper_running_index();
-                for (;;) {
-                    // CPU0 only: pull just-arrived datagrams off the NIC now
-                    // (don't wait for the 100 Hz tick). Off-CPU0 this is skipped
-                    // and CPU0's network_tick does the draining.
-                    if (arch::this_cpu_id() == 0) drivers::misaka_mail_drain();
-                    r = antenna_udp_try_recv(s, reinterpret_cast<uint8_t *>(buf),
-                                             static_cast<uint32_t>(len),
-                                             src_ip, &src_port);
-                    if (r != -11) break; // got a datagram (>=0) or a hard error
-                    // Ring empty. Honour O_NONBLOCK / MSG_DONTWAIT with -EAGAIN
-                    // -- musl getaddrinfo (res_msend) drains its DNS socket with
-                    // `while (recvfrom() >= 0)` on a SOCK_NONBLOCK socket and
-                    // needs -EAGAIN on the empty follow-up read. r is already -11.
-                    if (nb) break;
-                    // Blocking: park on AntennaRecv, re-checking readiness
-                    // atomically under g_esper_lock (the same lock the waker,
-                    // antenna_deliver_udp -> linux_ipc_wake, takes). If a
-                    // datagram was delivered in the check-then-park window we
-                    // loop and re-pop instead of sleeping -- no lost wakeup.
-                    if (idx >= 0 &&
-                        ipc_park_unless_ready(idx, Esper::IpcWaitKind::AntennaRecv,
-                                              s, frame, antenna_readable)) {
-                        return; // parked: svc replays recvfrom when we're woken
-                    }
-                    if (idx < 0) { r = -11; break; } // no Esper -> would-block
-                    // Became ready in the park window -- loop and re-pop.
-                }
-            } else {
-                r = antenna_recvfrom(s, reinterpret_cast<uint8_t *>(buf),
-                                     static_cast<uint32_t>(len),
-                                     src_ip, &src_port, 1000, nb);
-            }
-            if (r > 0 && src_va != 0 && me->fds[fd].is_v6 && ensure_user(me, src_va, 28)) {
-                // sockaddr_in6 with an IPv4-mapped (::ffff:src_ip) source address.
-                uint8_t *sa = reinterpret_cast<uint8_t *>(src_va);
-                for (uint32_t i = 0; i < 28; ++i) sa[i] = 0;
-                sa[0] = 10; sa[1] = 0; // AF_INET6
-                sa[2] = static_cast<uint8_t>(src_port >> 8);
-                sa[3] = static_cast<uint8_t>(src_port & 0xff);
-                sa[18] = 0xff; sa[19] = 0xff; // ::ffff: prefix in sin6_addr (offset 8..23)
-                for (uint32_t i = 0; i < 4; ++i) sa[20 + i] = src_ip[i];
-                if (srclen_va != 0 && ensure_user(me, srclen_va, 4)) {
-                    *reinterpret_cast<uint32_t *>(srclen_va) = 28;
-                }
-            } else if (r > 0 && src_va != 0 && ensure_user(me, src_va, 16)) {
-                uint8_t *sa = reinterpret_cast<uint8_t *>(src_va);
-                sa[0] = 2; sa[1] = 0;
-                sa[2] = static_cast<uint8_t>(src_port >> 8);
-                sa[3] = static_cast<uint8_t>(src_port & 0xff);
-                for (uint32_t i = 0; i < 4; ++i) sa[4 + i] = src_ip[i];
-                for (uint32_t i = 0; i < 8; ++i) sa[8 + i] = 0;
-                if (srclen_va != 0 && ensure_user(me, srclen_va, 4)) {
-                    *reinterpret_cast<uint32_t *>(srclen_va) = 16;
-                }
-            }
-        } else {
-            char src_path[108] = {};
-            uint32_t src_plen = 0;
-            r = inc_recvfrom(me->fds[fd].sock_idx,
-                             reinterpret_cast<uint8_t *>(buf),
-                             static_cast<uint32_t>(len),
-                             src_path, &src_plen, 1000);
-            if (r >= 0 && src_va != 0 && ensure_user(me, src_va, 110)) {
-                uint8_t *sa = reinterpret_cast<uint8_t *>(src_va);
-                sa[0] = 1; sa[1] = 0;
-                const uint32_t cap = src_plen > 108 ? 108 : src_plen;
-                for (uint32_t i = 0; i < cap; ++i) sa[2 + i] = static_cast<uint8_t>(src_path[i]);
-                if (cap < 108) sa[2 + cap] = 0;
-                if (srclen_va != 0 && ensure_user(me, srclen_va, 4)) {
-                    *reinterpret_cast<uint32_t *>(srclen_va) = 2 + cap + 1;
-                }
-            }
-        }
-        frame[0] = static_cast<uint64_t>(r);
+        const int64_t r = linux_message_call(me, frame);
+        if (r == kFdParked) return; // asleep, or the call was ended there
+        // (An error in the arguments of a replay does not undo what is done.)
+        frame[0] = r < 0 ? linux_xfer_cut_short(me, r) : static_cast<uint64_t>(r);
         return;
     }
     case 201 /*listen*/: {
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
         const uint64_t backlog = frame[1];
-        if (fd >= kMaxFds) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const FdKind k = me->fds[fd].kind;
-        const int s = me->fds[fd].sock_idx;
-        bool ok = false;
-        if (k == FdKind::socket) {
-            ok = antenna_tcp_listen(s, static_cast<uint32_t>(backlog));
-            // Native-v6 listener: mark its full-address bind entry so a native-v6
-            // connect (above) can find it and splice a loopback stream.
-            if (me->fds[fd].is_v6) { const int e = v6_entry_for_slot(s); if (e >= 0) { g_v6socks[e].listening = true; ok = true; } }
+        const Genten *const f = file_of(me, frame);
+        if (f == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }
+        const FdKind k = f->kind;
+        const int s = f->sock_idx;
+        if (!socket_kind(k)) { frame[0] = static_cast<uint64_t>(-88); return; } // -ENOTSOCK
+        if (const Wire w = wire_of(*f); !is_stream(w) && w != Wire::UnixPacket) {
+            frame[0] = static_cast<uint64_t>(-95); return; // -EOPNOTSUPP: it has no connections
         }
-        else if (k == FdKind::unix_sock) ok = inc_listen(s, static_cast<uint32_t>(backlog));
-        else { frame[0] = static_cast<uint64_t>(-9); return; }
-        frame[0] = ok ? 0 : static_cast<uint64_t>(-22);
-        return;
-    }
-    case 202 /*accept*/:
-    case 242 /*accept4*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        const uint64_t sa_va = frame[1];
-        const uint64_t len_va = frame[2];
-        if (fd >= kMaxFds) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const FdKind k = me->fds[fd].kind;
-        if (k != FdKind::socket && k != FdKind::unix_sock) {
-            frame[0] = static_cast<uint64_t>(-9); return;
-        }
-        const int s = me->fds[fd].sock_idx;
-        // Native-v6 TCP loopback listener: pull a spliced stream from its backlog.
-        if (k == FdKind::socket && me->fds[fd].is_v6) {
-            const int e = v6_entry_for_slot(s);
-            if (e >= 0 && g_v6socks[e].listening) {
-                if (g_v6socks[e].nback == 0) {
-                    const int idx = esper_running_index();
-                    if (idx >= 0 && linux_ipc_park(idx, Esper::IpcWaitKind::AntennaAccept, s, frame) >= 0) return;
-                    frame[0] = static_cast<uint64_t>(-11); return; // -EAGAIN
-                }
-                const int ss = g_v6socks[e].backlog[0];
-                for (int q = 0; q + 1 < g_v6socks[e].nback; ++q) g_v6socks[e].backlog[q] = g_v6socks[e].backlog[q + 1];
-                g_v6socks[e].nback--;
-                int newfd = -1;
-                for (uint32_t i = 0; i < kMaxFds; ++i) if (me->fds[i].kind == FdKind::closed) { newfd = static_cast<int>(i); break; }
-                if (newfd < 0) { v6stream_close(ss); frame[0] = static_cast<uint64_t>(-24); return; }
-                me->fds[newfd] = Fd{};
-                me->fds[newfd].kind = FdKind::v6_stream;
-                me->fds[newfd].sock_idx = ss;
-                me->fds[newfd].is_v6 = true;
-                // Peer sockaddr_in6 = the client endpoint's local address.
-                if (sa_va != 0 && ensure_user(me, sa_va, 28) && v6stream_valid(ss)) {
-                    uint8_t *sa = reinterpret_cast<uint8_t *>(sa_va);
-                    const int cp = g_v6streams[ss].peer;
-                    for (uint32_t i = 0; i < 28; ++i) sa[i] = 0;
-                    sa[0] = 10; sa[1] = 0; // AF_INET6
-                    if (cp >= 0 && g_v6streams[cp].used) {
-                        sa[2] = static_cast<uint8_t>(g_v6streams[cp].lport >> 8);
-                        sa[3] = static_cast<uint8_t>(g_v6streams[cp].lport & 0xff);
-                        for (int i = 0; i < 16; ++i) sa[8 + i] = g_v6streams[cp].laddr[i];
-                    }
-                    if (len_va != 0 && ensure_user(me, len_va, 4)) *reinterpret_cast<uint32_t *>(len_va) = 28;
-                }
-                frame[0] = static_cast<uint64_t>(newfd);
-                return;
-            }
-        }
-        int child = -1;
-        uint8_t peer_ip[4] = {};
-        uint16_t peer_port = 0;
-        char peer_path[108] = {};
-        uint32_t peer_plen = 0;
-        if (k == FdKind::socket) {
-            child = antenna_tcp_try_accept(s, peer_ip, &peer_port);
-        } else {
-            child = inc_try_accept(s, peer_path, &peer_plen);
-        }
-        if (child < 0) {
-            // Empty queue: park the Esper on the listen socket and let the
-            // producer side (deliver_tcp / inc_connect) wake us via
-            // linux_ipc_wake when a connection lands.
-            const int idx = esper_running_index();
-            const auto kind = (k == FdKind::socket)
-                                  ? Esper::IpcWaitKind::AntennaAccept
-                                  : Esper::IpcWaitKind::ChannelAccept;
-            if (idx >= 0 && linux_ipc_park(idx, kind, s, frame) >= 0) {
-                return; // resumed when a peer fires the wake; svc re-fires
-            }
-            frame[0] = static_cast<uint64_t>(-11); // -EAGAIN: nothing to switch to
-            return;
-        }
-        int newfd = -1;
-        for (uint32_t i = 0; i < kMaxFds; ++i) {
-            if (me->fds[i].kind == FdKind::closed) { newfd = static_cast<int>(i); break; }
-        }
-        if (newfd < 0) {
-            if (k == FdKind::socket) antenna_close(child); else inc_close(child);
-            frame[0] = static_cast<uint64_t>(-24); return;
-        }
-        me->fds[newfd] = Fd{};
-        me->fds[newfd].kind = k;
-        me->fds[newfd].sock_idx = child;
-        // Optional peer sockaddr (sockaddr_in for AF_INET, sockaddr_un for AF_UNIX).
-        if (sa_va != 0 && ensure_user(me, sa_va, 110)) {
-            uint8_t *sa = reinterpret_cast<uint8_t *>(sa_va);
-            if (k == FdKind::socket) {
-                sa[0] = 2; sa[1] = 0;
-                sa[2] = static_cast<uint8_t>(peer_port >> 8);
-                sa[3] = static_cast<uint8_t>(peer_port & 0xff);
-                for (uint32_t i = 0; i < 4; ++i) sa[4 + i] = peer_ip[i];
-                for (uint32_t i = 0; i < 8; ++i) sa[8 + i] = 0;
-                if (len_va != 0 && ensure_user(me, len_va, 4)) {
-                    *reinterpret_cast<uint32_t *>(len_va) = 16;
-                }
-            } else {
-                sa[0] = 1; sa[1] = 0; // AF_UNIX
-                const uint32_t cap = peer_plen > 108 ? 108 : peer_plen;
-                for (uint32_t i = 0; i < cap; ++i) sa[2 + i] = static_cast<uint8_t>(peer_path[i]);
-                if (cap < 108) sa[2 + cap] = 0;
-                if (len_va != 0 && ensure_user(me, len_va, 4)) {
-                    *reinterpret_cast<uint32_t *>(len_va) = 2 + cap + 1;
-                }
-            }
-        }
-        frame[0] = static_cast<uint64_t>(newfd);
+        // (-EINVAL: it is connected, or a unix one without a name.)
+        frame[0] = static_cast<uint64_t>(k == FdKind::socket ? antenna_listen(s, static_cast<int32_t>(backlog))
+                                                               : inc_listen(s, static_cast<uint32_t>(backlog), process_cred(me)));
         return;
     }
     case 19 /*eventfd2*/: {
@@ -7214,76 +7838,71 @@ void linux_syscall_dispatch(uint64_t *frame) {
         const uint32_t initval = static_cast<uint32_t>(frame[0]);
         const uint32_t flags = static_cast<uint32_t>(frame[1]);
         const bool semaphore = (flags & 0x01) != 0; // EFD_SEMAPHORE
-        const bool nonblock  = (flags & 0x800) != 0; // EFD_NONBLOCK
-        const int eid = eventfd_alloc(initval, semaphore, nonblock);
-        if (eid < 0) { frame[0] = static_cast<uint64_t>(-23); return; }
-        int newfd = -1;
-        for (uint32_t i = 0; i < kMaxFds; ++i) {
-            if (me->fds[i].kind == FdKind::closed) { newfd = static_cast<int>(i); break; }
+        if (flags & ~(0x01u | 0x800u | 0x80000u)) {
+            frame[0] = static_cast<uint64_t>(-22); return;
         }
-        if (newfd < 0) { eventfd_close(eid); frame[0] = static_cast<uint64_t>(-24); return; }
-        me->fds[newfd] = Fd{};
-        me->fds[newfd].kind = FdKind::eventfd;
-        me->fds[newfd].sock_idx = eid;
-        frame[0] = static_cast<uint64_t>(newfd);
+        const int eid = eventfd_alloc(initval, semaphore);
+        if (eid < 0) { frame[0] = static_cast<uint64_t>(eid); return; } // -ENFILE, -ENOMEM
+        frame[0] = static_cast<uint64_t>(install_event(me, FdKind::eventfd, eid, flags));
         return;
     }
     case 85 /*timerfd_create*/: {
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint32_t flags = static_cast<uint32_t>(frame[1]); // arg0=clockid (CNTPCT-based here)
-        const int tid = timerfd_alloc((flags & 0x800) != 0 /*TFD_NONBLOCK*/);
-        if (tid < 0) { frame[0] = static_cast<uint64_t>(-23); return; }
-        int newfd = -1;
-        for (uint32_t i = 0; i < kMaxFds; ++i)
-            if (me->fds[i].kind == FdKind::closed) { newfd = static_cast<int>(i); break; }
-        if (newfd < 0) { timerfd_close(tid); frame[0] = static_cast<uint64_t>(-24); return; }
-        me->fds[newfd] = Fd{};
-        me->fds[newfd].kind = FdKind::timerfd;
-        me->fds[newfd].sock_idx = tid;
-        frame[0] = static_cast<uint64_t>(newfd);
-        return;
-    }
-    case 86 /*timerfd_settime*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        const uint32_t flags = static_cast<uint32_t>(frame[1]); // TFD_TIMER_ABSTIME=1
-        const uint64_t newv = frame[2], oldv = frame[3];
-        if (fd >= kMaxFds || me->fds[fd].kind != FdKind::timerfd) { frame[0] = static_cast<uint64_t>(-9); return; }
-        TimerFd *t = timerfd_at(me->fds[fd].sock_idx);
-        if (t == nullptr || !ensure_user(me, newv, 32)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int64_t *its = reinterpret_cast<const int64_t *>(newv);
-        uint64_t freq = 0; asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-        if (freq == 0) freq = 62500000;
-        auto ticks = [&](int64_t s, int64_t ns) -> uint64_t {
-            return static_cast<uint64_t>(s) * freq +
-                   (static_cast<uint64_t>(ns) * freq) / 1000000000ull;
-        };
-        if (oldv != 0 && ensure_user(me, oldv, 32))
-            for (uint32_t i = 0; i < 4; ++i) reinterpret_cast<int64_t *>(oldv)[i] = 0;
-        if (its[2] == 0 && its[3] == 0) { t->expire_cnt = 0; t->interval_cnt = 0; } // disarm
-        else {
-            const uint64_t vt = ticks(its[2], its[3]);
-            t->expire_cnt = (flags & 1) ? vt : (read_cntpct() + vt); // ABSTIME: monotonic CNTPCT
-            t->interval_cnt = ticks(its[0], its[1]);
+        const int clock = static_cast<int32_t>(frame[0]);
+        const uint32_t flags = static_cast<uint32_t>(frame[1]);
+        if ((flags & ~(0x800u | 0x80000u)) ||
+            (clock != 0 && clock != 1 && clock != 7 && clock != 8 && clock != 9)) {
+            frame[0] = static_cast<uint64_t>(-22); return;
         }
-        frame[0] = 0;
+        if ((clock == 8 || clock == 9) && !(me->cap_eff & (1ULL << 35))) {
+            frame[0] = static_cast<uint64_t>(-1); return; // CAP_WAKE_ALARM
+        }
+        const int tid = timerfd_alloc(clock);
+        if (tid < 0) { frame[0] = static_cast<uint64_t>(tid); return; }
+        frame[0] = static_cast<uint64_t>(install_event(me, FdKind::timerfd, tid, flags));
         return;
     }
+    case 86 /*timerfd_settime*/:
     case 87 /*timerfd_gettime*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0], curv = frame[1];
-        if (fd >= kMaxFds || me->fds[fd].kind != FdKind::timerfd) { frame[0] = static_cast<uint64_t>(-9); return; }
-        TimerFd *t = timerfd_at(me->fds[fd].sock_idx);
-        if (t == nullptr || !ensure_user(me, curv, 32)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        uint64_t freq = 0; asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-        if (freq == 0) freq = 62500000;
-        int64_t *its = reinterpret_cast<int64_t *>(curv);
-        its[0] = static_cast<int64_t>(t->interval_cnt / freq);
-        its[1] = static_cast<int64_t>((t->interval_cnt % freq) * 1000000000ull / freq);
-        const uint64_t now = read_cntpct();
-        const uint64_t rem = (t->expire_cnt > now) ? (t->expire_cnt - now) : 0;
-        its[2] = static_cast<int64_t>(rem / freq);
-        its[3] = static_cast<int64_t>((rem % freq) * 1000000000ull / freq);
+        if (!me) { frame[0] = static_cast<uint64_t>(-14); return; }
+        const bool setting = nr == 86;
+        const uint32_t flags = static_cast<uint32_t>(frame[1]);
+        const uint64_t result = setting ? frame[3] : frame[1];
+        TimerFdSpec next{}, previous{};
+        if (setting) {
+            // it_interval precedes it_value. The two user addresses may
+            // alias or be unaligned; finish the entire input copy first.
+            uint64_t its[4];
+            if (!pr2_copy_from_user(me, frame[2], its, sizeof its)) {
+                frame[0] = static_cast<uint64_t>(-14); return;
+            }
+            if ((flags & ~3u) || poll_timespec_invalid(its[0], its[1]) ||
+                poll_timespec_invalid(its[2], its[3])) {
+                frame[0] = static_cast<uint64_t>(-22); return;
+            }
+            next.interval = timerfd_ns(its[0], its[1]);
+            next.value = timerfd_ns(its[2], its[3]);
+        }
+        const Genten *const f = file_of(me, frame);
+        if (f == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }
+        if (f->kind != FdKind::timerfd) { frame[0] = static_cast<uint64_t>(-22); return; }
+        if (setting) {
+            const int rc = timerfd_set_value(f->sock_idx, flags, next, me->time_shift,
+                                             (me->cap_eff & (1ULL << 35)) != 0, previous);
+            if (rc) { frame[0] = static_cast<uint64_t>(rc); return; }
+        } else if (!timerfd_get_value(f->sock_idx, previous)) {
+            frame[0] = static_cast<uint64_t>(-9); return;
+        }
+        if (!setting || result) {
+            // Linux commits settime even when copying the old value fails.
+            const uint64_t its[] = {previous.interval / 1000000000ULL,
+                                    previous.interval % 1000000000ULL,
+                                    previous.value / 1000000000ULL,
+                                    previous.value % 1000000000ULL};
+            if (!pr2_copy_to_user(me, result, its, sizeof its)) {
+                frame[0] = static_cast<uint64_t>(-14); return;
+            }
+        }
         frame[0] = 0;
         return;
     }
@@ -7292,589 +7911,120 @@ void linux_syscall_dispatch(uint64_t *frame) {
         const int32_t fd = static_cast<int32_t>(frame[0]);
         const uint64_t mask_va = frame[1];
         const uint32_t flags = static_cast<uint32_t>(frame[3]); // SFD_NONBLOCK=0x800
+        if (frame[2] != 8) { frame[0] = static_cast<uint64_t>(-22); return; }
         uint64_t mask = 0;
-        if (mask_va != 0 && ensure_user(me, mask_va, 8))
-            mask = *reinterpret_cast<const uint64_t *>(mask_va);
-        if (fd >= 0) { // update an existing signalfd's mask
-            if (static_cast<uint32_t>(fd) >= kMaxFds || me->fds[fd].kind != FdKind::signalfd) {
+        if (!pr2_copy_from_user(me, mask_va, &mask, sizeof(mask))) {
+            frame[0] = static_cast<uint64_t>(-14); return;
+        }
+        if (flags & ~(0x800u | 0x80000u)) {
+            frame[0] = static_cast<uint64_t>(-22); return;
+        }
+        mask &= ~((1ULL << (9 - 1)) | (1ULL << (19 - 1)));
+        if (fd != -1) { // update an existing signalfd's mask
+            const Genten *const f = file_of(me, frame);
+            if (f == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }
+            if (f->kind != FdKind::signalfd) { frame[0] = static_cast<uint64_t>(-22); return; }
+            if (!signalfd_set_mask(f->sock_idx, mask)) {
                 frame[0] = static_cast<uint64_t>(-9); return;
             }
-            SignalFd *s = signalfd_at(me->fds[fd].sock_idx);
-            if (s == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }
-            s->mask = mask;
+            // Whoever waits for what it brings looks again, in whatever process they are. (On Linux only
+            // those of the caller's do.)
+            const uint64_t lock_flags = anti_skill_lock_irqsave(g_esper_lock);
+            for (const Group *g = group_first_locked(); g != nullptr; g = g->all.after)
+                (void)item_ring_locked(bell_of(Thing::signals, g->identity), kHearIn);
+            anti_skill_unlock_irqrestore(g_esper_lock, lock_flags);
+            esper_kick_secondaries();
             frame[0] = static_cast<uint64_t>(fd);
             return;
         }
-        const int sid = signalfd_alloc(mask, (flags & 0x800) != 0);
-        if (sid < 0) { frame[0] = static_cast<uint64_t>(-23); return; }
-        int newfd = -1;
-        for (uint32_t i = 0; i < kMaxFds; ++i)
-            if (me->fds[i].kind == FdKind::closed) { newfd = static_cast<int>(i); break; }
-        if (newfd < 0) { signalfd_close(sid); frame[0] = static_cast<uint64_t>(-24); return; }
-        me->fds[newfd] = Fd{};
-        me->fds[newfd].kind = FdKind::signalfd;
-        me->fds[newfd].sock_idx = sid;
-        frame[0] = static_cast<uint64_t>(newfd);
+        const int sid = signalfd_alloc(mask);
+        if (sid < 0) { frame[0] = static_cast<uint64_t>(sid); return; }
+        frame[0] = static_cast<uint64_t>(install_event(me, FdKind::signalfd, sid, flags));
         return;
     }
     case 26 /*inotify_init1*/: {
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint32_t flags = static_cast<uint32_t>(frame[0]); // IN_NONBLOCK=0x800
-        const int iid = inotify_alloc((flags & 0x800) != 0);
-        if (iid < 0) { frame[0] = static_cast<uint64_t>(-24); return; } // -EMFILE
-        int newfd = -1;
-        for (uint32_t i = 0; i < kMaxFds; ++i)
-            if (me->fds[i].kind == FdKind::closed) { newfd = static_cast<int>(i); break; }
-        if (newfd < 0) { inotify_close(iid); frame[0] = static_cast<uint64_t>(-24); return; }
-        me->fds[newfd] = Fd{};
-        me->fds[newfd].kind = FdKind::inotify;
-        me->fds[newfd].sock_idx = iid;
-        frame[0] = static_cast<uint64_t>(newfd);
+        const uint32_t flags = static_cast<uint32_t>(frame[0]); // IN_NONBLOCK, IN_CLOEXEC
+        if ((flags & ~(0x800u | 0x80000u)) != 0) { frame[0] = static_cast<uint64_t>(-22); return; }
+        const int iid = kazakiri_new(me->euid);
+        if (iid < 0) { frame[0] = static_cast<uint64_t>(iid); return; } // -EMFILE: this user has too many
+        frame[0] = static_cast<uint64_t>(install_event(me, FdKind::inotify, iid, flags));
         return;
     }
-    case 27 /*inotify_add_watch*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        const uint64_t path_va = frame[1];
-        const uint32_t mask = static_cast<uint32_t>(frame[2]);
-        if (fd >= kMaxFds || me->fds[fd].kind != FdKind::inotify) { frame[0] = static_cast<uint64_t>(-9); return; }
-        if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        Inotify *in = inotify_at(me->fds[fd].sock_idx);
-        if (in == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }
-        char abs[kCwdCap];
-        if (!resolve_at(me, kAtFdCwd, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return; // -ENOENT
-        }
-        // The watch stores the path in kInotifyPathCap bytes; reject one that
-        // would be truncated rather than silently watching the wrong path (a
-        // truncated stored path never matches kazakiri_notify's full dirname, so
-        // events would be lost). Mirrors Linux's NAME_MAX/-ENAMETOOLONG.
-        uint32_t plen = 0; while (abs[plen] != 0) ++plen;
-        if (plen >= kInotifyPathCap) { frame[0] = static_cast<uint64_t>(-36); return; } // -ENAMETOOLONG
-        // Linux requires the watched path to exist (-ENOENT otherwise).
-        LateranEntry st;
-        if (!lateran_is_dir(abs) && !lateran_stat(abs, &st)) {
-            frame[0] = static_cast<uint64_t>(-2); return;
-        }
-        const int wd = inotify_add(in, abs, mask);
-        frame[0] = (wd >= 0) ? static_cast<uint64_t>(wd) : static_cast<uint64_t>(-28); // -ENOSPC
+    case 27 /*inotify_add_watch*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_watch(me, frame[0], frame[1], static_cast<uint32_t>(frame[2])));
         return;
-    }
     case 28 /*inotify_rm_watch*/: {
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        const int wd = static_cast<int>(frame[1]);
-        if (fd >= kMaxFds || me->fds[fd].kind != FdKind::inotify) { frame[0] = static_cast<uint64_t>(-9); return; }
-        Inotify *in = inotify_at(me->fds[fd].sock_idx);
-        if (in == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }
-        frame[0] = (inotify_rm(in, wd) == 0) ? 0 : static_cast<uint64_t>(-22); // -EINVAL
+        const Genten *const f = file_of(me, frame);
+        frame[0] = static_cast<uint64_t>(f == nullptr ? -9 : f->kind != FdKind::inotify ? -22 : kazakiri_unwatch(f->sock_idx, static_cast<int>(frame[1])));
         return;
-    }
-    case 20 /*epoll_create1*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const int eid = epoll_alloc();
-        if (eid < 0) { frame[0] = static_cast<uint64_t>(-23); return; }
-        int newfd = -1;
-        for (uint32_t i = 0; i < kMaxFds; ++i) {
-            if (me->fds[i].kind == FdKind::closed) { newfd = static_cast<int>(i); break; }
-        }
-        if (newfd < 0) { epoll_close(eid); frame[0] = static_cast<uint64_t>(-24); return; }
-        me->fds[newfd] = Fd{};
-        me->fds[newfd].kind = FdKind::epoll;
-        me->fds[newfd].sock_idx = eid;
-        frame[0] = static_cast<uint64_t>(newfd);
-        return;
-    }
-    case 21 /*epoll_ctl*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t epfd = frame[0];
-        const uint64_t op = frame[1];
-        const int32_t target = static_cast<int32_t>(frame[2]);
-        const uint64_t ev_va = frame[3];
-        if (epfd >= kMaxFds || me->fds[epfd].kind != FdKind::epoll) {
-            frame[0] = static_cast<uint64_t>(-9); return;
-        }
-        Epoll *ep = epoll_at(me->fds[epfd].sock_idx);
-        if (ep == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }
-        if (op == 1 /*EPOLL_CTL_ADD*/ || op == 3 /*EPOLL_CTL_MOD*/) {
-            if (!ensure_user(me, ev_va, 12)) { frame[0] = static_cast<uint64_t>(-14); return; }
-            const uint8_t *p = reinterpret_cast<const uint8_t *>(ev_va);
-            const uint32_t events = *reinterpret_cast<const uint32_t *>(p);
-            const uint64_t data = *reinterpret_cast<const uint64_t *>(p + 4);
-            // Find existing slot for target (MOD/dup ADD) or first free.
-            int slot = -1;
-            for (uint32_t i = 0; i < kEpollMaxRegs; ++i) {
-                if (ep->regs[i].fd == target) { slot = static_cast<int>(i); break; }
-            }
-            if (slot < 0) {
-                for (uint32_t i = 0; i < kEpollMaxRegs; ++i) {
-                    if (ep->regs[i].fd < 0) { slot = static_cast<int>(i); break; }
-                }
-            }
-            if (slot < 0) { frame[0] = static_cast<uint64_t>(-28); return; } // -ENOSPC
-            ep->regs[slot].fd = target;
-            ep->regs[slot].events = events;
-            ep->regs[slot].data = data;
-            frame[0] = 0;
-            return;
-        }
-        if (op == 2 /*EPOLL_CTL_DEL*/) {
-            for (uint32_t i = 0; i < kEpollMaxRegs; ++i) {
-                if (ep->regs[i].fd == target) { ep->regs[i] = EpollReg{}; break; }
-            }
-            frame[0] = 0;
-            return;
-        }
-        frame[0] = static_cast<uint64_t>(-22);
-        return;
-    }
-    case 22 /*epoll_pwait*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t epfd = frame[0];
-        const uint64_t out_va = frame[1];
-        const uint64_t maxev = frame[2];
-        const int64_t timeout_ms = static_cast<int64_t>(frame[3]); // -1 = infinite
-        if (epfd >= kMaxFds || me->fds[epfd].kind != FdKind::epoll) {
-            frame[0] = static_cast<uint64_t>(-9); return;
-        }
-        Epoll *ep = epoll_at(me->fds[epfd].sock_idx);
-        if (ep == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const int pidx = esper_running_index();
-        // epoll_pwait's 5th arg (frame[4]) is a sigmask swapped in for the wait,
-        // exactly like ppoll's. Read it ONCE on first entry and cache across
-        // park-replays (see the long note on ppoll: re-reading per replay raced
-        // SIGCHLD delivery and hung logout).
-        uint64_t eff_mask;
-        if (me->poll_armed) {
-            eff_mask = me->poll_eff_mask;
-        } else {
-            eff_mask = me->sig_mask;
-            if (frame[4] != 0 && ensure_user(me, frame[4], 8))
-                eff_mask = *reinterpret_cast<const uint64_t *>(frame[4]);
-            me->poll_eff_mask = eff_mask;
-        }
-        // Cap events written: a huge maxevents would overflow maxev*12 (#3 class).
-        const uint64_t evcap = (maxev < kEpollMaxRegs) ? maxev : kEpollMaxRegs;
-        for (;;) {
-            // Snapshot poll gen BEFORE scanning so a producer that fires in the
-            // check-then-park window is caught by poll_gen_changed (lost-wakeup
-            // free, mirrors ppoll). timerfd/signalfd are time-/signal-driven and
-            // don't bump the gen -- the 100 Hz network_tick EpollWait re-kick is
-            // what re-checks them, plus the deadline below bounds the wait.
-            const uint32_t gen0 = linux_poll_gen();
-            // A signal deliverable under eff_mask interrupts the wait with -EINTR
-            // and runs its handler (mirrors ppoll's reaper path).
-            {
-                const uint64_t deliverable = me->sig_pending & ~eff_mask;
-                if (deliverable != 0) {
-                    const int sig = __builtin_ctzll(deliverable) + 1;
-                    frame[0] = static_cast<uint64_t>(-4); // -EINTR
-                    if (linux_deliver_signal(me, sig, frame)) {
-                        me->poll_armed = false;
-                        return; // handler entered; yields -EINTR via sigreturn
-                    }
-                    frame[0] = epfd; // delivery failed: restore arg0 for park-replay
-                    const uint64_t h = me->sig_handler[sig];
-                    if (h == 0 /*SIG_DFL*/ || h == 1 /*SIG_IGN*/)
-                        sig_consume_pending(me, sig);
-                }
-            }
-            // Scan registrations through the single readiness source of truth
-            // (linux_fd_revents) so timerfd/signalfd/every fd kind are handled
-            // identically to poll() -- the old hand-rolled table here silently
-            // omitted timerfd, so an epoll on a timerfd never woke.
-            uint64_t count = 0;
-            if (out_va != 0 && out_va < 0x8000000000ULL &&
-                ensure_user(me, out_va, evcap * 12)) {
-                uint8_t *out = reinterpret_cast<uint8_t *>(out_va);
-                for (uint32_t i = 0; i < kEpollMaxRegs && count < maxev; ++i) {
-                    const EpollReg &rg = ep->regs[i];
-                    if (rg.fd < 0 || static_cast<uint32_t>(rg.fd) >= kMaxFds) continue;
-                    if (me->fds[rg.fd].kind == FdKind::closed) continue;
-                    uint32_t re = linux_fd_revents(me, rg.fd);
-                    re &= rg.events | 0x18u; // EPOLLERR|EPOLLHUP reported regardless
-                    if (re != 0) {
-                        *reinterpret_cast<uint32_t *>(out + count * 12) = re;
-                        *reinterpret_cast<uint64_t *>(out + count * 12 + 4) = rg.data;
-                        ++count;
-                    }
-                }
-            }
-            if (count > 0) { me->poll_armed = false; frame[0] = count; return; }
-            if (timeout_ms == 0) { me->poll_armed = false; frame[0] = 0; return; }
-            // Arm the timeout once; it must survive park-replays (each wake re-runs
-            // this syscall from the top). last_order_ticks() is 100 Hz = 10 ms/tick.
-            if (!me->poll_armed) {
-                me->poll_armed = true;
-                me->poll_deadline = (timeout_ms < 0) ? 0 /*infinite*/
-                    : (last_order_ticks() + static_cast<uint64_t>(timeout_ms) / 10 + 1);
-            }
-            if (me->poll_deadline != 0 && last_order_ticks() >= me->poll_deadline) {
-                me->poll_armed = false; frame[0] = 0; return; // timed out
-            }
-            if (pidx < 0) { me->poll_armed = false; frame[0] = 0; return; }
-            // Park only if no producer fired since gen0 and no eff_mask-deliverable
-            // signal is pending (re-checked atomically under g_esper_lock). The
-            // 100 Hz network_tick wildcard EpollWait wake replays us so a timerfd
-            // deadline that passes while parked is noticed on the next tick.
-            if (ipc_park_unless_ready(pidx, Esper::IpcWaitKind::EpollWait,
-                                      static_cast<int>(gen0), frame,
-                                      poll_gen_changed, eff_mask)) {
-                return; // parked; svc replays the epoll_pwait on wake
-            }
-            // gen changed in the park window -> re-scan (loop).
-        }
     }
     case 199 /*socketpair*/: {
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t domain = frame[0];
-        const uint64_t type = frame[1] & 0x7f;
+        const uint64_t domain = frame[0], type = frame[1] & 0xf, proto = frame[2];
         const uint64_t out_va = frame[3];
-        if (domain != 1 /*AF_UNIX*/ || type != 1 /*SOCK_STREAM*/) {
-            frame[0] = static_cast<uint64_t>(-93); return;
-        }
-        if (!ensure_user(me, out_va, 8)) { frame[0] = static_cast<uint64_t>(-14); return; }
+        if ((frame[1] & 0xfff7f7f0u) != 0) { frame[0] = static_cast<uint64_t>(-22); return; }
+        int64_t no = 0;
+        if (domain != 1 /*AF_UNIX*/) no = domain == 2 || domain == 10 || domain == 16 ? -95 : -97; // -EOPNOTSUPP, -EAFNOSUPPORT
+        else if (proto > 1) no = -93;
+        else if (type != 1 && type != 2 && type != 3 && type != 5) no = type > 10 ? -22 : -94;
+        if (no != 0) { frame[0] = static_cast<uint64_t>(no); return; }
         int pair[2] = {-1, -1};
-        if (!inc_socketpair(pair)) { frame[0] = static_cast<uint64_t>(-23); return; }
-        int fd_a = -1, fd_b = -1;
-        for (uint32_t i = 0; i < kMaxFds; ++i) {
-            if (me->fds[i].kind != FdKind::closed) continue;
-            if (fd_a < 0) { fd_a = static_cast<int>(i); continue; }
-            fd_b = static_cast<int>(i); break;
-        }
-        if (fd_a < 0 || fd_b < 0) {
-            inc_close(pair[0]); inc_close(pair[1]);
-            frame[0] = static_cast<uint64_t>(-24); return;
-        }
-        me->fds[fd_a] = Fd{}; me->fds[fd_a].kind = FdKind::unix_sock; me->fds[fd_a].sock_idx = pair[0];
-        me->fds[fd_b] = Fd{}; me->fds[fd_b].kind = FdKind::unix_sock; me->fds[fd_b].sock_idx = pair[1];
-        int32_t *out = reinterpret_cast<int32_t *>(out_va);
-        out[0] = fd_a; out[1] = fd_b;
-        frame[0] = 0;
+        no = inc_socketpair(pair, type == 3 ? 2 : static_cast<uint8_t>(type), me->net_ns, process_cred(me));
+        if (no != 0) { frame[0] = static_cast<uint64_t>(no); return; }
+        Genten a, b;
+        a.kind = b.kind = FdKind::unix_sock;
+        a.sock_idx = pair[0];
+        b.sock_idx = pair[1];
+        a.flags = b.flags = static_cast<uint32_t>(frame[1]) & kOpenNonblock;
+        frame[0] = static_cast<uint64_t>(linux_install_pair(me, a, b, (frame[1] & kOpenCloexec) != 0, out_va));
         return;
     }
     case 208 /*setsockopt*/:
-        // Accept-and-ignore: SO_REUSEADDR / TCP_NODELAY / SO_KEEPALIVE etc.
-        // don't change our (single-bind, no-Nagle) behaviour, so silently
-        // succeeding is correct for sshd's setup.
-        frame[0] = 0;
-        return;
-    case 209 /*getsockopt*/: {
-        // Must WRITE *optval (callers read it). Common: SO_ERROR (level
-        // SOL_SOCKET=1, opt=4) after connect -> report 0. SPECIAL CASE:
-        // IP_OPTIONS (level IPPROTO_IP=0, opt=4) -- sshd queries this to detect
-        // IP source-routing and DISCONNECTS pre-auth if optlen != 0. A normal
-        // TCP connection has no IP options, so report zero length.
-        const uint64_t level = frame[1];
-        const uint64_t optname = frame[2];
-        const uint64_t optval_va = frame[3];
-        const uint64_t optlen_va = frame[4];
-        if (optlen_va == 0 || !ensure_user(me, optlen_va, 4)) { frame[0] = 0; return; }
-        if (level == 0 /*IPPROTO_IP*/ && optname == 4 /*IP_OPTIONS*/) {
-            *reinterpret_cast<uint32_t *>(optlen_va) = 0; // no IP options present
-            frame[0] = 0;
+        if (socket_option_supported(frame)) {
+            frame[0] = static_cast<uint64_t>(socket_option_io(me, frame, true));
             return;
         }
-        if (level == 1 /*SOL_SOCKET*/ && optname == 3 /*SO_TYPE*/) {
-            // Report the real socket type (was the 0 catch-all). Libraries that
-            // inspect an inherited fd query SO_TYPE to learn if it's a stream or
-            // datagram socket. UDP Antennas -> SOCK_DGRAM(2); everything else
-            // (TCP + AF_UNIX, both stream) -> SOCK_STREAM(1).
-            const uint32_t fd = static_cast<uint32_t>(frame[0]);
-            int32_t type = 1; // SOCK_STREAM
-            if (fd < kMaxFds && me->fds[fd].kind == FdKind::socket &&
-                antenna_is_udp(me->fds[fd].sock_idx)) {
-                type = 2; // SOCK_DGRAM
-            }
-            if (optval_va != 0 && ensure_user(me, optval_va, 4)) {
-                *reinterpret_cast<int32_t *>(optval_va) = type;
-            }
-            *reinterpret_cast<uint32_t *>(optlen_va) = 4;
-            frame[0] = 0;
-            return;
-        }
-        uint32_t cap = *reinterpret_cast<uint32_t *>(optlen_va);
-        if (cap > 4) cap = 4;
-        if (optval_va != 0 && ensure_user(me, optval_va, cap)) {
-            for (uint32_t i = 0; i < cap; ++i)
-                reinterpret_cast<uint8_t *>(optval_va)[i] = 0;
-        }
-        *reinterpret_cast<uint32_t *>(optlen_va) = cap;
-        frame[0] = 0;
+        frame[0] = static_cast<uint64_t>(linux_socket_option(me, frame, true));
         return;
-    }
-    case 210 /*shutdown*/:
-        frame[0] = 0;
+    case 209 /*getsockopt*/:
+        frame[0] = static_cast<uint64_t>(socket_option_supported(frame) ? socket_option_io(me, frame, false)
+                                                                        : linux_socket_option(me, frame, false));
         return;
-
-    // ---- OpenSSH bring-up: SCM_RIGHTS fd passing + sandbox/chroot stubs -----
-    // sendmsg/recvmsg parse the kernel's user_msghdr ABI (msg_iovlen and
-    // msg_controllen are 8-byte size_t at 0x18/0x28; cmsg_len is 8-byte at
-    // off 0, level/type at 8/12, CMSG_DATA at +16). musl's user structs are
-    // binary-compatible on little-endian once their pad words are zeroed,
-    // which every sender (OpenSSH's mm_send_fd) does via memset. Flags
-    // (MSG_NOSIGNAL/MSG_DONTWAIT) don't change our cooperative behaviour.
-    case 211 /*sendmsg*/: {
+    case 210 /*shutdown*/: {
+        // shutdown(fd, how): end one direction of a connection -- SHUT_RD (0),
+        // SHUT_WR (1) -- or both (2), and keep the descriptor. After SHUT_WR
+        // the peer reads end-of-file and can still answer; that is how a
+        // client says "this was all" without hanging up. It used to return 0
+        // and do nothing, so the peer waited for an end that never came.
         if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        const uint64_t msg_va = frame[1];
-        if (fd >= kMaxFds) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const FdKind k = me->fds[fd].kind;
-        if (k != FdKind::socket && k != FdKind::unix_sock && k != FdKind::netlink) {
-            frame[0] = static_cast<uint64_t>(-9); return;
-        }
-        if (!ensure_user(me, msg_va, 56)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint8_t *mh = reinterpret_cast<const uint8_t *>(msg_va);
-        const uint64_t iov_va  = *reinterpret_cast<const uint64_t *>(mh + 0x10);
-        const uint64_t iovlen  = *reinterpret_cast<const uint64_t *>(mh + 0x18);
-        const uint64_t ctrl_va = *reinterpret_cast<const uint64_t *>(mh + 0x20);
-        const uint64_t ctrllen = *reinterpret_cast<const uint64_t *>(mh + 0x28);
-
-        // Gather the iovec payload into a staging buffer (monitor messages are
-        // small; a short write just makes the caller send the rest).
-        uint8_t stage[2048];
-        uint32_t total = 0;
-        if (iov_va != 0 && iovlen > 0 && iovlen <= 1024 && ensure_user(me, iov_va, iovlen * 16)) {
-            const uint8_t *iov = reinterpret_cast<const uint8_t *>(iov_va);
-            for (uint64_t i = 0; i < iovlen && total < sizeof(stage); ++i) {
-                const uint64_t base = *reinterpret_cast<const uint64_t *>(iov + i * 16);
-                const uint64_t len  = *reinterpret_cast<const uint64_t *>(iov + i * 16 + 8);
-                if (base == 0 || len == 0 || !ensure_user(me, base, len)) continue;
-                const uint8_t *src = reinterpret_cast<const uint8_t *>(base);
-                for (uint64_t j = 0; j < len && total < sizeof(stage); ++j)
-                    stage[total++] = src[j];
-            }
-        }
-
-        if (k == FdKind::netlink) { // sendmsg of a netlink request -> generate the dump
-            frame[0] = static_cast<uint64_t>(netlink_send(me->fds[fd].sock_idx, stage, total));
-            return;
-        }
-
-        // SCM_RIGHTS control message (AF_UNIX only). Snapshot each named fd,
-        // take a backend ref so it survives the sender close()ing it, and queue
-        // it on the peer *before* the bytes go out -- cooperative scheduling
-        // keeps attach+send atomic, so a receiver that sees the bytes will
-        // already find the fds parked.
-        if (k == FdKind::unix_sock && ctrl_va != 0 && ctrllen >= 16 &&
-            ensure_user(me, ctrl_va, ctrllen)) {
-            const uint8_t *cm = reinterpret_cast<const uint8_t *>(ctrl_va);
-            const uint64_t cmsg_len  = *reinterpret_cast<const uint64_t *>(cm + 0);
-            const int32_t cmsg_level = *reinterpret_cast<const int32_t *>(cm + 8);
-            const int32_t cmsg_type  = *reinterpret_cast<const int32_t *>(cm + 12);
-            if (cmsg_level == 1 /*SOL_SOCKET*/ && cmsg_type == 1 /*SCM_RIGHTS*/ &&
-                cmsg_len >= 16 && cmsg_len <= ctrllen) {
-                const uint32_t nfd = static_cast<uint32_t>((cmsg_len - 16) / 4);
-                const int32_t *fdarr = reinterpret_cast<const int32_t *>(cm + 16);
-                Fd passed[kChannelScmMax];
-                uint32_t npass = 0;
-                for (uint32_t i = 0; i < nfd && npass < kChannelScmMax; ++i) {
-                    const int sfd = fdarr[i];
-                    if (sfd < 0 || static_cast<uint32_t>(sfd) >= kMaxFds) continue;
-                    if (me->fds[sfd].kind == FdKind::closed) continue;
-                    passed[npass] = me->fds[sfd];
-                    linux_ref_fd_backend(passed[npass]);
-                    ++npass;
-                }
-                const uint32_t moved = inc_attach_fds(me->fds[fd].sock_idx, passed, npass);
-                for (uint32_t i = moved; i < npass; ++i)
-                    linux_release_fd_backend(passed[i]); // peer queue full -> undo
-            }
-        }
-
-        int64_t r = (k == FdKind::unix_sock)
-                        ? inc_send(me->fds[fd].sock_idx, stage, total)
-                        : antenna_tcp_send(me->fds[fd].sock_idx, stage, total);
-        frame[0] = static_cast<uint64_t>(r);
+        const uint64_t how = frame[1];
+        const Genten *const f = file_of(me, frame);
+        if (f == nullptr) { frame[0] = static_cast<uint64_t>(-9); return; } // -EBADF
+        const FdKind k = f->kind;
+        if (!socket_kind(k)) { frame[0] = static_cast<uint64_t>(-88); return; }
+        if (k == FdKind::netlink) { frame[0] = static_cast<uint64_t>(-95); return; } // -EOPNOTSUPP
+        if (how > 2) { frame[0] = static_cast<uint64_t>(-22); return; }    // -EINVAL
+        frame[0] = static_cast<uint64_t>(k == FdKind::unix_sock ? inc_shutdown(f->sock_idx, static_cast<int>(how))
+                                                                : antenna_shutdown(f->sock_idx, static_cast<int>(how)));
         return;
     }
-    case 212 /*recvmsg*/: {
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-14); return; }
-        const uint64_t fd = frame[0];
-        const uint64_t msg_va = frame[1];
-        if (fd >= kMaxFds) { frame[0] = static_cast<uint64_t>(-9); return; }
-        const FdKind k = me->fds[fd].kind;
-        if (k != FdKind::socket && k != FdKind::unix_sock && k != FdKind::netlink) {
-            frame[0] = static_cast<uint64_t>(-9); return;
-        }
-        if (!ensure_user(me, msg_va, 56)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        uint8_t *mh = reinterpret_cast<uint8_t *>(msg_va);
-        const uint64_t iov_va  = *reinterpret_cast<const uint64_t *>(mh + 0x10);
-        const uint64_t iovlen  = *reinterpret_cast<const uint64_t *>(mh + 0x18);
-        const uint64_t ctrl_va = *reinterpret_cast<const uint64_t *>(mh + 0x20);
-        const uint64_t ctrllen = *reinterpret_cast<const uint64_t *>(mh + 0x28);
 
-        uint64_t cap = 0;
-        if (iov_va != 0 && iovlen > 0 && iovlen <= 1024 && ensure_user(me, iov_va, iovlen * 16)) {
-            const uint8_t *iov = reinterpret_cast<const uint8_t *>(iov_va);
-            for (uint64_t i = 0; i < iovlen; ++i)
-                cap += *reinterpret_cast<const uint64_t *>(iov + i * 16 + 8);
-        }
-        uint8_t stage[2048];
-        const uint32_t want = cap > sizeof(stage) ? sizeof(stage)
-                                                  : static_cast<uint32_t>(cap);
-        if (k == FdKind::netlink) { // recvmsg the generated netlink dump, scattered into the iovec
-            const int64_t nr = netlink_recv(me->fds[fd].sock_idx, stage, want);
-            uint64_t done = 0;
-            if (nr > 0 && iov_va != 0 && ensure_user(me, iov_va, iovlen * 16)) {
-                const uint8_t *iov = reinterpret_cast<const uint8_t *>(iov_va);
-                for (uint64_t i = 0; i < iovlen && done < static_cast<uint64_t>(nr); ++i) {
-                    const uint64_t base = *reinterpret_cast<const uint64_t *>(iov + i * 16);
-                    const uint64_t len  = *reinterpret_cast<const uint64_t *>(iov + i * 16 + 8);
-                    if (base == 0 || len == 0 || !ensure_user(me, base, len)) continue;
-                    uint8_t *dst = reinterpret_cast<uint8_t *>(base);
-                    for (uint64_t j = 0; j < len && done < static_cast<uint64_t>(nr); ++j) dst[j] = stage[done++];
-                }
-            }
-            // source address = sockaddr_nl{ nl_family=AF_NETLINK, nl_pid=0 (kernel) }
-            const uint64_t name_va = *reinterpret_cast<const uint64_t *>(mh + 0x00);
-            const uint32_t namelen = *reinterpret_cast<const uint32_t *>(mh + 0x08);
-            if (name_va != 0 && namelen >= 12 && ensure_user(me, name_va, 12)) {
-                uint8_t *na = reinterpret_cast<uint8_t *>(name_va);
-                na[0] = 16; na[1] = 0;                    // nl_family = AF_NETLINK
-                for (int b = 2; b < 12; ++b) na[b] = 0;   // pad + nl_pid + nl_groups = 0
-                *reinterpret_cast<uint32_t *>(mh + 0x08) = 12; // msg_namelen
-            } else {
-                *reinterpret_cast<uint32_t *>(mh + 0x08) = 0;
-            }
-            *reinterpret_cast<uint64_t *>(mh + 0x28) = 0; // msg_controllen = 0
-            *reinterpret_cast<int32_t *>(mh + 0x30) = 0;  // msg_flags = 0
-            frame[0] = static_cast<uint64_t>(nr);
-            return;
-        }
-        int64_t r = 0;
-        uint8_t udp_src_ip[4] = {}; uint16_t udp_src_port = 0; bool is_udp = false;
-        if (want > 0) {
-            // Non-blocking recv first; if the ring is empty, PARK (yield to the
-            // scheduler) rather than busy-spinning a blocking recv with IRQs
-            // masked. On a uniprocessor the peer that fills the ring (e.g. the
-            // OpenSSH privsep monitor<->child socketpair) cannot be scheduled
-            // while we spin, and the masked timer's frozen tick makes the
-            // blocking recv's deadline never expire -> a hard deadlock that
-            // also freezes the 100 Hz NIC-drain tick. Mirrors read()'s path.
-            const int sidx = me->fds[fd].sock_idx;
-            bool peer_gone = false;
-            if (k == FdKind::unix_sock) {
-                r = inc_try_recv(sidx, stage, want, &peer_gone);
-            } else if (antenna_is_udp(sidx)) {
-                // ★ UDP: dequeue ONE datagram (non-blocking), capturing the source
-                // for msg_name. The old code ran antenna_tcp_try_recv for every
-                // AF_INET socket, which returns -EBADF on a UDP socket -- so musl
-                // getaddrinfo (which recvmsg's its UDP DNS socket) never got the
-                // reply and DNS failed (apt could only reach a raw-IP repo).
-                is_udp = true;
-                r = antenna_recvfrom(sidx, stage, want, udp_src_ip, &udp_src_port, 0, /*nonblock=*/true);
-                if (r == -11) r = 0; // -EAGAIN -> would-block; park below like TCP
-            } else {
-                r = antenna_tcp_try_recv(sidx, stage, want, &peer_gone);
-            }
-            if (r == 0 && !peer_gone) {
-                const int eidx = esper_running_index();
-                const Esper::IpcWaitKind wk = (k == FdKind::unix_sock)
-                    ? Esper::IpcWaitKind::ChannelRecv
-                    : Esper::IpcWaitKind::AntennaRecv;
-                if (eidx >= 0 && linux_ipc_park(eidx, wk, sidx, frame) >= 0) {
-                    return; // svc replays recvmsg when the peer wakes us
-                }
-            }
-        }
-        if (r < 0) { frame[0] = static_cast<uint64_t>(r); return; }
-
-        // Scatter received bytes back into the iovec.
-        uint32_t off = 0;
-        if (r > 0 && iov_va != 0) {
-            const uint8_t *iov = reinterpret_cast<const uint8_t *>(iov_va);
-            for (uint64_t i = 0; i < iovlen && off < static_cast<uint32_t>(r); ++i) {
-                const uint64_t base = *reinterpret_cast<const uint64_t *>(iov + i * 16);
-                const uint64_t len  = *reinterpret_cast<const uint64_t *>(iov + i * 16 + 8);
-                if (base == 0 || len == 0 || !ensure_user(me, base, len)) continue;
-                uint8_t *dst = reinterpret_cast<uint8_t *>(base);
-                for (uint64_t j = 0; j < len && off < static_cast<uint32_t>(r); ++j)
-                    dst[j] = stage[off++];
-            }
-        }
-
-        // Fill msg_name with the datagram source (UDP) so a caller like musl's
-        // getaddrinfo can verify the DNS reply came from the nameserver. msghdr:
-        // msg_name ptr @0x00, msg_namelen (u32) @0x08.
-        if (is_udp && r > 0) {
-            const uint64_t name_va = *reinterpret_cast<const uint64_t *>(mh + 0x00);
-            const uint32_t name_cap = *reinterpret_cast<const uint32_t *>(mh + 0x08);
-            if (name_va != 0 && name_cap >= 16 && ensure_user(me, name_va, 16)) {
-                uint8_t *na = reinterpret_cast<uint8_t *>(name_va);
-                na[0] = 2; na[1] = 0; // AF_INET
-                na[2] = static_cast<uint8_t>(udp_src_port >> 8);
-                na[3] = static_cast<uint8_t>(udp_src_port & 0xff);
-                for (uint32_t i = 0; i < 4; ++i) na[4 + i] = udp_src_ip[i];
-                for (uint32_t i = 0; i < 8; ++i) na[8 + i] = 0;
-                *reinterpret_cast<uint32_t *>(mh + 0x08) = 16; // msg_namelen
-            }
-        }
-
-        // Deliver in-flight SCM_RIGHTS fds: move them out of the channel, install
-        // each into our fd table (ownership transfers, no extra ref), and write
-        // the new fd numbers + a SCM_RIGHTS cmsg header back to msg_control.
-        uint64_t out_ctrllen = 0;
-        if (k == FdKind::unix_sock && ctrl_va != 0 && ctrllen >= 16 &&
-            ensure_user(me, ctrl_va, ctrllen)) {
-            uint32_t room = static_cast<uint32_t>((ctrllen - 16) / 4);
-            if (room > kChannelScmMax) room = kChannelScmMax;
-            Fd got[kChannelScmMax];
-            const uint32_t ngot = inc_take_fds(me->fds[fd].sock_idx, got, room);
-            if (ngot > 0) {
-                uint8_t *cm = reinterpret_cast<uint8_t *>(ctrl_va);
-                int32_t *fdarr = reinterpret_cast<int32_t *>(cm + 16);
-                uint32_t installed = 0;
-                for (uint32_t i = 0; i < ngot; ++i) {
-                    const int nfd = linux_install_fd(me, got[i]);
-                    if (nfd < 0) { linux_release_fd_backend(got[i]); continue; }
-                    fdarr[installed++] = nfd;
-                }
-                if (installed > 0) {
-                    const uint64_t clen = 16 + static_cast<uint64_t>(installed) * 4;
-                    *reinterpret_cast<uint64_t *>(cm + 0) = clen;  // cmsg_len = CMSG_LEN
-                    *reinterpret_cast<int32_t *>(cm + 8)  = 1;     // SOL_SOCKET
-                    *reinterpret_cast<int32_t *>(cm + 12) = 1;     // SCM_RIGHTS
-                    // msg_controllen must be CMSG_SPACE (header + 8-aligned data),
-                    // NOT CMSG_LEN. OpenSSH mm_receive_fd checks it == CMSG_SPACE
-                    // exactly; returning CMSG_LEN (20 for 1 fd) made it reject the
-                    // pty fd with "receive fds failed". CMSG_SPACE(n*4)=16+align8(n*4).
-                    out_ctrllen = 16 + ((static_cast<uint64_t>(installed) * 4 + 7) & ~uint64_t(7));
-                }
-            }
-        }
-        *reinterpret_cast<uint64_t *>(mh + 0x28) = out_ctrllen; // msg_controllen
-        *reinterpret_cast<uint32_t *>(mh + 0x30) = 0;           // msg_flags
-        frame[0] = static_cast<uint64_t>(r);
-        return;
-    }
+    // ---- prctl: what is Index's own; the rest is [Metamorphose] ------------------
     case 167 /*prctl*/: {
-        // No capabilities/dumpable/seccomp enforcement, but sshd sets these at
-        // startup and treats failure as fatal. Honour PR_SET_NAME (so `ps`
-        // reflects it); accept everything else silently. PR_SET_SECCOMP(22)
-        // would arrive here too -- we have no seccomp, so OpenSSH must be built
-        // with the rlimit sandbox; accepting keeps the rlimit path's prctls
-        // (DUMPABLE/KEEPCAPS/NO_NEW_PRIVS) from aborting it.
-        // Capability bounding/ambient ops (libcap/runc/setpriv). Stored only --
-        // no privilege enforcement off these bits, so they grant nothing.
-        if (me != nullptr && frame[0] == 23 /*PR_CAPBSET_READ*/) {
-            const uint64_t cap = frame[1];
-            frame[0] = (cap < 64 && (me->cap_bnd & (1ull << cap))) ? 1 : 0;
-            return;
-        }
-        if (me != nullptr && frame[0] == 24 /*PR_CAPBSET_DROP*/) {
-            const uint64_t cap = frame[1];
-            if (cap < 64) me->cap_bnd &= ~(1ull << cap);
-            frame[0] = 0;
-            return;
-        }
-        if (me != nullptr && frame[0] == 47 /*PR_CAP_AMBIENT*/) {
-            const uint64_t op = frame[1], cap = frame[2];
-            if (op == 1 /*IS_SET*/) { frame[0] = (cap < 64 && (me->cap_amb & (1ull << cap))) ? 1 : 0; return; }
-            if (op == 2 /*RAISE*/ && cap < 64) me->cap_amb |= (1ull << cap);
-            else if (op == 3 /*LOWER*/ && cap < 64) me->cap_amb &= ~(1ull << cap);
-            else if (op == 4 /*CLEAR_ALL*/) me->cap_amb = 0;
-            frame[0] = 0;
+        if (frame[0] == 0x49444A50u /*PR_INDEX_JOURNAL ('IDJP')*/) {
+            // [JohannsPen] journal introspection and the power-loss test hook:
+            // prctl('IDJP', op, arg). op 1 ARMS a simulated power loss -- the
+            // machine halts just before ext2's device write number `arg`, in the
+            // middle of whatever operation issues it. That is at least as
+            // destructive as reboot(2), so it takes the same privilege
+            // (CAP_SYS_BOOT) and root; the read-only ops share the gate for
+            // simplicity. tools/run_journal_crash.py drives it.
+            if (me == nullptr || me->euid != 0 || !(me->cap_eff & (1ull << 22))) {
+                frame[0] = static_cast<uint64_t>(-1); return; // -EPERM
+            }
+            frame[0] = static_cast<uint64_t>(lateran_journal_ctl(frame[1], frame[2]));
             return;
         }
         if (frame[0] == 0x49445843u /*PR_INDEX_SET_CPUS ('IDXC')*/) {
@@ -7884,124 +8034,48 @@ void linux_syscall_dispatch(uint64_t *frame) {
             // trips the deep-SMP "zeroed-context ELR=0" residual (all tractable
             // code-causes are fixed; it is HVF-level / smp=1 is 100% stable), and
             // apt is download-bound not CPU-bound, so single-core costs ~nothing.
+            // SECURITY: this is GLOBAL scheduler policy with no per-process
+            // scoping, so it needs a privilege gate like every other privileged
+            // knob here. Unprivileged, `prctl(0x49445843, 1)` permanently parks
+            // every secondary (pick_and_claim_locked returns -1 for cpu >=
+            // g_online_cpus) = a system-wide 8x throughput DoS that no other
+            // process can undo. CAP_SYS_ADMIN(21); root keeps cap_eff=~0 so the
+            // apt wrapper -- the only intended caller -- is unaffected.
+            if (me == nullptr || !(me->cap_eff & (1ull << 21))) {
+                frame[0] = static_cast<uint64_t>(-1); return; // -EPERM
+            }
             esper_set_online_cpus(static_cast<uint32_t>(frame[1]));
             frame[0] = 0;
             return;
         }
         if (frame[0] == 0x49445856u /*PR_INDEX_VETH ('IDXV')*/ && me != nullptr) {
-            // Index-private veth control primitive (the netlink RTM_NEWLINK front-
-            // end is a later increment). Called by a process in a fresh CLONE_NEWNET
-            // ns: create a veth pair with one end in net_ns 0 (host_ip = arg1) and
-            // the other in THIS caller's ns (child_ip = arg2). IPs are packed
-            // (a<<24|b<<16|c<<8|d). Enables cross-namespace connectivity between the
-            // caller's container and the host netns.
+            // A pair of links (veth) between the first namespace and the caller's, both up, with an
+            // address and the way to the other at each end (a.b.c.d: a << 24 | b << 16 | c << 8 | d).
             const uint32_t hu = static_cast<uint32_t>(frame[1]);
             const uint32_t cu = static_cast<uint32_t>(frame[2]);
             const uint8_t host_ip[4] = {static_cast<uint8_t>(hu >> 24), static_cast<uint8_t>(hu >> 16),
                                         static_cast<uint8_t>(hu >> 8), static_cast<uint8_t>(hu)};
             const uint8_t child_ip[4] = {static_cast<uint8_t>(cu >> 24), static_cast<uint8_t>(cu >> 16),
                                          static_cast<uint8_t>(cu >> 8), static_cast<uint8_t>(cu)};
-            frame[0] = antenna_veth_connect(host_ip, me->net_ns, child_ip) ? 0
-                       : static_cast<uint64_t>(-1);
+            frame[0] = static_cast<uint64_t>((net_rights(me) & 1) != 0 ? goalkeeper_pair(host_ip, me->net_ns, child_ip) : -1);
             return;
         }
-        if (frame[0] == 15 /*PR_SET_NAME*/ && me != nullptr) {
-            const uint64_t va = frame[1];
-            // PR_SET_NAME's buffer is TASK_COMM_LEN (16) bytes; we validate and
-            // read at most that many. me->name is wider (24), so the loop bound
-            // must be the VALIDATED 16 -- not sizeof(me->name)-1 (=23), which would
-            // read up to 7 bytes past the ensure_user'd region for a name with no
-            // NUL in the first 16 bytes (EL1 fault / same-process info leak).
-            constexpr uint32_t kTaskCommLen = 16;
-            if (ensure_user(me, va, kTaskCommLen)) {
-                const char *src = reinterpret_cast<const char *>(va);
-                uint32_t i = 0;
-                for (; i < kTaskCommLen - 1 && i < sizeof(me->name) - 1 && src[i]; ++i)
-                    me->name[i] = src[i];
-                me->name[i] = 0;
-            }
+        if (frame[0] == 0x49444844u /*'IDHD'*/ && me != nullptr) { // (for the tests) the caller gets no memory once: hound_trial()
+            frame[0] = static_cast<uint64_t>(me->euid != 0 || (me->cap_eff & (1ull << 22)) == 0 ? -1 : hound_trial(static_cast<uint32_t>(frame[1])));
+            return;
         }
-        if (frame[0] == 16 /*PR_GET_NAME*/ && me != nullptr) {
-            // Copy the comm name back (Linux writes a full TASK_COMM_LEN=16-byte,
-            // NUL-padded buffer). Was unimplemented -> the caller's buffer stayed
-            // whatever it was (PR_GET_NAME after PR_SET_NAME read back empty).
-            const uint64_t va = frame[1];
-            constexpr uint32_t kTaskCommLen = 16;
-            if (ensure_user(me, va, kTaskCommLen)) {
-                char *dst = reinterpret_cast<char *>(va);
-                uint32_t i = 0;
-                for (; i < kTaskCommLen - 1 && me->name[i]; ++i) dst[i] = me->name[i];
-                for (; i < kTaskCommLen; ++i) dst[i] = 0; // NUL-pad the full 16
-            }
+        if (frame[0] == 0x49444e54u /*'IDNT'*/ && me != nullptr) { // (for the tests) a loopback that loses things
+            if (me->euid != 0 || (net_rights(me) & 1) == 0) { frame[0] = static_cast<uint64_t>(-1); return; }
+            queens_rough({static_cast<uint32_t>(frame[1]), static_cast<uint32_t>(frame[2]), static_cast<uint32_t>(frame[3]), frame[4]});
+            frame[0] = 0;
+            return;
         }
-        frame[0] = 0;
+        frame[0] = static_cast<uint64_t>(metamorphose_call(nr, frame, me));
         return;
     }
-    case 41 /*pivot_root*/: {
-        // pivot_root(new_root, put_old): make new_root the process's root. Minimal
-        // mount-ns version -- equivalent to chroot(new_root); the put_old move
-        // (relocating the old root under put_old) isn't modelled. runc/lxc call
-        // this after assembling the container rootfs in a private mount namespace.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-1); return; }
-        if (me->euid != 0) { frame[0] = static_cast<uint64_t>(-1); return; } // -EPERM
-        const uint64_t path_va = frame[0]; // new_root
-        if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        char abs[kCwdCap];
-        if (!resolve_path(me, nullptr, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return; // -ENOENT
-        }
-        if (!lateran_is_dir(abs)) { frame[0] = static_cast<uint64_t>(-20); return; } // -ENOTDIR
-        uint32_t i = 0;
-        for (; i + 1 < kCwdCap && abs[i] != 0; ++i) me->root_dir[i] = abs[i];
-        me->root_dir[i] = 0;
-        uint32_t d = 0;
-        for (uint32_t k = 0; abs[k] != 0; ++k)
-            if (abs[k] == '/' && abs[k + 1] != 0 && abs[k + 1] != '/') ++d;
-        me->root_depth = d;
-        for (i = 0; i + 1 < kCwdCap && abs[i] != 0; ++i) me->cwd[i] = abs[i];
-        me->cwd[i] = 0;
-        frame[0] = 0;
+    case 41 /*pivot_root*/:
+        frame[0] = static_cast<uint64_t>(me == nullptr ? -14 : linux_pivot(me, frame[0], frame[1]));
         return;
-    }
-    case 51 /*chroot*/: {
-        // Real chroot: confine this process (and its fork/exec descendants) to a
-        // subtree. Used both by sshd's privsep child (-> /var/empty) and by the
-        // isolated package environment (`chroot /apt-debian apt ...`) so apt/dpkg
-        // can't touch the base system. resolve_path resolves UNDER the current
-        // root (nested chroot composes), prefixes every absolute path with the
-        // new root, and floors ".." at the root so the jail can't be escaped.
-        if (me == nullptr) { frame[0] = static_cast<uint64_t>(-1); return; } // -EPERM
-        // CAP_SYS_CHROOT(18): chroot needs root AND the capability. cap_eff defaults
-        // ~0 so sshd-privsep / `chroot /apt-debian` work; a root process that dropped
-        // CAP_SYS_CHROOT is now actually denied (was euid-only before).
-        if (me->euid != 0 || !(me->cap_eff & (1ull << 18))) { frame[0] = static_cast<uint64_t>(-1); return; } // -EPERM
-        const uint64_t path_va = frame[0];
-        if (!ensure_user(me, path_va, 1)) { frame[0] = static_cast<uint64_t>(-14); return; }
-        char abs[kCwdCap]; // REAL path (already includes any current root)
-        if (!resolve_path(me, nullptr, reinterpret_cast<const char *>(path_va), abs, kCwdCap)) {
-            frame[0] = static_cast<uint64_t>(-2); return; // -ENOENT
-        }
-        const bool to_root = (abs[0] == '/' && abs[1] == 0);
-        if (!to_root && !lateran_is_dir(abs)) { frame[0] = static_cast<uint64_t>(-20); return; } // -ENOTDIR
-        if (to_root) {
-            me->root_dir[0] = 0; me->root_depth = 0;       // leave the jail
-            me->cwd[0] = '/'; me->cwd[1] = 0;
-        } else {
-            uint32_t i = 0;
-            for (; i + 1 < kCwdCap && abs[i] != 0; ++i) me->root_dir[i] = abs[i];
-            me->root_dir[i] = 0;
-            uint32_t d = 0; // component count of the new root (the ".." floor)
-            for (uint32_t k = 0; abs[k] != 0; ++k) {
-                if (abs[k] == '/' && abs[k + 1] != 0 && abs[k + 1] != '/') ++d;
-            }
-            me->root_depth = d;
-            // New root becomes cwd (stored REAL == root_dir); getcwd reports "/".
-            for (i = 0; i + 1 < kCwdCap && abs[i] != 0; ++i) me->cwd[i] = abs[i];
-            me->cwd[i] = 0;
-        }
-        frame[0] = 0;
-        return;
-    }
 
     default:
         // During bring-up, announce anything we haven't implemented so it's
@@ -8013,5 +8087,59 @@ void linux_syscall_dispatch(uint64_t *frame) {
         return;
     }
 }
+
+// ---- [Bank] what the files of /proc ask -------------------------------------------------
+
+// "monotonic <s> <ns>", "boottime <s> <ns>" (or their numbers, 1 and 7). Both clocks go
+// together here, and in whole seconds.
+int64_t linux_set_time_offset(const Esper *by, int time_ns, const char *text, uint32_t n) {
+    if (by == nullptr || time_ns <= 0) return -1;
+    if (((by->cap_eff >> kCapSysTime) & 1u) == 0) return -1;
+    int64_t seconds = 0;
+    uint32_t lines = 0;
+    for (uint32_t i = 0; i < n && text[i] != 0; ++lines) {
+        const auto blank = [&] { while (i < n && (text[i] == ' ' || text[i] == '\t')) ++i; };
+        const auto word = [&](const char *w) {
+            uint32_t k = 0;
+            while (w[k] != 0 && i + k < n && text[i + k] == w[k]) ++k;
+            if (w[k] != 0 || i + k >= n || (text[i + k] != ' ' && text[i + k] != '\t')) return false;
+            i += k;
+            return true;
+        };
+        const auto number = [&](int64_t *v) {
+            blank();
+            if (!bank_number(text + i, n - i, v)) return false;
+            while (i < n && text[i] != ' ' && text[i] != '\t' && text[i] != '\n') ++i;
+            return true;
+        };
+        int64_t nanoseconds = 0;
+        blank();
+        if (!word("monotonic") && !word("boottime") && !word("1") && !word("7")) return -22;
+        if (!number(&seconds) || !number(&nanoseconds) || nanoseconds < 0 || nanoseconds > 999999999) return -22;
+        blank();
+        if (i < n && text[i] == '\n') ++i;
+        else if (i < n && text[i] != 0) return -22;
+    }
+    // (Not to before the machine was started, nor out of all reason: Linux says ERANGE, too.)
+    if (seconds > INT64_MAX / 2000000000 || seconds + static_cast<int64_t>(read_cntpct() / sleep_frequency()) < 0) return -34;
+    if (lines == 0) return -22;
+    const uint64_t flags = anti_skill_lock_irqsave(g_esper_lock);
+    for (Esper *e = esper_next_locked(0); e != nullptr; e = esper_next_locked(e->slot + 1))
+        if (e->time_ns == time_ns) e->time_shift = seconds;
+    anti_skill_unlock_irqrestore(g_esper_lock, flags);
+    return 0;
+}
+
+const char *linux_uts_name(int uts_ns, bool domain) {
+    const UtsNs *ns = uts_at(uts_ns);
+    return domain ? ns->domainname : ns->nodename;
+}
+void linux_uts_rename(int uts_ns, bool domain, const char *text, uint32_t len) {
+    UtsNs *ns = uts_at(uts_ns);
+    char *name = domain ? ns->domainname : ns->nodename;
+    for (uint32_t i = 0; i <= 64; ++i) name[i] = i < len ? text[i] : 0;
+}
+
+uint64_t linux_hwcap() { return compute_hwcap(); }
 
 } // namespace index

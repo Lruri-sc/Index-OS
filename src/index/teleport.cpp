@@ -49,6 +49,9 @@ constexpr uint64_t kAf = 1ULL << 10;         // access flag
 constexpr uint64_t kPxn = 1ULL << 53; // privileged execute-never
 constexpr uint64_t kUxn = 1ULL << 54; // unprivileged execute-never
 
+// TCR_EL1.AS: the numbers of the address spaces have 16 bits, not 8.
+constexpr uint64_t kWideNumbers = 1ULL << 36;
+
 // Composite attribute sets for the kernel image regions.
 constexpr uint64_t kNormalRwNx = kAttrNormal | kApRw | kShInner | kAf | kPxn | kUxn;
 constexpr uint64_t kNormalRoX = kAttrNormal | kApRo | kShInner | kAf | kUxn; // exec at EL1
@@ -64,6 +67,7 @@ constexpr uint64_t kUserRwNx = kAttrNormal | kApRwBoth | kShInner | kAf | kPxn |
 alignas(4096) uint64_t g_l1[kEntries];
 alignas(4096) uint64_t g_l2[kEntries]; // covers 0x40000000..0x80000000
 alignas(4096) uint64_t g_l3[kEntries]; // covers 0x40000000..0x40200000
+alignas(4096) uint64_t g_nobody[kEntries]; // [AIM] the low half of nobody: empty for ever
 
 Teleport g_status;
 
@@ -136,6 +140,7 @@ void apply_mmu_regs(uint64_t mair, uint64_t tcr, uint64_t ttbr) {
     sctlr |= (1ULL << 0);   // M
     sctlr |= (1ULL << 2);   // C
     sctlr |= (1ULL << 12);  // I
+    sctlr |= (1ULL << 4);   // SA0  -- a load or store by a crooked sp in EL0 is SIGBUS, as on Linux
     // EL0-enable bits Linux sets so userspace can read cache geometry + do its
     // own cache maintenance without trapping to EL1 (EC 0x18). The OpenJDK JVM
     // reads CTR_EL0 (cache line sizes) during CPU feature detection and uses
@@ -143,8 +148,16 @@ void apply_mmu_regs(uint64_t mair, uint64_t tcr, uint64_t ttbr) {
     // trapped-MSR EL0 fault and died.
     sctlr |= (1ULL << 14);  // DZE  -- EL0 `dc zva`
     sctlr |= (1ULL << 15);  // UCT  -- EL0 read of CTR_EL0
+    sctlr |= (1ULL << 18);  // nTWE -- EL0 `wfe` (a `wfi` is stepped over: el0_sync_dispatch_body)
     sctlr |= (1ULL << 26);  // UCI  -- EL0 dc cvau/civac/cvac + ic ivau
+    // EIS, EOS -- on the way into an exception and out of it all that has been written into system registers
+    // counts (so it is on every CPU that has no FEAT_ExS): there is no isb before an eret.
+    sctlr |= (1ULL << 22) | (1ULL << 11);
     asm volatile("msr sctlr_el1, %0" ::"r"(sctlr));
+    // CNTKCTL_EL1.EL0VCTEN: programs may read the virtual counter and its frequency without
+    // asking, as on Linux (Go's runtime does, and clocks of all kinds). Not the physical
+    // counter, and not the timers.
+    asm volatile("msr cntkctl_el1, %0" ::"r"(1ULL << 1));
     asm volatile("isb");
 }
 
@@ -222,9 +235,10 @@ Teleport teleport_enable(const ArtificialHeaven &heaven) {
         ips = 5;
     }
 
-    // TTBR0 covers the low (identity) half, TTBR1 the high (kernel) half. Both
-    // use 39-bit regions, so VA[38:0] indexes the same table -> one g_l1 serves
-    // both: physical P is reachable at P (TTBR0) and at kHighHalfBase|P (TTBR1).
+    // TTBR0 covers the low half, TTBR1 the high (kernel) half. Both use 39-bit
+    // regions, so VA[38:0] indexes the same table -> one g_l1 serves both: physical P
+    // is reachable at P (TTBR0) and at kHighHalfBase|P (TTBR1). At P only for as long as
+    // a core needs to get to the high half from where it was switched on: teleport_settle.
     const uint64_t t0sz = 25; // 39-bit VA for TTBR0 (identity alias / device)
     const uint64_t t1sz = 25; // 39-bit VA for TTBR1 (kernel high half)
     const uint64_t tcr =
@@ -238,7 +252,8 @@ Teleport teleport_enable(const ArtificialHeaven &heaven) {
         (1ULL << 26) |  // ORGN1 = write-back, write-allocate
         (3ULL << 28) |  // SH1   = inner shareable
         (2ULL << 30) |  // TG1   = 4 KiB granule (TTBR1 encoding: 0b10)
-        (ips << 32);    // EPD1 left 0 so TTBR1 walks are enabled
+        (ips << 32) |   // EPD1 left 0 so TTBR1 walks are enabled
+        ((mmfr0 >> 4 & 0xf) == 2 ? kWideNumbers : 0);
 
     const uint64_t ttbr = addr(g_l1);
 
@@ -283,18 +298,15 @@ const Teleport &teleport_status() {
     return g_status;
 }
 
-uint64_t teleport_kernel_ttbr0() {
-    return reinterpret_cast<uint64_t>(g_l1) & ~kHighHalfBase;
+uint32_t teleport_numbers() { return (g_saved.tcr & kWideNumbers) != 0 ? 65536 : 256; }
+
+uint64_t teleport_nobody() {
+    return teleport_space(reinterpret_cast<uint64_t>(g_nobody) & ~kHighHalfBase, 0);
 }
 
-// Unmangled accessor so leave_user's asm can reinstate the kernel page table
-// before returning into the scheduler/idle loop (see user_switch.S).
-extern "C" uint64_t kernel_ttbr0_phys() {
-    return reinterpret_cast<uint64_t>(g_l1) & ~kHighHalfBase;
-}
-
-const uint64_t *teleport_kernel_l1() {
-    return g_l1;
+void teleport_settle() {
+    teleport_enter(teleport_nobody());
+    asm volatile("tlbi vmalle1; dsb nsh; isb" ::: "memory"); // this core's own (the identity map is global)
 }
 
 } // namespace index

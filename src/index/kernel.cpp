@@ -12,16 +12,21 @@
 #include "drivers/tsuchimikado.hpp"
 #include "drivers/underground.hpp"
 #include "drivers/underline.hpp"
+#include "index/system_scan.hpp"
+#include "index/sister_relay.hpp"
 #include "index/artificial_heaven.hpp"
+#include "index/book_of_the_law.hpp"
 #include "index/dark_matter.hpp"
 #include "index/grimoire_fs.hpp"
 #include "index/idol_theory.hpp"
 #include "index/imaginary_number_district.hpp"
+#include "index/imagine_breaker.hpp"
 #include "index/index_librorum_prohibitorum.hpp"
 #include "index/last_order.hpp"
 #include "index/lateran.hpp"
 #include "index/misaka_network.hpp"
 #include "index/necessarius.hpp"
+#include "index/railgun.hpp"
 #include "index/teleport.hpp"
 #include "index/tree_diagram.hpp"
 #include "index/types.hpp"
@@ -125,24 +130,28 @@ void print_grimoires(const index::IndexLibrorumProhibitorum &grimoires) {
     district::writeln(" MiB)");
 }
 
-void print_tree_diagram(const index::TreeDiagram &tree) {
+void print_tree_diagram() {
     namespace district = index::imaginary_number_district;
-
-    if (!tree.ready) {
-        district::writeln("  TreeDiagram        : offline");
-        return;
-    }
+    const uint64_t total = index::tree_diagram_total_pages();
 
     district::write("  TreeDiagram        : ");
-    district::dec(tree.available_pages());
+    district::dec(total - index::tree_diagram_used_pages());
     district::write(" / ");
-    district::dec(tree.total_pages);
+    district::dec(total);
     district::writeln(" pages available");
 }
 
 } // namespace
 
+extern "C" void install_exception_vectors();
+
+static void kmain_high(uint64_t heaven, uint64_t image_start, uint64_t image_end);
+
+// Up to the MMU: this runs where the image was loaded, at physical addresses. Nothing
+// from here on may keep one of them (a function's, an object's): kmain_high is where the
+// kernel lives, and nothing of it is at a low address once that has begun.
 extern "C" void kmain(uint64_t dtb_addr, uint64_t image_start, uint64_t image_end) {
+    (void)index::scan_now(index::Doing::kernel); // this CPU's clock starts here
     index::ArtificialHeaven heaven = index::construct_artificial_heaven(dtb_addr);
     index::imaginary_number_district::init(heaven.electro_master);
     index::imaginary_number_district::banner();
@@ -156,7 +165,17 @@ extern "C" void kmain(uint64_t dtb_addr, uint64_t image_start, uint64_t image_en
 
     print_artificial_heaven(heaven);
 
-    index::Teleport teleport = index::teleport_enable(heaven);
+    index::teleport_enable(heaven);
+    index::teleport_go_high(&kmain_high, index::teleport_high_alias(reinterpret_cast<uint64_t>(&heaven)),
+                            image_start, image_end);
+}
+
+// The rest, in the high half (TTBR1). The two ends of the image are physical addresses.
+static void kmain_high(uint64_t heaven_at, uint64_t, uint64_t image_end) {
+    install_exception_vectors();
+    index::teleport_settle();
+    const index::ArtificialHeaven &heaven = *reinterpret_cast<const index::ArtificialHeaven *>(heaven_at);
+    const index::Teleport &teleport = index::teleport_status();
     index::imaginary_number_district::write("  Teleport (MMU)     : ");
     if (teleport.enabled) {
         index::imaginary_number_district::write("on, ");
@@ -174,25 +193,24 @@ extern "C" void kmain(uint64_t dtb_addr, uint64_t image_start, uint64_t image_en
         index::imaginary_number_district::writeln("off");
     }
 
+    // What has to be known of every page takes memory, too: the first thing there is.
+    const uint64_t table_bytes = index::tree_diagram_needs(heaven, image_end);
     index::IndexLibrorumProhibitorum grimoires;
-    grimoires.init(heaven, image_end);
+    grimoires.init(heaven, image_end, table_bytes);
+    void *const table = grimoires.allocate(table_bytes, 64);
+    if (table == nullptr) index::imagine_breaker("no memory for the table of all pages");
+    auto *const sheets = reinterpret_cast<index::Sheet *>(index::teleport_high_alias(reinterpret_cast<uint64_t>(table)));
+    __builtin_memset(static_cast<void *>(sheets), 0, table_bytes);
+    index::tree_diagram_begin(heaven, image_end, grimoires.start, grimoires.end, sheets);
     print_grimoires(grimoires);
-
-    static index::TreeDiagram tree;
-    tree.init(heaven, image_start, image_end, grimoires.start, grimoires.end);
-    index::tree_diagram_set_global(&tree);
-    print_tree_diagram(tree);
-
-    void *first_page = grimoires.allocate(index::kib(4), index::kib(4));
-    index::imaginary_number_district::write("  first page         : ");
-    index::imaginary_number_district::hex(reinterpret_cast<uint64_t>(first_page));
-    index::imaginary_number_district::write("\n");
+    print_tree_diagram();
 
     index::drivers::othinus_install(heaven.othinus);
     index::drivers::aleister_init(heaven.aleister);
     // PL011 RX interrupt -- so a parked Esper wakes within microseconds of a
     // keystroke instead of waiting up to one timer tick (~10 ms). Must run
     // after aleister_init (we route the SPI through it).
+    index::sr_begin(); // the serial line is a terminal
     index::imaginary_number_district::enable_rx_irq();
     static index::LastOrder clock;
     index::last_order_init(clock, 100);
@@ -224,11 +242,6 @@ extern "C" void kmain(uint64_t dtb_addr, uint64_t image_start, uint64_t image_en
     index::imaginary_number_district::dec(heaven.cpu_count);
     index::imaginary_number_district::writeln(" core(s) online");
 
-    index::dark_matter_init();
-    index::imaginary_number_district::write("  DarkMatter (heap)  : ");
-    index::imaginary_number_district::dec(index::dark_matter_stats().arena_size / index::kib(1));
-    index::imaginary_number_district::writeln(" KiB arena, kmalloc/kfree ready");
-
     index::drivers::underground_init(heaven.pcie_ecam); // PCIe host bridge for the PCI disk path
     index::drivers::Underline disk = index::drivers::underline_probe();
     index::imaginary_number_district::write("  Underline (disk)   : ");
@@ -251,19 +264,6 @@ extern "C" void kmain(uint64_t dtb_addr, uint64_t image_start, uint64_t image_en
         index::imaginary_number_district::writeln("no recognised volume");
     }
 
-    // Mount real in-memory tmpfs (Testament) over the standard volatile dirs,
-    // shadowing the baked-in ext2 placeholders -- Linux init does this via fstab.
-    // RAM-backed, so /tmp + /dev/shm are fast + truly volatile (gone on reboot).
-    index::lateran_tmpfs_mount("/tmp");
-    index::lateran_tmpfs_mount("/dev/shm");
-    // cgroup v2 hierarchy (RAM-backed): a single unified tree at /sys/fs/cgroup so
-    // systemd/Docker/podman find it, with the pids controller enforced by the
-    // kernel (writes to a cgroup's pids.max + cgroup.procs gate fork()).
-    index::lateran_tmpfs_mount("/sys/fs/cgroup");
-    index::lateran_write_file("/sys/fs/cgroup/cgroup.controllers", "cpuset cpu io memory pids\n", 26);
-    index::lateran_write_file("/sys/fs/cgroup/cgroup.subtree_control", "", 0);
-    index::lateran_write_file("/sys/fs/cgroup/cgroup.procs", "", 0);
-
     index::drivers::MisakaMail net = index::drivers::misaka_mail_probe();
     index::imaginary_number_district::write("  MisakaMail (net)   : ");
     if (net.present) {
@@ -275,13 +275,6 @@ extern "C" void kmain(uint64_t dtb_addr, uint64_t image_start, uint64_t image_en
             index::imaginary_number_district::putc(hex[net.mac[i] >> 4]);
             index::imaginary_number_district::putc(hex[net.mac[i] & 0xf]);
         }
-        index::imaginary_number_district::write(" IP ");
-        for (uint32_t i = 0; i < 4; ++i) {
-            if (i) {
-                index::imaginary_number_district::putc('.');
-            }
-            index::imaginary_number_district::dec(net.ip[i]);
-        }
         index::imaginary_number_district::writeln("");
     } else {
         index::imaginary_number_district::writeln("no NIC found");
@@ -292,8 +285,11 @@ extern "C" void kmain(uint64_t dtb_addr, uint64_t image_start, uint64_t image_en
     if (rng.present) {
         index::imaginary_number_district::writeln("virtio-rng ready");
     } else {
-        index::imaginary_number_district::writeln("absent (PRNG fallback)");
+        index::imaginary_number_district::writeln("absent");
     }
+    index::imaginary_number_district::write("  BookOfTheLaw       : ");
+    index::imaginary_number_district::dec(index::law_begin(heaven.seed, heaven.seed_size));
+    index::imaginary_number_district::writeln(" bit(s) that nobody else knows");
 
     // Tsuchimikado: virtio-serial agent stub. Acks PORT_READY + PORT_OPEN so
     // the host-side QGA / SPICE vdagent see a "connected" guest and stop
@@ -333,6 +329,7 @@ extern "C" void kmain(uint64_t dtb_addr, uint64_t image_start, uint64_t image_en
     // run AFTER virtio probes so we don't accidentally disable them.
     index::drivers::underground_quiesce_unused();
     index::imaginary_number_district::writeln("  Underground quiesce: unused PCI devices halted");
+    index::railgun_begin(); // (the card's line has nobody else on it now that could hold it up)
 
     index::imaginary_number_district::write("  GrimoireFS         : ");
     index::imaginary_number_district::dec(index::grimoire_fs_count());
@@ -342,36 +339,11 @@ extern "C" void kmain(uint64_t dtb_addr, uint64_t image_start, uint64_t image_en
     index::drivers::canvas_console_banner(heaven.canvas);
     index::drivers::canvas_console_enable(); // from here, console output mirrors to the screen
     index::imaginary_number_district::writeln("Index is alive; entering Necessarius.");
-
-    // Teleport to the higher half: from here the shell, scheduler, and IRQ
-    // handlers run at kernel VAs (TTBR1). Raise the exception vectors to their
-    // high alias, then call the shell through its high VA. The identity alias
-    // (TTBR0) stays live, so device MMIO and physical thread stacks still work.
-    if (teleport.enabled) {
-        uint64_t vbar = 0;
-        asm volatile("mrs %0, vbar_el1" : "=r"(vbar));
-        vbar = index::teleport_high_alias(vbar);
-        asm volatile("msr vbar_el1, %0; isb" ::"r"(vbar));
-
-        using ShellFn = void (*)(const index::ArtificialHeaven &,
-                                 index::IndexLibrorumProhibitorum &,
-                                 index::TreeDiagram &);
-        ShellFn shell = &index::enter_necessarius;
-        shell = reinterpret_cast<ShellFn>(
-            index::teleport_high_alias(reinterpret_cast<uint64_t>(shell)));
-        shell(heaven, grimoires, tree); // jumps to the high half; never returns
-    }
-
-    index::enter_necessarius(heaven, grimoires, tree);
+    index::enter_necessarius(heaven, grimoires); // never returns
 }
 
 extern "C" char __text_start[];
 extern "C" char __text_end[];
-
-// Set on the first kernel exception so the 100 Hz [WD] dump in network_tick
-// goes quiet -- the backtrace below is then the LAST thing on the console
-// (easy to find/copy instead of being buried under recurring [WD] blocks).
-extern "C" volatile bool g_panicked = false;
 
 namespace index { int kernel_stack_canary_check(); } // misaka_network.cpp: crash-time stack-overflow naming
 
@@ -380,7 +352,6 @@ extern "C" void exception_report(uint64_t kind, uint64_t esr, uint64_t elr,
                                   uint64_t fp, uint64_t sp) {
     using namespace index;
     namespace district = imaginary_number_district;
-    g_panicked = true; // hush the periodic [WD] dump so this trace stands alone
 
     district::write("\n====[EXCEPTION]==== vector ");
     district::dec(kind);
@@ -418,17 +389,15 @@ extern "C" void exception_report(uint64_t kind, uint64_t esr, uint64_t elr,
     // Kernel stacks live in the high-half (TTBR1) mapping of RAM
     // [0x40000000,0x80000000). Bound EVERY dereference to that window so the
     // unwinder can't itself fault on a corrupted fp/sp (that would recurse).
-    // A crashing secondary core can be on a LOW (identity) stack -- SP/FP land
-    // in physical RAM [0x40000000,0x80000000), not the high-half. Accept both by
-    // checking VA[39:0] is in RAM, and ALWAYS dereference through the high-half
-    // alias (TTBR1 maps RAM there regardless of which TTBR0 is live), so the
-    // unwinder can't fault on a low pointer / wrong user TTBR0.
+    // A core that has not come to the high half yet is on a stack at a physical
+    // address in [0x40000000,0x80000000). Accept both by checking VA[38:0] is in
+    // RAM, and ALWAYS dereference through the high-half alias (TTBR1).
     auto inram = [](uint64_t a) {
-        const uint64_t lo = a & 0x000000FFFFFFFFFFULL;
+        const uint64_t lo = a & 0x0000007FFFFFFFFFULL;
         return (a & 7u) == 0 && lo >= 0x40000000ULL && lo + 16 <= 0x80000000ULL;
     };
     auto hh = [](uint64_t a) {        // high-half alias of a RAM address, for reads
-        return 0xFFFFFF8000000000ULL | (a & 0x000000FFFFFFFFFFULL);
+        return 0xFFFFFF8000000000ULL | (a & 0x0000007FFFFFFFFFULL);
     };
     auto rd = [&](uint64_t a) { return *reinterpret_cast<const uint64_t *>(hh(a)); };
     auto ktext = [&](uint64_t a) {     // match kernel text by VA[38:0] (identity==high)
@@ -466,34 +435,88 @@ extern "C" void __cxa_pure_virtual() {
     index::arch::halt();
 }
 
+// Everything that moves more than a few bytes goes through these three, and the compiler
+// calls them by itself. They work in words of eight bytes, and use an address for one
+// only if it is a multiple of eight: they run before the MMU does as well, and there no
+// other is allowed. A word never reaches into a page that has none of the bytes asked
+// for, so they may be used on a user's memory like a loop over bytes (el1_sync_fixup).
+namespace {
+typedef uint64_t __attribute__((may_alias)) Word;
+uint64_t in_word(const void *p) { return reinterpret_cast<uint64_t>(p) & 7; }
+} // namespace
+
 extern "C" void *memset(void *dest, int value, size_t count) {
-    auto *p = static_cast<uint8_t *>(dest);
-    for (size_t i = 0; i < count; ++i) {
-        p[i] = static_cast<uint8_t>(value);
+    auto *d = static_cast<uint8_t *>(dest);
+    for (; count != 0 && in_word(d) != 0; --count) *d++ = static_cast<uint8_t>(value);
+    const uint64_t word = static_cast<uint8_t>(value) * 0x0101010101010101ULL;
+    for (; count >= 32; count -= 32, d += 32) {
+        auto *w = reinterpret_cast<Word *>(d);
+        w[0] = word; w[1] = word; w[2] = word; w[3] = word;
     }
+    for (; count >= 8; count -= 8, d += 8) *reinterpret_cast<Word *>(d) = word;
+    for (; count != 0; --count) *d++ = static_cast<uint8_t>(value);
     return dest;
 }
 
+// (Right for areas that overlap too, if `dest` is the lower one: what is written to has
+// been read by then.)
 extern "C" void *memcpy(void *dest, const void *src, size_t count) {
     auto *d = static_cast<uint8_t *>(dest);
     const auto *s = static_cast<const uint8_t *>(src);
-    for (size_t i = 0; i < count; ++i) {
-        d[i] = s[i];
+    if (count >= 16) {
+        for (; in_word(d) != 0; --count) *d++ = *s++;
+        if (in_word(s) == 0) {
+            for (; count >= 32; count -= 32, d += 32, s += 32) {
+                auto *to = reinterpret_cast<Word *>(d);
+                const auto *from = reinterpret_cast<const Word *>(s);
+                const uint64_t a = from[0], b = from[1], c = from[2], e = from[3];
+                to[0] = a; to[1] = b; to[2] = c; to[3] = e;
+            }
+            for (; count >= 8; count -= 8, d += 8, s += 8)
+                *reinterpret_cast<Word *>(d) = *reinterpret_cast<const Word *>(s);
+        } else { // each word is put together from the two that it lies across
+            const uint64_t shift = in_word(s) * 8;
+            const auto *from = reinterpret_cast<const Word *>(s - in_word(s));
+            uint64_t have = *from++;
+            for (; count >= 8; count -= 8, d += 8, s += 8) {
+                const uint64_t next = *from++;
+                *reinterpret_cast<Word *>(d) = have >> shift | next << (64 - shift);
+                have = next;
+            }
+        }
     }
+    for (; count != 0; --count) *d++ = *s++;
     return dest;
 }
 
 extern "C" void *memmove(void *dest, const void *src, size_t count) {
     auto *d = static_cast<uint8_t *>(dest);
     const auto *s = static_cast<const uint8_t *>(src);
-    if (d < s) {
-        for (size_t i = 0; i < count; ++i) {
-            d[i] = s[i];
-        }
-    } else {
-        for (size_t i = count; i > 0; --i) {
-            d[i - 1] = s[i - 1];
+    if (d <= s || d >= s + count) return memcpy(dest, src, count);
+    d += count;
+    s += count;
+    if (in_word(d) == in_word(s)) {
+        for (; count != 0 && in_word(d) != 0; --count) *--d = *--s;
+        for (; count >= 8; count -= 8) {
+            d -= 8;
+            s -= 8;
+            *reinterpret_cast<Word *>(d) = *reinterpret_cast<const Word *>(s);
         }
     }
+    for (; count != 0; --count) *--d = *--s;
     return dest;
+}
+
+extern "C" int memcmp(const void *a, const void *b, size_t count) {
+    const auto *x = static_cast<const uint8_t *>(a), *y = static_cast<const uint8_t *>(b);
+    for (; count != 0; --count, ++x, ++y) if (*x != *y) return *x - *y;
+    return 0;
+}
+extern "C" int strncmp(const char *a, const char *b, size_t count) {
+    for (; count != 0 && *a != 0 && *a == *b; --count) { ++a; ++b; }
+    return count == 0 ? 0 : static_cast<uint8_t>(*a) - static_cast<uint8_t>(*b);
+}
+extern "C" int strcmp(const char *a, const char *b) {
+    while (*a != 0 && *a == *b) { ++a; ++b; }
+    return static_cast<uint8_t>(*a) - static_cast<uint8_t>(*b);
 }

@@ -6,6 +6,7 @@
 // stop (over-read). Post-fix the per-relay lock serializes the snapshot+drain so
 // the two readers consume exactly the M bytes the writer sent, each value the right
 // number of times.
+#include <errno.h>
 #include <stdlib.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -65,8 +66,8 @@ int main(void) {
             mine += r;
             if (t >= M) break;
             if (mine > 2 * M) { __atomic_store_n(over, 1, __ATOMIC_RELAXED); break; } // over-read
-        } else if (r == 0) {
-            break;                     // EOF (writer closed + ring drained)
+        } else if (r == 0 || errno != EINTR) {
+            break;                     // EIO: the writer has closed its side and all is read (it used to be 0)
         }
     }
     if (rd == 0) _exit(0);

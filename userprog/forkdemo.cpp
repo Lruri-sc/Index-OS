@@ -30,5 +30,10 @@ extern "C" [[noreturn]] void _start() {
     uputdec(status);
     uputs("\n");
 
-    sys_exit(0);
+    if (reaped == pid && status == 7) {
+        uputs("FORKDEMO PASS\n");
+        sys_exit(0);
+    }
+    uputs("FORKDEMO FAIL\n");
+    sys_exit(1);
 }

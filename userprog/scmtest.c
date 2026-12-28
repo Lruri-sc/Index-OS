@@ -158,11 +158,46 @@ static int test_pty(void) {
     return ok ? 0 : 1;
 }
 
+/* A plain read consumes the byte that carries ancillary data. Linux discards
+ * the attached rights in that case; they must not leak into a later recvmsg. */
+static int test_plain_read_discards(void) {
+    int sv[2], oldp[2], newp[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0 ||
+        pipe(oldp) < 0 || pipe(newp) < 0) return 1;
+    int fl = fcntl(oldp[0], F_GETFL, 0);
+    fcntl(oldp[0], F_SETFL, fl | O_NONBLOCK);
+    fl = fcntl(newp[0], F_GETFL, 0);
+    fcntl(newp[0], F_SETFL, fl | O_NONBLOCK);
+
+    if (send_fds(sv[0], &oldp[1], 1) != 1) return 1;
+    close(oldp[1]);
+    char byte = 0;
+    if (read(sv[1], &byte, 1) != 1 || byte != 'X') return 1;
+    /* With the queued backend ref correctly discarded, the old pipe is EOF. */
+    char probe = 0;
+    const ssize_t old_read = read(oldp[0], &probe, 1);
+
+    if (send_fds(sv[0], &newp[1], 1) != 1) return 1;
+    close(newp[1]);
+    int received = -1;
+    if (recv_fds(sv[1], &received, 1) != 1) return 1;
+    const ssize_t wrote = write(received, "NEW", 3);
+    close(received);
+    char got[4] = {};
+    const ssize_t new_read = read(newp[0], got, 3);
+    close(oldp[0]); close(newp[0]); close(sv[0]); close(sv[1]);
+    const int ok = old_read == 0 && wrote == 3 && new_read == 3 &&
+                   memcmp(got, "NEW", 3) == 0;
+    printf("[test4 read-drop ] %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     int rc = 0;
     rc |= test_single();
     rc |= test_multi();
     rc |= test_pty();
-    printf(rc == 0 ? "SCMTEST: ALL PASS\n" : "SCMTEST: FAIL\n");
+    rc |= test_plain_read_discards();
+    printf(rc == 0 ? "SCMTEST PASS\n" : "SCMTEST FAIL\n");
     return rc;
 }

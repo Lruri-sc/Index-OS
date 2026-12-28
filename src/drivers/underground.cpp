@@ -15,6 +15,7 @@ constexpr uint32_t kCfgCapPtr = 0x34;   // u8: offset of first capability
 constexpr uint32_t kCfgBar0 = 0x10;     // BARs at 0x10,0x14,...,0x24
 constexpr uint16_t kCmdMemSpace = 1u << 1;
 constexpr uint16_t kCmdBusMaster = 1u << 2;
+constexpr uint16_t kCmdNoLine = 1u << 10; // "Interrupt Disable"
 constexpr uint16_t kStatusCapList = 1u << 4; // capabilities list present
 
 // virtio vendor-specific capability (id 0x09) layout: cap_vndr@0, cap_next@1,
@@ -243,12 +244,18 @@ void quiesce_one(PciAddr a) {
 
 } // namespace
 
+void underground_line(PciAddr a, bool on) {
+    const uint16_t cmd = underground_cfg_read16(a, kCfgCommand);
+    underground_cfg_write16(a, kCfgCommand, static_cast<uint16_t>(on ? cmd & ~kCmdNoLine : cmd | kCmdNoLine));
+}
+
 void underground_quiesce_unused() {
     if (g_ecam == 0) return;
     for (uint8_t dev = 0; dev < 32; ++dev) {
         PciAddr a{0, dev, 0, true};
         const uint16_t v = underground_cfg_read16(a, kCfgVendor);
         if (v == 0xffff) continue;       // empty slot
+        underground_line(a, false);
         if (v == kVirtioVendor) {
             const uint16_t d = underground_cfg_read16(a, kCfgDevice);
             const bool driven =
